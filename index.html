@@ -4,7 +4,17 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
   <title>Unibo — NWU Campus, Connected</title>
-  <meta name="description" content="NWU campus social app: feed, stories, study groups, marketplace, messaging & more.">
+  <meta name="description" content="NWU Mahikeng campus super-app: campus social feed, curated module timetables, 650+ accredited residences, 360° aerial tour, Hustle marketplace & messaging.">
+  <link rel="canonical" href="https://unibo.social/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Unibo">
+  <meta property="og:title" content="Unibo — NWU Campus, Connected">
+  <meta property="og:description" content="Connect with NWU students, check your curated module timetable offline, explore 650+ accredited residences and tour Mahikeng Campus in 360°.">
+  <meta property="og:url" content="https://unibo.social/">
+  <meta property="og:image" content="https://unibo.social/unino-icon.png">
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="Unibo — NWU Campus, Connected">
+  <meta name="twitter:description" content="NWU campus social network, offline module timetables, 360° aerial campus tour & Hustle marketplace.">
   <meta name="theme-color" content="#F7F7F9" id="theme-color-meta">
   <link rel="manifest" href="manifest.json">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -13,7 +23,7 @@
   <meta name="apple-mobile-web-app-title" content="Unibo">
   <link rel="apple-touch-icon" sizes="180x180" href="unino-icon.png">
   <link rel="stylesheet" href="css/styles.css?v=83">
-  <link rel="stylesheet" href="css/unibo-redesign.css?v=8">
+  <link rel="stylesheet" href="css/unibo-redesign.css?v=9">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
@@ -41,8 +51,9 @@
     <h1 class="splash-title">Unibo</h1>
     <div class="spinner"></div><div class="splash-status">Starting Unibo…</div>
     <div class="splash-offline-quick" id="splash-offline-quick" style="display:none">
-      <button type="button" class="offline-quick-pill" onclick="openCampus360Viewer()">🌐 360° Campus Tour</button>
-      <button type="button" class="offline-quick-pill" onclick="openOfflineBuildingsQuickModal()">🏛️ Campus Buildings</button>
+      <button type="button" class="offline-quick-pill" onclick="openTimetableModal(state.user?.uid)">📅 Timetable</button>
+      <button type="button" class="offline-quick-pill" onclick="openCampus360Viewer()">🌐 360° Tour</button>
+      <button type="button" class="offline-quick-pill" onclick="openOfflineBuildingsQuickModal()">🏛️ Buildings</button>
     </div>
   </div>
 </div>
@@ -63,13 +74,6 @@
       </div>
       <button type="submit" class="btn-accent w100" id="l-btn">Log In</button>
       <p class="switch-text">No account? <a href="#" id="to-signup">Sign Up</a></p>
-      <div class="auth-offline-quick">
-        <div class="auth-apk-divider"><span>quick campus tools · works offline</span></div>
-        <div class="auth-install-grid">
-          <button type="button" class="apk-download-btn" onclick="openCampus360Viewer()">🌐 <span>360° Tour</span></button>
-          <button type="button" class="apk-download-btn" onclick="openOfflineBuildingsQuickModal()">🏛️ <span>Buildings</span></button>
-        </div>
-      </div>
       <div class="auth-apk-wrap web-only">
         <div class="auth-apk-divider"><span>or install the app</span></div>
         <div class="auth-install-grid">
@@ -189,7 +193,6 @@
         <div class="signup-modules-box" id="s-modules-box">
           <div class="signup-modules-header">
             <div class="signup-modules-title">
-              <span>📚 Enrolled Modules</span>
               <span>📚 Your Modules</span>
             </div>
             <span class="signup-modules-counter" id="s-modules-counter">0 enrolled</span>
@@ -206,14 +209,11 @@
 
           <!-- Active Enrolled Bubbles -->
           <div class="edit-mod-bubbles-tray signup-bubbles-tray" id="s-mod-bubbles-wrap">
-            <div class="edit-mod-empty">No modules added yet. Tap suggestions below or type a code.</div>
             <div class="edit-mod-empty">No modules added yet. Pick your degree above or type a code below.</div>
           </div>
 
-          <!-- Add Module Input Row -->
           <!-- Add Custom Module Input Row -->
           <div class="edit-mod-input-row signup-mod-input-row">
-            <input type="text" id="s-mod-input" placeholder="Add module (e.g. CMPG121)" autocomplete="off" autocapitalize="characters" maxlength="12">
             <input type="text" id="s-mod-input" placeholder="Add your own (e.g. CMPG121)" autocomplete="off" autocapitalize="characters" maxlength="12">
             <button type="button" class="btn-primary" id="s-mod-add-btn">+ Add</button>
           </div>
@@ -233,15 +233,9 @@
           </div>
         </div>
 
-          <!-- Hidden input keeping raw comma-separated string synced -->
-          <input type="hidden" id="s-modules" name="modules" value="">
         <!-- Hidden input keeping raw comma-separated string synced -->
         <input type="hidden" id="s-modules" name="modules" value="">
 
-          <div class="signup-step-btns">
-            <button type="button" class="btn-secondary signup-back-btn" id="s-prev-2">← Back</button>
-            <button type="button" class="btn-accent signup-fwd-btn" id="s-next-2">Continue to Campus →</button>
-          </div>
         <div class="signup-step-btns">
           <button type="button" class="btn-secondary signup-back-btn" id="s-prev-2">← Back</button>
           <button type="button" class="btn-accent signup-fwd-btn" id="s-next-2">Continue to Campus →</button>
@@ -317,10 +311,8 @@
         ⚠️ <strong>Can't find the email?</strong> In Outlook / NWU student webmail, check your <strong>Junk Email</strong> folder or the <strong>"Other"</strong> tab.
       </div>
       <button type="button" class="btn-accent w100" id="verify-check-btn" style="margin-bottom:10px;height:46px;font-size:15px">
-        🔄 I've Verified / Refresh
         ✓ I've Verified / Refresh
       </button>
-      <button type="button" class="btn-outline w100" id="verify-resend-btn" style="margin-bottom:16px;height:44px;font-size:14px">
       <button type="button" class="btn-outline w100" id="verify-resend-btn" style="margin-bottom:10px;height:44px;font-size:14px">
         ✉️ Resend Verification Email
       </button>
@@ -598,6 +590,6 @@
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" defer></script>
 <script src="js/firebase-config.js?v=68"></script>
-<script src="js/app.js?v=93"></script>
+<script src="js/app.js?v=94"></script>
 </body>
 </html>

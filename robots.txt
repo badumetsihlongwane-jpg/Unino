@@ -1,0 +1,7 @@
+User-agent: *
+Allow: /
+Disallow: /verify.html
+Disallow: /nwu-demo.html
+Disallow: /design1.html
+Disallow: /design2.html
+Disallow: /design3.html

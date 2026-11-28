@@ -1,5 +1,5 @@
-// Unibo PWA Service Worker — Offline-first app shell, 360° tour/buildings cache & persistent avatar cache
-const SW_SHELL_CACHE = 'unibo-shell-v3';
+// Unibo PWA Service Worker — Offline-first app shell, 360° tour/buildings/timetable cache & persistent avatar cache
+const SW_SHELL_CACHE = 'unibo-shell-v4';
 const SW_ASSET_CACHE = 'unibo-assets-v2';
 const SW_AVATAR_CACHE = 'unibo-avatars-v1';
 const MAX_AVATAR_CACHE_ENTRIES = 180;
@@ -12,10 +12,11 @@ const PRECACHE_URLS = [
   './unino-icon.png',
   './favicon.png',
   './css/styles.css?v=83',
-  './css/unibo-redesign.css?v=8',
+  './css/unibo-redesign.css?v=9',
   './js/firebase-config.js?v=68',
-  './js/app.js?v=93',
+  './js/app.js?v=94',
   './NWUCAMP.geojson',
+  './data/campus360_default_config.json',
   './data/approved_residences.json',
   './data/nwu_timetable_weekly.json',
   './data/nwu_courses_quick_suggest.json',
@@ -93,7 +94,8 @@ self.addEventListener('activate', event => {
 
 self.addEventListener('fetch', event => {
   const req = event.request;
-  if (req.method !== 'GET') return;
+  // Never intercept non-GET or HTTP byte-range requests (critical for HTML5 video streaming)
+  if (req.method !== 'GET' || req.headers.has('range')) return;
 
   let url;
   try {

@@ -213,7 +213,6 @@ service cloud.firestore {
 
     match /stats/{doc} {
       allow read: if true;
-      allow write: if isAuthenticated() && doc != 'campus360_config';
       allow write: if isAuthenticated() && doc != 'campus360_config' && doc != 'campus_announcement';
     }
 
