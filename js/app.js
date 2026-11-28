@@ -2997,6 +2997,15 @@ function renderCommentReactionBadge(raw = {}, likes = [], postId = '', commentId
 function refreshCommentReactionUI(commentId, reactions = {}, likes = [], postId = '') {
   const normalizedReactions = normalizeReactionMap(reactions, likes || []);
   _commentStateCache[commentId] = { reactions: normalizedReactions, likes: [...(likes || [])] };
+  if (postId && _postCommentsCache.has(postId)) {
+    const entry = _postCommentsCache.get(postId);
+    const hit = (entry?.comments || []).find(c => c.id === commentId);
+    if (hit) {
+      hit.reactions = normalizedReactions;
+      hit.likes = [...(likes || [])];
+      hit.likeCount = getReactionSummary(normalizedReactions, hit.likes).total;
+    }
+  }
   const liked = (likes || []).includes(state.user?.uid);
   const currentReaction = normalizedReactions[state.user?.uid] || '';
   const total = getReactionSummary(normalizedReactions, likes).total;
@@ -3443,6 +3452,13 @@ async function deleteCommentThread(postId, commentId, source = 'feed') {
     toDelete.forEach(id => batch.delete(commentsRef.doc(id)));
     batch.update(db.collection('posts').doc(postId), { commentsCount: FieldVal.increment(-toDelete.size) });
     await batch.commit();
+    if (_postCommentsCache.has(postId)) {
+      const entry = _postCommentsCache.get(postId);
+      entry.comments = (entry.comments || []).filter(c => !toDelete.has(c.id));
+      entry.fetchedAt = Date.now();
+    }
+    state.posts = (state.posts || []).map(p => p.id === postId ? { ...p, commentsCount: Math.max(0, Number(p.commentsCount || 0) - toDelete.size) } : p);
+    refreshPostCardsUI(postId);
     closeModal();
     if (source === 'reel') openReelComments(postId, { scrollMode: 'preserve' });
     else openComments(postId, { scrollMode: 'preserve' });
@@ -4640,69 +4656,142 @@ async function migrateBase64AvatarToCloudIfNeeded() {
   }
 }
 
-// ─── R2 Cloud Media Storage ──────────────────────
-const R2_BASE = 'https://app-media.badumetsihlongwane.workers.dev/Images/';
+// ─── Azure Blob Cloud Media Storage (All App Media: Voice, Videos, Photos, Stories, Chat, 360° HD) ───
+const R2_BASE = 'https://app-media.badumetsihlongwane.workers.dev/Images/'; // Legacy prefix (read/compat only)
+
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('file-read-failed'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function inferExtFromMime(mime = '', fallback = 'bin') {
+  const m = String(mime || '').split(';')[0].trim().toLowerCase();
+  const map = {
+    'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif',
+    'audio/webm': 'webm', 'audio/ogg': 'ogg', 'audio/mp4': 'm4a', 'audio/x-m4a': 'm4a', 'audio/mpeg': 'mp3', 'audio/wav': 'wav', 'audio/aac': 'aac',
+    'video/mp4': 'mp4', 'video/webm': 'webm', 'video/quicktime': 'mov', 'video/x-matroska': 'mkv'
+  };
+  return map[m] || fallback;
+}
 
 /**
- * Upload a file to R2. Returns the public URL.
- * Path: /Images/{userId}/{timestamp}_{random}_{filename}
- * Authenticates via Firebase ID token to prevent unauthorized uploads.
+ * Upload any media file (voice notes, photos, videos, stories, chat, events, listings, residences, 360° HD)
+ * to Azure Blob Storage (`app-media` container) via the authenticated Appwrite Bridge Function.
+ * Uses direct 15-minute write-SAS PUT for fast zero-overhead uploads up to 100MB, with an automatic
+ * server-side proxy fallback for files <= 4MB (e.g. voice notes & images).
+ * Kept under both `uploadMediaToAzure` and legacy name `uploadToR2` for full compatibility.
  */
-async function uploadToR2(file, folder = '') {
-  const uid = state.user?.uid || 'anon';
-  const ts = Date.now();
-  const rand = Math.random().toString(36).slice(2, 8);
-  const safeName = (file.name || 'file').replace(/[^a-zA-Z0-9._-]/g, '_');
-  const path = folder ? `${uid}/${folder}/${ts}_${rand}_${safeName}` : `${uid}/${ts}_${rand}_${safeName}`;
-  const url = R2_BASE + path;
-  try {
-    const token = state.user ? await state.user.getIdToken() : '';
-    const headers = { 'Content-Type': file.type || 'application/octet-stream' };
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`;
-    }
-    const resp = await fetch(url, {
-      method: 'PUT',
-      body: file,
-      headers,
-      mode: 'cors'
-    });
-    if (!resp.ok) {
-      console.error('R2 upload status:', resp.status, resp.statusText);
-      throw new Error('R2 status ' + resp.status);
-    }
-    return url;
-  } catch (e) {
-    console.error('R2 upload failed:', e.message || e);
-    // Fallback to compressed base64 for images only (limited to 720px / 0.65 quality to prevent document explosion)
-    if (file.type && file.type.startsWith('image/')) {
-      console.warn('R2 unavailable, falling back to compressed base64 thumbnail');
-      return await compress(file, 720, 0.65);
-    }
-    // For video/audio — no base64 fallback possible
-    toast('Media upload failed — could not reach storage server.');
-    return null;
+async function uploadMediaToAzure(file, folder = 'general') {
+  if (!file) return null;
+  const cleanFolder = String(folder || 'general').trim().toLowerCase() || 'general';
+  let uploadFile = file;
+
+  // Auto-compress oversized non-GIF, non-360° images (> 1.8MB) so posts/chat photos upload snappily
+  const rawMime = String(file.type || '').split(';')[0].trim().toLowerCase();
+  if (rawMime.startsWith('image/') && rawMime !== 'image/gif' && cleanFolder !== 'tour360' && file.size > 1.8 * 1024 * 1024) {
+    try {
+      const compressedDataUrl = await compress(file, 1440, 0.82);
+      const compBlob = await (await fetch(compressedDataUrl)).blob();
+      if (compBlob && compBlob.size > 0 && compBlob.size < file.size) {
+        uploadFile = new File([compBlob], (file.name || 'photo.jpg').replace(/\.[^.]+$/, '') + '.jpg', { type: 'image/jpeg' });
+      }
+    } catch (_) { }
   }
+
+  const contentType = String(uploadFile.type || file.type || (cleanFolder === 'voice' ? 'audio/webm' : 'application/octet-stream')).split(';')[0].trim();
+  const ext = inferExtFromMime(contentType, cleanFolder === 'voice' ? 'webm' : 'bin');
+  const safeFileName = (uploadFile.name || `${cleanFolder}_${Date.now()}.${ext}`).replace(/[^a-zA-Z0-9._-]/g, '_');
+  const base = getAppwriteBridgeBaseUrl();
+
+  // Primary Path A: Authenticated short-lived write-SAS direct PUT to Azure Blob Storage (fast, supports up to 100MB videos)
+  try {
+    const sasResp = await postToAppwriteBridge(`${base}/media/upload-url`, {
+      folder: cleanFolder,
+      contentType,
+      fileName: safeFileName,
+      sizeBytes: uploadFile.size || 0
+    });
+    const sasJson = await sasResp.json().catch(() => null);
+    if (sasResp.ok && sasJson?.result?.uploadUrl && sasJson?.result?.mediaUrl) {
+      const putResp = await fetch(sasJson.result.uploadUrl, {
+        method: 'PUT',
+        headers: {
+          'x-ms-blob-type': 'BlockBlob',
+          'x-ms-blob-cache-control': 'public, max-age=31536000, immutable',
+          'Content-Type': sasJson.result.contentType || contentType
+        },
+        body: uploadFile,
+        mode: 'cors'
+      });
+      if (putResp.ok || putResp.status === 201) {
+        return sasJson.result.mediaUrl;
+      }
+      console.warn('Azure direct PUT status:', putResp.status, await putResp.text().catch(() => ''));
+    } else {
+      console.warn('Azure SAS request failed:', sasResp.status, sasJson?.error || '');
+    }
+  } catch (e) {
+    console.warn('Azure direct upload failed, checking proxy fallback:', e?.message || e);
+  }
+
+  // Fallback Path B: Server-side proxy through Appwrite Bridge for files <= 4MB (bulletproof for voice notes & photos)
+  if ((uploadFile.size || 0) <= 4 * 1024 * 1024) {
+    try {
+      const dataUrl = await blobToDataUrl(uploadFile);
+      const proxyResp = await postToAppwriteBridge(`${base}/media/upload`, {
+        folder: cleanFolder,
+        contentType,
+        fileName: safeFileName,
+        dataUrl
+      });
+      const proxyJson = await proxyResp.json().catch(() => null);
+      if (proxyResp.ok && proxyJson?.result?.mediaUrl) {
+        return proxyJson.result.mediaUrl;
+      }
+      console.error('Azure proxy upload failed:', proxyResp.status, proxyJson?.error || '');
+    } catch (e2) {
+      console.error('Azure proxy upload error:', e2?.message || e2);
+    }
+  }
+
+  // Offline / last-resort image thumbnail fallback (keeps post creation resilient)
+  if (contentType.startsWith('image/') && cleanFolder !== 'tour360') {
+    console.warn('Azure media unavailable, falling back to compressed thumbnail');
+    return await compress(uploadFile, 720, 0.65);
+  }
+  toast('Media upload failed — please check your connection and try again.');
+  return null;
 }
 
-/** Delete a file from R2 using authenticated DELETE */
-async function deleteFromR2(fileUrl) {
-  if (!fileUrl || !fileUrl.startsWith(R2_BASE)) return false;
-  try {
-    const token = state.user ? await state.user.getIdToken() : '';
-    const headers = {};
-    if (token) headers['Authorization'] = `Bearer ${token}`;
-    const resp = await fetch(fileUrl, {
-      method: 'DELETE',
-      headers,
-      mode: 'cors'
-    });
-    return resp.ok;
-  } catch (e) {
-    console.warn('R2 delete failed:', e.message || e);
-    return false;
+const uploadToR2 = uploadMediaToAzure;
+
+/** Delete a media file from Azure Blob Storage (or safely ignore dead legacy R2 URLs) */
+async function deleteMediaFromAzure(fileUrl) {
+  const url = String(fileUrl || '').trim();
+  if (!url) return false;
+  if (url.includes('.blob.core.windows.net/profile-pictures/')) {
+    const res = await deleteProfilePictureFromAzure('', url).catch(() => ({ deleted: false }));
+    return !!res?.deleted;
   }
+  if (url.includes('.blob.core.windows.net/app-media/')) {
+    try {
+      const base = getAppwriteBridgeBaseUrl();
+      const resp = await postToAppwriteBridge(`${base}/media/delete`, { mediaUrl: url });
+      const data = await resp.json().catch(() => null);
+      return !!(resp.ok && data?.result?.deleted);
+    } catch (e) {
+      console.warn('Azure media delete failed:', e?.message || e);
+      return false;
+    }
+  }
+  return false;
 }
+
+const deleteFromR2 = deleteMediaFromAzure;
 
 /** Quick local preview (for showing before upload finishes) */
 function localPreview(file) {
@@ -5409,6 +5498,17 @@ function clearOfflineSessionCache() {
     localStorage.removeItem(OFFLINE_SESSION_KEY);
     localStorage.removeItem(OFFLINE_FEED_KEY);
     localStorage.removeItem(CURATED_TIMETABLE_KEY);
+    localStorage.removeItem(DM_LIST_STORAGE_KEY);
+  } catch (_) { }
+  try {
+    _dmConvoDocCache.clear();
+    _dmMessagesCache.clear();
+    _dmConvosListCache = [];
+    _groupDocCache.clear();
+    _groupMessagesCache.clear();
+    _postCommentsCache.clear();
+    _exploreUsersLastFetchedAt = 0;
+    allExploreUsers = [];
   } catch (_) { }
 }
 
@@ -8460,8 +8560,8 @@ function navigate(page, options = {}) {
   _pruneObj(_postTextStore, 100);
   _pruneObj(_postTextLimit, 100);
 
-  // Keep map references in sync; stale handles can outlive screen transitions.
-  destroyRadarMapInstance();
+  // Park map cleanly without destroying WebGL context or tiles so returning to Explore is instant!
+  parkRadarMapInstance();
   if (previousPage === 'explore' && page !== 'explore') {
     _pendingMapDestination = null;
     _pendingRadarPinnedPoint = null;
@@ -11926,10 +12026,33 @@ async function toggleLike(pid) {
   await reactToPost(pid, '❤️', 'feed');
 }
 
-// ─── Comments with Replies ────────────────────────────────────
+// ─── Comments with Replies & Instant Session Cache ────────────
 let _commentReplyTo = null; // { id, authorName } or null
 let _sendingComment = false;
 const _commentStateCache = {};
+const _postCommentsCache = new Map();
+const POST_COMMENTS_CACHE_MAX = 40;
+const POST_COMMENTS_FRESH_MS = 20000;
+
+function setPostCommentsCache(postId, postData, comments) {
+  if (!postId) return;
+  _postCommentsCache.set(postId, {
+    postData: postData || null,
+    comments: Array.isArray(comments) ? comments : [],
+    fetchedAt: Date.now()
+  });
+  if (_postCommentsCache.size > POST_COMMENTS_CACHE_MAX) {
+    const oldest = _postCommentsCache.keys().next().value;
+    if (oldest) _postCommentsCache.delete(oldest);
+  }
+}
+
+function buildCommentsSignature(comments = []) {
+  return (comments || [])
+    .map(c => `${c.id}:${(c.likes || []).length}:${Object.keys(c.reactions || {}).length}:${c.text || ''}:${c.imageURL || ''}`)
+    .sort()
+    .join('|');
+}
 
 async function toggleCommentLike(cid, pid) {
   await reactToComment(pid, cid, '❤️', 'feed');
@@ -11941,194 +12064,230 @@ async function openComments(postId, options = {}) {
   const existingList = $('#comments-container');
   const prevListScroll = existingList ? existingList.scrollTop : 0;
   const isExistingCommentsModal = modalBg?.style.display === 'flex' && !!modalInner?.querySelector('.comment-modal-body');
+
+  const renderCommentsUI = (postData, comments = [], { updateListOnly = false } = {}) => {
+    comments.forEach(c => { c.likeCount = getReactionSummary(c.reactions, c.likes || []).total; });
+
+    const topLevel = comments.filter(c => !c.replyTo);
+    const replies = comments.filter(c => c.replyTo);
+
+    topLevel.sort((a, b) => b.likeCount - a.likeCount || (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
+    replies.sort((a, b) => (a.createdAt?.seconds || 0) - (b.createdAt?.seconds || 0));
+
+    const commentById = {};
+    comments.forEach(c => {
+      commentById[c.id] = c;
+      _commentStateCache[c.id] = {
+        reactions: normalizeReactionMap(c.reactions, c.likes || []),
+        likes: [...(c.likes || [])]
+      };
+    });
+    const findRootCommentId = (c) => {
+      let cur = c;
+      let guard = 0;
+      while (cur && cur.replyTo && commentById[cur.replyTo] && guard < 20) {
+        cur = commentById[cur.replyTo];
+        guard++;
+      }
+      return cur?.replyTo || cur?.id || '';
+    };
+    const replyMap = {};
+    replies.forEach(r => {
+      const rootId = findRootCommentId(r);
+      if (!rootId) return;
+      if (!replyMap[rootId]) replyMap[rootId] = [];
+      replyMap[rootId].push(r);
+    });
+
+    function renderComment(c, isReply = false) {
+      const liked = (c.likes || []).includes(state.user.uid);
+      const myReaction = getUserReaction(c.reactions, c.likes || []);
+      const cReplies = isReply ? [] : (replyMap[c.id] || []);
+      const hiddenIdentity = !!c.isAnonymous || (!!postData?.isAnonymous && c.authorId === postData.authorId);
+      const resolvedAuthor = hiddenIdentity
+        ? { name: 'Anonymous', photo: null }
+        : getResolvedUserIdentity(c.authorId, c.authorName || 'Student', c.authorPhoto || null);
+      const displayName = resolvedAuthor.name;
+      const displayPhoto = resolvedAuthor.photo;
+      const target = c.replyTo ? commentById[c.replyTo] : null;
+      const targetHidden = !!target && (!!target.isAnonymous || (!!postData?.isAnonymous && target.authorId === postData.authorId));
+      const targetDisplayName = target ? (targetHidden ? 'Anonymous' : (target.authorName || 'User')) : '';
+      const replyTargetTag = target ? `<span class="comment-reply-arrow">▸</span><span class="comment-reply-target">${esc(target.authorId === state.user.uid ? 'you' : targetDisplayName)}</span>` : '';
+      const profileClick = hiddenIdentity && c.authorId !== state.user.uid
+        ? `onclick="openAnonPostActions('${c.authorId}')"`
+        : hiddenIdentity ? '' : `onclick="closeModal();openProfile('${c.authorId}')"`;
+      const authorClickStyle = (hiddenIdentity && c.authorId === state.user.uid) ? '' : 'style="cursor:pointer"';
+      const reactionBadgeHtml = renderCommentReactionBadge(c.reactions, c.likes || [], postId, c.id);
+
+      return `
+        <div class="comment-item ${isReply ? 'reply-item' : ''}" id="c-${c.id}" data-comment-id="${c.id}" data-post-id="${postId}" data-author-id="${c.authorId || ''}">
+          <div class="comment-avatar-col" ${profileClick} ${authorClickStyle}>
+            ${hiddenIdentity ? `<div class="${isReply ? 'avatar-xs' : 'avatar-sm'} anon-avatar">${uiIcon('ghost', isReply ? 13 : 15)}</div>` : avatar(displayName, displayPhoto, isReply ? 'avatar-xs' : 'avatar-sm')}
+          </div>
+          <div class="comment-content-col">
+             <div class="comment-bubble enhanced">
+                <div class="comment-header">
+                    <span class="comment-author" ${profileClick} ${authorClickStyle}>${esc(displayName)}</span>${replyTargetTag}
+                </div>
+                <div class="comment-text">${esc(c.text)}</div>
+                ${c.imageURL ? `<img src="${c.imageURL}" class="comment-inline-image" onclick="viewImage('${c.imageURL}')">` : ''}
+                ${reactionBadgeHtml}
+             </div>
+             <div class="comment-actions-row">
+               <span class="comment-time">${timeAgo(c.createdAt) || 'Just now'}</span>
+               <button class="c-act like-only ${liked ? 'liked' : ''}" onclick="handleCommentHeartClick('${postId}','${c.id}','feed')" onmousedown="startCommentHeartHold('${postId}','${c.id}','feed','${myReaction || ''}', event)" onmouseup="endCommentHeartHold(event)" onmouseleave="endCommentHeartHold(event)" ontouchstart="startCommentHeartHold('${postId}','${c.id}','feed','${myReaction || ''}', event)" ontouchend="endCommentHeartHold(event)" ontouchcancel="endCommentHeartHold(event)" title="Like comment">${renderCommentLikeMarkup(liked, c.likeCount || 0, myReaction || '')}</button>
+               <button class="c-act c-react-btn ${myReaction && myReaction !== '❤️' ? 'reacted' : ''}" onclick="openCommentReactionPicker('${postId}','${c.id}','feed','${myReaction || ''}', event)" title="React with emoji">${myReaction && myReaction !== '❤️' ? `${myReaction} React` : 'React'}</button>
+               <button class="c-act c-reply-btn" onclick="setCommentReply('${c.id}','${escJs(displayName)}')">Reply</button>
+             </div>
+             ${cReplies.length ? `
+               <button class="toggle-replies-btn" onclick="toggleCommentReplies(this)">
+                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg>
+                 View ${cReplies.length} repl${cReplies.length === 1 ? 'y' : 'ies'}
+               </button>
+               <div class="comment-replies" style="display:none">
+                 ${cReplies.map(r => renderComment(r, true)).join('')}
+               </div>` : ''}
+          </div>
+        </div>`;
+    }
+
+    const treeHtml = !comments.length
+      ? '<p class="empty-msg" style="text-align:center;padding:20px;color:var(--text-tertiary)">No comments. be the first.</p>'
+      : topLevel.map(c => renderComment(c)).join('');
+
+    if (updateListOnly) {
+      const curList = document.getElementById('comments-container');
+      if (!curList || curList.dataset.postId !== postId) return;
+      const savedScroll = curList.scrollTop;
+      curList.innerHTML = treeHtml;
+      bindCommentLongPress(curList, postId, 'feed', postData?.authorId || '');
+      curList.scrollTop = savedScroll;
+      return;
+    }
+
+    _commentReplyTo = null;
+    _pendingCommentImageFile = null;
+    const forceAnon = !!postData?.isAnonymous && postData?.authorId === state.user.uid;
+    const supportsAnonChoice = !!postData?.isAnonymous && postData?.authorId !== state.user.uid;
+    _commentAnonChoice = forceAnon ? true : (supportsAnonChoice ? true : false);
+
+    const commentModalHtml = `
+      <div class="modal-header"><h2>Comments</h2><button class="icon-btn" onclick="closeModal()">&times;</button></div>
+      <div class="modal-body comment-modal-body" style="display:flex;flex-direction:column;height:72vh;padding:0">
+        <div id="comments-container" class="comments-scroll" data-post-id="${postId}" style="flex:1;overflow-y:auto;padding:14px 14px 8px">
+          ${treeHtml}
+        </div>
+        <div id="comment-reply-indicator" class="reply-indicator" style="display:none">
+          <span id="comment-reply-label"></span>
+          <button onclick="clearCommentReply()">&times;</button>
+        </div>
+        <div class="comment-input-wrap modern" style="position:sticky;bottom:0;flex-shrink:0">
+          ${postData?.isAnonymous ? `<label class="comment-anon-row">
+            <input type="checkbox" id="comment-anon-toggle" ${_commentAnonChoice ? 'checked' : ''} ${forceAnon ? 'disabled' : ''} onchange="setCommentAnonChoice(this.checked)">
+            <span>${forceAnon ? 'Your comments stay anonymous on your post' : 'Comment anonymously'}</span>
+          </label>` : ''}
+          <div id="comment-img-preview" class="comment-img-preview" style="display:none"></div>
+          <div class="chat-bar comment-chat-bar">
+            <label class="add-photo-btn chat-attach-btn comment-attach-btn" title="Add sticker/image">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+              <input type="file" hidden accept="image/*" id="comment-image-input">
+            </label>
+            <textarea id="comment-input" rows="1" placeholder="Write a comment..." autocomplete="off"></textarea>
+            <button class="send-btn" onclick="postComment('${postId}')"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg></button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    if (modalBg?.style.display === 'flex' && $('#modal-inner')) {
+      $('#modal-inner').innerHTML = commentModalHtml;
+    } else {
+      openModal(commentModalHtml);
+    }
+
+    const cInput = $('#comment-input');
+    if (cInput) {
+      cInput.style.height = '40px';
+      cInput.addEventListener('input', () => {
+        cInput.style.height = '40px';
+        cInput.style.height = `${Math.min(cInput.scrollHeight, 88)}px`;
+      });
+      cInput.addEventListener('keydown', e => {
+        if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          postComment(postId);
+        }
+      });
+    }
+    const cImgInput = $('#comment-image-input');
+    if (cImgInput) {
+      cImgInput.onchange = e => {
+        const f = e.target.files?.[0];
+        if (!f) return;
+        _pendingCommentImageFile = f;
+        const prev = $('#comment-img-preview');
+        if (prev) {
+          prev.innerHTML = `<div class="comment-img-preview-item"><img src="${URL.createObjectURL(f)}"><button type="button" class="image-preview-remove" onclick="clearCommentImage()">&times;</button></div>`;
+          prev.style.display = 'block';
+        }
+      };
+    }
+
+    const commentsList = $('#comments-container');
+    if (commentsList) {
+      bindCommentLongPress(commentsList, postId, 'feed', postData?.authorId || '');
+      requestAnimationFrame(() => {
+        if (options.focusCommentId) {
+          document.getElementById(`c-${options.focusCommentId}`)?.scrollIntoView({ block: 'nearest' });
+        } else if (options.scrollMode === 'preserve') {
+          commentsList.scrollTop = prevListScroll;
+        }
+      });
+    }
+  };
+
+  const cached = _postCommentsCache.get(postId) || null;
+  const knownPost = cached?.postData || (state.posts || []).find(p => p.id === postId) || null;
+
+  // Instant 0ms open from cache — zero spinner when reopening comments!
+  if (cached) {
+    renderCommentsUI(knownPost, cached.comments, { updateListOnly: false });
+    const ageMs = Date.now() - (cached.fetchedAt || 0);
+    if (!options.forceRefresh && ageMs < POST_COMMENTS_FRESH_MS) return;
+    // Silent background refresh — only touches DOM if comments actually changed!
+    const prevSig = buildCommentsSignature(cached.comments);
+    db.collection('posts').doc(postId).collection('comments').limit(100).get().then(snap => {
+      const freshComments = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+      setPostCommentsCache(postId, knownPost, freshComments);
+      if (buildCommentsSignature(freshComments) !== prevSig) {
+        renderCommentsUI(knownPost, freshComments, { updateListOnly: true });
+      }
+    }).catch(() => { });
+    return;
+  }
+
+  // First open for this post: show spinner only once, fetch in parallel, cache immediately
   const loadingHtml = `
     <div class="modal-header"><h2>Comments</h2><button class="icon-btn" onclick="closeModal()">&times;</button></div>
     <div class="modal-body comment-modal-body" style="display:flex;align-items:center;justify-content:center;height:72vh;padding:0">
       <span class="inline-spinner" style="width:28px;height:28px;color:var(--accent)"></span>
     </div>
   `;
-  if (isExistingCommentsModal) {
-    modalInner.innerHTML = loadingHtml;
-  } else {
-    openModal(loadingHtml);
-  }
-  let postData = null;
+  if (isExistingCommentsModal) modalInner.innerHTML = loadingHtml;
+  else openModal(loadingHtml);
+
+  let postData = knownPost;
   let comments = [];
   try {
-    const postDoc = await db.collection('posts').doc(postId).get();
-    postData = postDoc.exists ? postDoc.data() : null;
-    const snap = await db.collection('posts').doc(postId).collection('comments').limit(100).get();
+    const tasks = [db.collection('posts').doc(postId).collection('comments').limit(100).get()];
+    if (!postData) tasks.push(db.collection('posts').doc(postId).get());
+    const [snap, postDoc] = await Promise.all(tasks);
+    if (!postData && postDoc?.exists) postData = { id: postDoc.id, ...postDoc.data() };
     comments = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    setPostCommentsCache(postId, postData, comments);
   } catch (e) { console.error(e); }
 
-  // Process reactions
-  comments.forEach(c => { c.likeCount = getReactionSummary(c.reactions, c.likes || []).total; });
-
-  const topLevel = comments.filter(c => !c.replyTo);
-  const replies = comments.filter(c => c.replyTo);
-
-  // Sort: Top (likes) -> Newest
-  topLevel.sort((a, b) => b.likeCount - a.likeCount || (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
-  // Replies: Chronological
-  replies.sort((a, b) => (a.createdAt?.seconds || 0) - (b.createdAt?.seconds || 0));
-
-  // Build flattened reply buckets keyed by root top-level comment so deep replies never indent off-screen
-  const commentById = {};
-  comments.forEach(c => {
-    commentById[c.id] = c;
-    _commentStateCache[c.id] = {
-      reactions: normalizeReactionMap(c.reactions, c.likes || []),
-      likes: [...(c.likes || [])]
-    };
-  });
-  const findRootCommentId = (c) => {
-    let cur = c;
-    let guard = 0;
-    while (cur && cur.replyTo && commentById[cur.replyTo] && guard < 20) {
-      cur = commentById[cur.replyTo];
-      guard++;
-    }
-    return cur?.replyTo || cur?.id || '';
-  };
-  const replyMap = {};
-  replies.forEach(r => {
-    const rootId = findRootCommentId(r);
-    if (!rootId) return;
-    if (!replyMap[rootId]) replyMap[rootId] = [];
-    replyMap[rootId].push(r);
-  });
-
-  _commentReplyTo = null;
-  _pendingCommentImageFile = null;
-  const forceAnon = !!postData?.isAnonymous && postData?.authorId === state.user.uid;
-  const supportsAnonChoice = !!postData?.isAnonymous && postData?.authorId !== state.user.uid;
-  _commentAnonChoice = forceAnon ? true : (supportsAnonChoice ? true : false);
-
-  function renderComment(c, isReply = false) {
-    const liked = (c.likes || []).includes(state.user.uid);
-    const myReaction = getUserReaction(c.reactions, c.likes || []);
-    const cReplies = isReply ? [] : (replyMap[c.id] || []);
-    const hiddenIdentity = !!c.isAnonymous || (!!postData?.isAnonymous && c.authorId === postData.authorId);
-    const displayName = hiddenIdentity ? 'Anonymous' : c.authorName;
-    const displayPhoto = hiddenIdentity ? null : c.authorPhoto;
-    const target = c.replyTo ? commentById[c.replyTo] : null;
-    const targetHidden = !!target && (!!target.isAnonymous || (!!postData?.isAnonymous && target.authorId === postData.authorId));
-    const targetDisplayName = target ? (targetHidden ? 'Anonymous' : (target.authorName || 'User')) : '';
-    const replyTargetTag = target ? `<span class="comment-reply-arrow">▸</span><span class="comment-reply-target">${esc(target.authorId === state.user.uid ? 'you' : targetDisplayName)}</span>` : '';
-    const profileClick = hiddenIdentity && c.authorId !== state.user.uid
-      ? `onclick="openAnonPostActions('${c.authorId}')"`
-      : hiddenIdentity ? '' : `onclick="closeModal();openProfile('${c.authorId}')"`;
-    const authorClickStyle = (hiddenIdentity && c.authorId === state.user.uid) ? '' : 'style="cursor:pointer"';
-    const reactionBadgeHtml = renderCommentReactionBadge(c.reactions, c.likes || [], postId, c.id);
-
-    return `
-      <div class="comment-item ${isReply ? 'reply-item' : ''}" id="c-${c.id}" data-comment-id="${c.id}" data-post-id="${postId}" data-author-id="${c.authorId || ''}">
-        <div class="comment-avatar-col" ${profileClick} ${authorClickStyle}>
-          ${hiddenIdentity ? `<div class="${isReply ? 'avatar-xs' : 'avatar-sm'} anon-avatar">${uiIcon('ghost', isReply ? 13 : 15)}</div>` : avatar(displayName, displayPhoto, isReply ? 'avatar-xs' : 'avatar-sm')}
-        </div>
-        <div class="comment-content-col">
-           <div class="comment-bubble enhanced">
-              <div class="comment-header">
-                  <span class="comment-author" ${profileClick} ${authorClickStyle}>${esc(displayName)}</span>${replyTargetTag}
-              </div>
-              <div class="comment-text">${esc(c.text)}</div>
-              ${c.imageURL ? `<img src="${c.imageURL}" class="comment-inline-image" onclick="viewImage('${c.imageURL}')">` : ''}
-              ${reactionBadgeHtml}
-           </div>
-           <div class="comment-actions-row">
-             <span class="comment-time">${timeAgo(c.createdAt)}</span>
-             <button class="c-act like-only ${liked ? 'liked' : ''}" onclick="handleCommentHeartClick('${postId}','${c.id}','feed')" onmousedown="startCommentHeartHold('${postId}','${c.id}','feed','${myReaction || ''}', event)" onmouseup="endCommentHeartHold(event)" onmouseleave="endCommentHeartHold(event)" ontouchstart="startCommentHeartHold('${postId}','${c.id}','feed','${myReaction || ''}', event)" ontouchend="endCommentHeartHold(event)" ontouchcancel="endCommentHeartHold(event)" title="Like comment">${renderCommentLikeMarkup(liked, c.likeCount || 0, myReaction || '')}</button>
-             <button class="c-act c-react-btn ${myReaction && myReaction !== '❤️' ? 'reacted' : ''}" onclick="openCommentReactionPicker('${postId}','${c.id}','feed','${myReaction || ''}', event)" title="React with emoji">${myReaction && myReaction !== '❤️' ? `${myReaction} React` : 'React'}</button>
-             <button class="c-act c-reply-btn" onclick="setCommentReply('${c.id}','${escJs(displayName)}')">Reply</button>
-           </div>
-           ${cReplies.length ? `
-             <button class="toggle-replies-btn" onclick="toggleCommentReplies(this)">
-               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg>
-               View ${cReplies.length} repl${cReplies.length === 1 ? 'y' : 'ies'}
-             </button>
-             <div class="comment-replies" style="display:none">
-               ${cReplies.map(r => renderComment(r, true)).join('')}
-             </div>` : ''}
-        </div>
-      </div>`;
-  }
-
-  function renderCommentTree() {
-    if (!comments.length) return '<p class="empty-msg" style="text-align:center;padding:20px;color:var(--text-tertiary)">No comments. be the first.</p>';
-    return topLevel.map(c => renderComment(c)).join('');
-  }
-
-  const commentModalHtml = `
-    <div class="modal-header"><h2>Comments</h2><button class="icon-btn" onclick="closeModal()">&times;</button></div>
-    <div class="modal-body comment-modal-body" style="display:flex;flex-direction:column;height:72vh;padding:0">
-      <div id="comments-container" class="comments-scroll" data-post-id="${postId}" style="flex:1;overflow-y:auto;padding:14px 14px 8px">
-        ${renderCommentTree()}
-      </div>
-      <div id="comment-reply-indicator" class="reply-indicator" style="display:none">
-        <span id="comment-reply-label"></span>
-        <button onclick="clearCommentReply()">&times;</button>
-      </div>
-      <div class="comment-input-wrap modern" style="position:sticky;bottom:0;flex-shrink:0">
-        ${postData?.isAnonymous ? `<label class="comment-anon-row">
-          <input type="checkbox" id="comment-anon-toggle" ${_commentAnonChoice ? 'checked' : ''} ${forceAnon ? 'disabled' : ''} onchange="setCommentAnonChoice(this.checked)">
-          <span>${forceAnon ? 'Your comments stay anonymous on your post' : 'Comment anonymously'}</span>
-        </label>` : ''}
-        <div id="comment-img-preview" class="comment-img-preview" style="display:none"></div>
-        <div class="chat-bar comment-chat-bar">
-          <label class="add-photo-btn chat-attach-btn comment-attach-btn" title="Add sticker/image">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
-            <input type="file" hidden accept="image/*" id="comment-image-input">
-          </label>
-          <textarea id="comment-input" rows="1" placeholder="Write a comment..." autocomplete="off"></textarea>
-          <button class="send-btn" onclick="postComment('${postId}')"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg></button>
-        </div>
-      </div>
-    </div>
-  `;
-
-  const activeInner = $('#modal-inner');
-  if (!activeInner) return;
-  activeInner.innerHTML = commentModalHtml;
-
-  const cInput = $('#comment-input');
-  if (cInput) {
-    cInput.style.height = '40px';
-    cInput.addEventListener('input', () => {
-      cInput.style.height = '40px';
-      cInput.style.height = `${Math.min(cInput.scrollHeight, 88)}px`;
-    });
-    cInput.addEventListener('keydown', e => {
-      if (e.key === 'Enter' && !e.shiftKey) {
-        e.preventDefault();
-        postComment(postId);
-      }
-    });
-  }
-  const cImgInput = $('#comment-image-input');
-  if (cImgInput) {
-    cImgInput.onchange = e => {
-      const f = e.target.files?.[0];
-      if (!f) return;
-      _pendingCommentImageFile = f;
-      const prev = $('#comment-img-preview');
-      if (prev) {
-        prev.innerHTML = `<div class="comment-img-preview-item"><img src="${URL.createObjectURL(f)}"><button type="button" class="image-preview-remove" onclick="clearCommentImage()">&times;</button></div>`;
-        prev.style.display = 'block';
-      }
-    };
-  }
-
-  const commentsList = $('#comments-container');
-  if (commentsList) {
-    bindCommentLongPress(commentsList, postId, 'feed', postData?.authorId || '');
-    requestAnimationFrame(() => {
-      if (options.focusCommentId) {
-        document.getElementById(`c-${options.focusCommentId}`)?.scrollIntoView({ block: 'nearest' });
-      } else if (options.scrollMode === 'preserve') {
-        commentsList.scrollTop = prevListScroll;
-      }
-    });
-  }
+  renderCommentsUI(postData, comments, { updateListOnly: false });
 }
 
 function setCommentAnonChoice(next) {
@@ -12204,43 +12363,32 @@ async function postComment(postId) {
   }
   _lastFeedCommentSubmit = { key: dedupeKey, at: Date.now() };
   try {
-    const pDoc = await db.collection('posts').doc(postId).get();
-    const postData = pDoc.exists ? pDoc.data() : null;
+    let postData = _postCommentsCache.get(postId)?.postData || (state.posts || []).find(p => p.id === postId) || null;
+    if (!postData) {
+      const pDoc = await db.collection('posts').doc(postId).get();
+      postData = pDoc.exists ? pDoc.data() : null;
+    }
     const isAnonThread = !!postData?.isAnonymous;
     const forceAnon = isAnonThread && postData?.authorId === state.user.uid;
     const commentAnon = forceAnon ? true : (isAnonThread ? !!_commentAnonChoice : false);
-    let imageURL = null;
-    if (imgFile) imageURL = await uploadToR2(imgFile, 'comments');
-    const docRef = await db.collection('posts').doc(postId).collection('comments').add({
-      text: text || '', imageURL,
-      authorId: state.user.uid, authorName: commentAnon ? 'Anonymous' : state.profile.displayName,
-      authorPhoto: commentAnon ? null : (state.profile.photoURL || null), isAnonymous: commentAnon,
-      likes: [],
-      replyTo: replyTo || null,
-      createdAt: FieldVal.serverTimestamp()
-    });
-    shadowSyncComment(postId, docRef.id, {
-      authorId: state.user.uid,
-      authorName: commentAnon ? 'Anonymous' : state.profile.displayName,
-      text: text || '',
-      createdAt: new Date().toISOString()
-    });
-    await db.collection('posts').doc(postId).update({ commentsCount: FieldVal.increment(1) });
+    const commentRef = db.collection('posts').doc(postId).collection('comments').doc();
+    const realCommentId = commentRef.id;
+    const displayName = commentAnon ? 'Anonymous' : state.profile.displayName;
+    const displayPhoto = commentAnon ? null : (resolvePublicPhotoUrl(state.profile.photoURL || '') || null);
+    const localImgPreview = imgFile ? URL.createObjectURL(imgFile) : null;
 
-    if (postData) addNotification(postData.authorId, 'comment', 'commented on your post', { postId }, { anonymous: commentAnon });
-
-    // Silent UI update: append new comment without rebuilding modal.
+    // Instant optimistic insertion with the real pre-generated Firestore comment ID!
     const list = $('#comments-container');
+    let insertedNode = null;
     if (list) {
-      const displayName = commentAnon ? 'Anonymous' : state.profile.displayName;
-      const displayPhoto = commentAnon ? null : (state.profile.photoURL || null);
-      const tempId = `tmp-${Date.now()}`;
+      list.querySelector('.empty-msg')?.remove();
       const node = document.createElement('div');
       node.className = replyTo ? 'comment-item reply-item' : 'comment-item';
-      node.id = `c-${tempId}`;
-      node.dataset.commentId = tempId;
+      node.id = `c-${realCommentId}`;
+      node.dataset.commentId = realCommentId;
+      node.dataset.postId = postId;
       node.dataset.authorId = state.user.uid;
-      _commentStateCache[tempId] = { reactions: {}, likes: [] };
+      _commentStateCache[realCommentId] = { reactions: {}, likes: [] };
       const dynProfileClick = commentAnon ? '' : `onclick="closeModal();openProfile('${state.user.uid}')" style="cursor:pointer"`;
       node.innerHTML = `
         <div class="comment-avatar-col" ${dynProfileClick}>${commentAnon ? '<div class="avatar-sm anon-avatar">👻</div>' : avatar(displayName, displayPhoto, 'avatar-sm')}</div>
@@ -12248,17 +12396,18 @@ async function postComment(postId) {
           <div class="comment-bubble enhanced">
             <div class="comment-header"><span class="comment-author" ${dynProfileClick}>${esc(displayName)}</span></div>
             <div class="comment-text">${esc(text || '')}</div>
-            ${imageURL ? `<img src="${imageURL}" class="comment-inline-image" onclick="viewImage('${imageURL}')">` : ''}
-            <div class="comment-reaction-badge-slot" id="crb-${tempId}"></div>
+            ${localImgPreview ? `<img src="${localImgPreview}" class="comment-inline-image" data-pending-img="1">` : ''}
+            <div class="comment-reaction-badge-slot" id="crb-${realCommentId}"></div>
           </div>
           <div class="comment-actions-row">
             <span class="comment-time">Just now</span>
-            <button class="c-act like-only" type="button" disabled title="Syncing...">${renderCommentLikeMarkup(false, 0, '')}</button>
-            <button class="c-act c-react-btn" onclick="openCommentReactionPicker('${postId}','${tempId}','feed','', event)" title="React with emoji">😊 React</button>
-            <button class="c-act c-reply-btn" onclick="setCommentReply('${tempId}','${escJs(displayName)}')">Reply</button>
+            <button class="c-act like-only" type="button" onclick="handleCommentHeartClick('${postId}','${realCommentId}','feed')" title="Like comment">${renderCommentLikeMarkup(false, 0, '')}</button>
+            <button class="c-act c-react-btn" onclick="openCommentReactionPicker('${postId}','${realCommentId}','feed','', event)" title="React with emoji">React</button>
+            <button class="c-act c-reply-btn" onclick="setCommentReply('${realCommentId}','${escJs(displayName)}')">Reply</button>
           </div>
         </div>
       `;
+      insertedNode = node;
       if (replyTo) {
         const parentItem = list.querySelector(`#c-${replyTo}`);
         if (parentItem) {
@@ -12301,6 +12450,45 @@ async function postComment(postId) {
     _commentReplyTo = null;
     clearCommentImage();
     clearCommentReply();
+
+    let imageURL = null;
+    if (imgFile) {
+      imageURL = await uploadMediaToAzure(imgFile, 'comments');
+      if (insertedNode && imageURL) {
+        const imgEl = insertedNode.querySelector('img[data-pending-img]');
+        if (imgEl) {
+          imgEl.src = imageURL;
+          imgEl.onclick = () => viewImage(imageURL);
+          imgEl.removeAttribute('data-pending-img');
+        }
+      }
+    }
+    const commentDoc = {
+      text: text || '', imageURL,
+      authorId: state.user.uid, authorName: displayName,
+      authorPhoto: displayPhoto, isAnonymous: commentAnon,
+      likes: [],
+      replyTo: replyTo || null,
+      createdAt: FieldVal.serverTimestamp()
+    };
+    await commentRef.set(commentDoc);
+    // Keep session comments cache updated so reopening this post's comments is instant & fresh!
+    const existingCache = _postCommentsCache.get(postId);
+    const cachedObj = { ...commentDoc, id: realCommentId, createdAt: { seconds: Math.floor(Date.now() / 1000) } };
+    if (existingCache) {
+      existingCache.comments = [cachedObj, ...(existingCache.comments || [])];
+      existingCache.fetchedAt = Date.now();
+    } else {
+      setPostCommentsCache(postId, postData, [cachedObj]);
+    }
+    shadowSyncComment(postId, realCommentId, {
+      authorId: state.user.uid,
+      authorName: displayName,
+      text: text || '',
+      createdAt: new Date().toISOString()
+    });
+    db.collection('posts').doc(postId).update({ commentsCount: FieldVal.increment(1) }).catch(() => { });
+    if (postData) addNotification(postData.authorId, 'comment', 'commented on your post', { postId }, { anonymous: commentAnon });
     state.posts = (state.posts || []).map(p => p.id === postId ? { ...p, commentsCount: Number(p.commentsCount || 0) + 1 } : p);
     refreshPostCardsUI(postId);
   } catch (e) { console.error(e); toast('Failed'); }
@@ -13135,9 +13323,11 @@ No</textarea></div>
 // ══════════════════════════════════════════════════
 let exploreView = 'radar';
 let allExploreUsers = [];
+let _exploreUsersLastFetchedAt = 0;
 
 function renderExplore() {
   if (!['radar', 'list', 'events'].includes(exploreView)) exploreView = 'radar';
+  parkRadarMapInstance();
   const c = $('#content');
   c.innerHTML = `
     <div class="explore-page">
@@ -13151,7 +13341,7 @@ function renderExplore() {
         <button class="explore-toggle-btn ${exploreView === 'events' ? 'active' : ''}" data-v="events">${uiIcon('calendar', 14)} Events</button>
       </div>
       <div id="explore-body">
-        <div style="padding:40px;text-align:center"><span class="inline-spinner" style="width:28px;height:28px;color:var(--accent)"></span></div>
+        ${allExploreUsers.length ? '' : '<div style="padding:40px;text-align:center"><span class="inline-spinner" style="width:28px;height:28px;color:var(--accent)"></span></div>'}
       </div>
     </div>
   `;
@@ -13166,16 +13356,26 @@ function renderExplore() {
   $$('.explore-toggle-btn').forEach(btn => {
     btn.onclick = () => switchExploreView(btn.dataset.v || 'radar');
   });
-  loadExploreUsers();
+
+  // Render immediately from cached Explore users & parked map (0ms, zero map reload!), then refresh silently if stale
+  if (allExploreUsers.length) {
+    renderExploreView();
+    if ((Date.now() - _exploreUsersLastFetchedAt) > 90000) {
+      loadExploreUsers({ background: true });
+    }
+  } else {
+    loadExploreUsers({ background: false });
+  }
 }
 
-async function loadExploreUsers() {
+async function loadExploreUsers({ background = false } = {}) {
   try {
     // Load events in parallel with users
     const [snap] = await Promise.all([
       db.collection('users').get(),
       loadCampusEvents()
     ]);
+    _exploreUsersLastFetchedAt = Date.now();
     const myMajor = state.profile.major || '';
     const myModules = normalizeModules(state.profile.modules || []);
     const myYear = state.profile.year || '';
@@ -13217,11 +13417,20 @@ async function loadExploreUsers() {
         return { ...u, isFriend, sharedModules: shared, proximity, nearbyScore, distanceKm: nearby.distanceKm, nearbySource: nearby.source, affinityScore };
       })
       .sort((a, b) => b.affinityScore - a.affinityScore || (a.distanceKm || Infinity) - (b.distanceKm || Infinity));
-    renderExploreView();
+    if (state.page !== 'explore') return;
+    if (background && exploreView === 'radar' && typeof window._reapplyRadarFilter === 'function' && document.getElementById('radar-map')) {
+      // Update radar markers & cards in-place without recreating the DOM or map!
+      window._reapplyRadarFilter(window._radarSearchQuery || '');
+    } else {
+      renderExploreView();
+    }
   } catch (e) {
     console.error(e);
-    const body = $('#explore-body');
-    if (body) body.innerHTML = '<div class="empty-state"><h3>Could not load students</h3></div>';
+    if (!background) {
+      parkRadarMapInstance();
+      const body = $('#explore-body');
+      if (body) body.innerHTML = '<div class="empty-state"><h3>Could not load students</h3></div>';
+    }
   }
 }
 
@@ -13243,6 +13452,7 @@ function openCampusMapView() {
 
 function renderExploreView() {
   syncExploreToggleButtons();
+  if (exploreView !== 'radar') parkRadarMapInstance();
   if (exploreView === 'list') renderListView();
   else if (exploreView === 'events') renderExploreEventsView();
   else renderRadarView();
@@ -13326,7 +13536,7 @@ function getCuratedCampusEvents() {
 
 function renderExploreEventsView() {
   const body = $('#explore-body'); if (!body) return;
-  destroyRadarMapInstance();
+  parkRadarMapInstance();
   const events = (Array.isArray(allCampusEvents) && allCampusEvents.length) ? allCampusEvents : getCuratedCampusEvents();
   const uid = state.user?.uid || '';
   body.innerHTML = `
@@ -13519,7 +13729,7 @@ async function openGeoBuildingDetail(encodedCode = '') {
 }
 
 const CAMPUS_360_PREVIEW_BASE = window.UNIBO_360_BASE_URL || 'assets/tour360/';
-const CAMPUS_360_HD_R2_BASE = window.UNIBO_360_HD_BASE_URL || 'https://app-media.badumetsihlongwane.workers.dev/Images/tour360/';
+const CAMPUS_360_HD_R2_BASE = window.UNIBO_360_HD_BASE_URL || 'https://69dd474c000ed9db9d03.fra.appwrite.run/media/tour360/';
 const CAMPUS_360_SCENES = [
   { id: 'library_aerial', name: 'Library Aerial', previewFile: 'library_aerial_preview.webp', hdFile: 'library_aerial_hd.webp', lat: -25.82665, lng: 25.61005, alt: 16, defaultYaw: 0, defaultPitch: -10 },
   { id: 'main_gate', name: 'Main Gate', previewFile: 'main_gate_preview.webp', hdFile: 'main_gate_hd.webp', lat: -25.82895, lng: 25.61015, alt: 4, defaultYaw: 0, defaultPitch: -4 },
@@ -14424,35 +14634,24 @@ async function openCampus360Viewer(encodedFocus = '', options = {}) {
     r2UploadInput.onchange = async () => {
       const files = Array.from(r2UploadInput.files || []);
       if (!files.length) return;
-      if (!auth.currentUser) return toast('Sign in as admin to upload to R2');
+      if (!auth.currentUser) return toast('Sign in as admin to upload 360° HD media');
       try {
-        const token = await auth.currentUser.getIdToken(true);
-        toast(`Uploading ${files.length} 360° file${files.length > 1 ? 's' : ''} to R2…`);
+        toast(`Uploading ${files.length} 360° HD file${files.length > 1 ? 's' : ''} to Azure…`);
         let okCount = 0;
         for (const file of files) {
-          const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-          const targetUrl = `${CAMPUS_360_HD_R2_BASE}${safeName}`;
-          const resp = await fetch(targetUrl, {
-            method: 'PUT',
-            headers: {
-              'Content-Type': file.type || 'image/webp',
-              'Authorization': `Bearer ${token}`
-            },
-            body: file
-          });
-          if (resp.ok) okCount += 1;
-          else console.warn('R2 360 upload failed:', safeName, resp.status, await resp.text().catch(() => ''));
+          const uploadedUrl = await uploadMediaToAzure(file, 'tour360');
+          if (uploadedUrl) okCount += 1;
         }
         r2UploadInput.value = '';
         if (okCount === files.length) {
-          toast(`Uploaded all ${okCount} HD 360° file${okCount > 1 ? 's' : ''} to R2!`);
+          toast(`Uploaded all ${okCount} HD 360° file${okCount > 1 ? 's' : ''} to Azure!`);
           stage._upgradeToHd?.(false);
         } else {
-          toast(`Uploaded ${okCount}/${files.length} files to R2`);
+          toast(`Uploaded ${okCount}/${files.length} files to Azure`);
         }
       } catch (e) {
         console.error(e);
-        toast('R2 upload failed');
+        toast('Azure 360° upload failed');
       }
     };
   }
@@ -14482,7 +14681,7 @@ async function openCampus360Viewer(encodedFocus = '', options = {}) {
 
 async function renderExplorePlacesView() {
   const body = $('#explore-body'); if (!body) return;
-  destroyRadarMapInstance();
+  parkRadarMapInstance();
   body.innerHTML = `
     <div class="explore-places-heroes">
       <div class="explore-residences-hero">
@@ -14668,6 +14867,8 @@ window.setRadarCategoryFilter = setRadarCategoryFilter;
 
 function renderRadarView() {
   const body = $('#explore-body'); if (!body) return;
+  // Park existing live map DOM node safely BEFORE replacing #explore-body innerHTML so MapLibre never reloads!
+  parkRadarMapInstance();
   body.innerHTML = `
     <div style="padding:0 16px 8px">
       <div class="search-bar radar-search-wrap" style="margin-bottom:6px">
@@ -15018,11 +15219,42 @@ function renderRadarView() {
 
 
 
-function destroyRadarMapInstance() {
+let _persistentRadarMapEl = null;
+let _radarMapStyleLoaded = false;
+let _pendingRadarPlotFn = null;
+let _persistentResMapEl = null;
+
+function getUniboMapParkingLot() {
+  let lot = document.getElementById('unibo-map-parking');
+  if (!lot) {
+    lot = document.createElement('div');
+    lot.id = 'unibo-map-parking';
+    lot.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:400px;height:330px;visibility:hidden;pointer-events:none;z-index:-1;';
+    document.body.appendChild(lot);
+  }
+  return lot;
+}
+
+function clearRadarMapMarkers() {
   (_mapLibreMarkers || []).forEach(marker => { try { marker.remove(); } catch (_) { } });
   (_mapLibrePopups || []).forEach(popup => { try { popup.remove(); } catch (_) { } });
   _mapLibreMarkers = [];
   _mapLibrePopups = [];
+}
+
+function parkRadarMapInstance() {
+  if (_persistentRadarMapEl && _persistentRadarMapEl.parentElement) {
+    const lot = getUniboMapParkingLot();
+    if (_persistentRadarMapEl.parentElement !== lot) {
+      lot.appendChild(_persistentRadarMapEl);
+    }
+  }
+}
+
+function destroyRadarMapInstance() {
+  clearRadarMapMarkers();
+  _radarMapStyleLoaded = false;
+  _pendingRadarPlotFn = null;
   if (_mapLibreMap) {
     try { _mapLibreMap.remove(); } catch (_) { }
     _mapLibreMap = null;
@@ -15030,6 +15262,10 @@ function destroyRadarMapInstance() {
   if (_leafletMap) {
     try { _leafletMap.remove(); } catch (_) { }
     _leafletMap = null;
+  }
+  if (_persistentRadarMapEl) {
+    try { _persistentRadarMapEl.remove(); } catch (_) { }
+    _persistentRadarMapEl = null;
   }
 }
 
@@ -15162,15 +15398,84 @@ function renderRadarMap(moduleUsers, nearbyUsers, courseUsers, otherUsers, event
     const el = document.getElementById('radar-map');
     if (!el) return;
     clearActiveMapRoute({ clearPending: false });
-    destroyRadarMapInstance();
 
     const center = getRadarCenterCoords();
     const routeOnlyMode = !!_pendingMapRoute;
     setRadarRouteFilterState(routeOnlyMode);
 
     if (typeof maplibregl !== 'undefined') {
+      const plotOverlaysOnMap = (mapRef) => {
+        if (_mapLibreMap !== mapRef) return;
+        clearRadarMapMarkers();
+        const locSharingOn = isLocationSharingEnabled(state.profile);
+        if (locSharingOn) {
+          attachMapLibreMarker(center.lng, center.lat, createMapLibreMarkerHTML('me'));
+        }
+        syncRadarOverlayToUser();
+
+        if (!routeOnlyMode && _pendingRadarPinnedPoint && Number.isFinite(_pendingRadarPinnedPoint.lat) && Number.isFinite(_pendingRadarPinnedPoint.lng)) {
+          attachMapLibreMarker(_pendingRadarPinnedPoint.lng, _pendingRadarPinnedPoint.lat, createMapLibreMarkerHTML('pin', { emoji: '📌', hasEvents: true, floating: true, label: _pendingRadarPinnedPoint.label || 'Pinned' }), () => routeToMapPoint(_pendingRadarPinnedPoint.lat, _pendingRadarPinnedPoint.lng, _pendingRadarPinnedPoint.label || 'Pinned'));
+          mapRef.flyTo({ center: [_pendingRadarPinnedPoint.lng, _pendingRadarPinnedPoint.lat], zoom: 17.9, speed: 0.8 });
+          _pendingRadarPinnedPoint = null;
+        }
+
+        if (!routeOnlyMode && _pendingMapDestination && Number.isFinite(_pendingMapDestination.lat) && Number.isFinite(_pendingMapDestination.lng)) {
+          attachMapLibreMarker(_pendingMapDestination.lng, _pendingMapDestination.lat, createMapLibreMarkerHTML('pin', { emoji: '⌖', hasEvents: true, floating: true, label: _pendingMapDestination.label || 'Selected place' }));
+          mapRef.flyTo({ center: [_pendingMapDestination.lng, _pendingMapDestination.lat], zoom: 16.9, speed: 0.8 });
+          updateMapDestinationPanel(_pendingMapDestination);
+        }
+
+        if (!routeOnlyMode) {
+          CAMPUS_LOCATIONS.forEach(loc => {
+            const evts = eventsByLoc[loc.id] || [];
+            attachMapLibreMarker(loc.lng, loc.lat, createMapLibreMarkerHTML('pin', { emoji: loc.emoji, hasEvents: evts.length > 0, count: evts.length, label: loc.name, floating: true }), () => openLocationDetail(loc.id));
+          });
+        }
+
+        const canRevealStudents = isCurrentUserVerified();
+        const usersToPlot = (routeOnlyMode || !locSharingOn || !canRevealStudents) ? [] : [...moduleUsers, ...nearbyUsers, ...courseUsers, ...otherUsers];
+        const occupiedPoints = [{ lat: center.lat, lng: center.lng }];
+        usersToPlot.forEach(u => {
+          const coords = getUserCoords(u);
+          if (!coords) return;
+          const distanceKm = distanceKmBetween(center, coords);
+          if (distanceKm > 25) return;
+          const displayPoint = resolveMapPoint(coords, occupiedPoints, center);
+          const cls = u.proximity === 'module' ? 'pin-module' : (u.proximity === 'nearby' || u.proximity === 'course') ? 'pin-campus' : 'pin-far';
+          attachMapLibreMarker(displayPoint.lng, displayPoint.lat, createMapLibreMarkerHTML('user', { photoURL: u.photoURL, label: u.displayName, cls: `${cls} pin-exact` }), () => showUserPreview(u.id));
+        });
+
+        if (_pendingMapRoute) drawPendingMapRouteOnCurrentMap();
+        else updateMapRoutePanel(null);
+      };
+
+      // FAST REUSE PATH: Re-attach the live parked MapLibre GL instance instead of reloading tiles!
+      if (_mapLibreMap && _persistentRadarMapEl) {
+        if (_persistentRadarMapEl.parentElement !== el) {
+          el.innerHTML = '';
+          el.appendChild(_persistentRadarMapEl);
+        }
+        try { _mapLibreMap.resize(); } catch (_) { }
+        requestAnimationFrame(() => {
+          try { _mapLibreMap?.resize(); syncRadarOverlayToUser(); } catch (_) { }
+        });
+        if (_radarMapStyleLoaded) {
+          plotOverlaysOnMap(_mapLibreMap);
+        } else {
+          _pendingRadarPlotFn = () => plotOverlaysOnMap(_mapLibreMap);
+        }
+        return;
+      }
+
+      // FIRST-TIME INIT (runs only once per session!)
+      _persistentRadarMapEl = document.createElement('div');
+      _persistentRadarMapEl.style.cssText = 'width:100%;height:100%;';
+      el.innerHTML = '';
+      el.appendChild(_persistentRadarMapEl);
+      _radarMapStyleLoaded = false;
+
       const mapRef = new maplibregl.Map({
-        container: 'radar-map',
+        container: _persistentRadarMapEl,
         style: 'https://tiles.openfreemap.org/styles/bright',
         center: [center.lng, center.lat],
         zoom: routeOnlyMode ? 18 : 16.6,
@@ -15181,6 +15486,7 @@ function renderRadarMap(moduleUsers, nearbyUsers, courseUsers, otherUsers, event
       });
       _mapLibreMap = mapRef;
       _leafletMap = mapRef;
+      _pendingRadarPlotFn = () => plotOverlaysOnMap(mapRef);
       mapRef.addControl(new maplibregl.NavigationControl({ visualizePitch: true, showZoom: true, showCompass: true }), 'top-right');
       mapRef.on('styleimagemissing', evt => {
         if (_mapLibreMap !== mapRef) return;
@@ -15190,8 +15496,11 @@ function renderRadarMap(moduleUsers, nearbyUsers, courseUsers, otherUsers, event
           mapRef.addImage(missingId, { width: 1, height: 1, data: new Uint8Array([0, 0, 0, 0]) });
         } catch (_) { }
       });
+      mapRef.on('move', syncRadarOverlayToUser);
+      mapRef.on('render', syncRadarOverlayToUser);
       mapRef.on('load', () => {
         if (_mapLibreMap !== mapRef) return;
+        _radarMapStyleLoaded = true;
         try {
           const layers = mapRef.getStyle().layers || [];
           const labelLayerId = (layers.find(l => l.type === 'symbol' && l.layout && l.layout['text-field']) || {}).id;
@@ -15219,49 +15528,11 @@ function renderRadarMap(moduleUsers, nearbyUsers, courseUsers, otherUsers, event
         if (_mapLibreMap !== mapRef) return;
         try { mountCampusLocationLabels(mapRef); } catch (_) { }
         mountCampusGeoJsonLayers(mapRef).catch(() => { });
-        const locSharingOn = isLocationSharingEnabled(state.profile);
-        if (locSharingOn) {
-          attachMapLibreMarker(center.lng, center.lat, createMapLibreMarkerHTML('me'));
+        if (typeof _pendingRadarPlotFn === 'function') {
+          const fn = _pendingRadarPlotFn;
+          _pendingRadarPlotFn = null;
+          fn();
         }
-        syncRadarOverlayToUser();
-        mapRef.on('move', syncRadarOverlayToUser);
-        mapRef.on('render', syncRadarOverlayToUser);
-
-        if (!routeOnlyMode && _pendingRadarPinnedPoint && Number.isFinite(_pendingRadarPinnedPoint.lat) && Number.isFinite(_pendingRadarPinnedPoint.lng)) {
-          attachMapLibreMarker(_pendingRadarPinnedPoint.lng, _pendingRadarPinnedPoint.lat, createMapLibreMarkerHTML('pin', { emoji: '📌', hasEvents: true, floating: true, label: _pendingRadarPinnedPoint.label || 'Pinned' }), () => routeToMapPoint(_pendingRadarPinnedPoint.lat, _pendingRadarPinnedPoint.lng, _pendingRadarPinnedPoint.label || 'Pinned'));
-          if (_mapLibreMap === mapRef) mapRef.flyTo({ center: [_pendingRadarPinnedPoint.lng, _pendingRadarPinnedPoint.lat], zoom: 17.9, speed: 0.8 });
-          _pendingRadarPinnedPoint = null;
-        }
-
-        if (!routeOnlyMode && _pendingMapDestination && Number.isFinite(_pendingMapDestination.lat) && Number.isFinite(_pendingMapDestination.lng)) {
-          attachMapLibreMarker(_pendingMapDestination.lng, _pendingMapDestination.lat, createMapLibreMarkerHTML('pin', { emoji: '⌖', hasEvents: true, floating: true, label: _pendingMapDestination.label || 'Selected place' }));
-          if (_mapLibreMap === mapRef) mapRef.flyTo({ center: [_pendingMapDestination.lng, _pendingMapDestination.lat], zoom: 16.9, speed: 0.8 });
-          updateMapDestinationPanel(_pendingMapDestination);
-        }
-
-        if (!routeOnlyMode) {
-          CAMPUS_LOCATIONS.forEach(loc => {
-            const evts = eventsByLoc[loc.id] || [];
-            attachMapLibreMarker(loc.lng, loc.lat, createMapLibreMarkerHTML('pin', { emoji: loc.emoji, hasEvents: evts.length > 0, count: evts.length, label: loc.name, floating: true }), () => openLocationDetail(loc.id));
-          });
-        }
-
-        const canRevealStudents = isCurrentUserVerified();
-        const usersToPlot = (routeOnlyMode || !locSharingOn || !canRevealStudents) ? [] : [...moduleUsers, ...nearbyUsers, ...courseUsers, ...otherUsers];
-        const occupiedPoints = [{ lat: center.lat, lng: center.lng }];
-        // Only plot students who actually have real GPS coordinates — never scatter non-GPS users around the current user's location
-        usersToPlot.forEach(u => {
-          const coords = getUserCoords(u);
-          if (!coords) return;
-          const distanceKm = distanceKmBetween(center, coords);
-          if (distanceKm > 25) return;
-          const displayPoint = resolveMapPoint(coords, occupiedPoints, center);
-          const cls = u.proximity === 'module' ? 'pin-module' : (u.proximity === 'nearby' || u.proximity === 'course') ? 'pin-campus' : 'pin-far';
-          attachMapLibreMarker(displayPoint.lng, displayPoint.lat, createMapLibreMarkerHTML('user', { photoURL: u.photoURL, label: u.displayName, cls: `${cls} pin-exact` }), () => showUserPreview(u.id));
-        });
-
-        if (_pendingMapRoute) drawPendingMapRouteOnCurrentMap();
-        else updateMapRoutePanel(null);
       });
       return;
     }
@@ -18073,15 +18344,87 @@ function renderLocationPinCard(pin = {}) {
 }
 
 
+// ─── Group Chat Cache & Incremental Renderer ────────────────────
+const _groupDocCache = new Map();
+const _groupMessagesCache = new Map();
+
+function renderSingleGroupMessageHtml(m, { uid, groupId, collection, isLast }) {
+  if (!m.deleted && m.type === 'message_reaction') return '';
+  const isMe = m.senderId === uid;
+  let content = '';
+  if (m.deleted || m.type === 'deleted') {
+    content = '<span class="msg-deleted">Message deleted</span>';
+  }
+  if (m._sendingVoice) {
+    content += '<div class="msg-sending-media">🎤 Sending voice note…</div>';
+  } else if (m.audioURL) {
+    content += renderVoiceMsg(m.audioURL);
+  }
+  if (m.poll) content += renderInteractivePoll(m.poll, 'group', groupId, m.id);
+  if (m.locationPin) content = renderLocationPinCard(m.locationPin);
+  if (m.imageURL) {
+    const isVideoMedia = m.mediaType === 'video' || /\.(mp4|webm|mov|m4v)(\?|#|$)/i.test(m.imageURL || '');
+    if (isVideoMedia) {
+      content += `<video src="${m.imageURL}" class="msg-image" style="background:#000" controls playsinline preload="metadata"></video>`;
+    } else {
+      content += `<img src="${m.imageURL}" class="msg-image" onclick="viewImage('${m.imageURL}')">`;
+    }
+  }
+  if (!m.deleted && m.text) content += esc(m.text);
+  const replyToSenderId = m.replyToSenderId || _gMsgLookup.get(m.replyToId || '')?.senderId;
+  let replyDisplayName = 'Message';
+  if (replyToSenderId === uid) {
+    replyDisplayName = 'You';
+  } else if (replyToSenderId) {
+    const originalMsg = _gMsgLookup.get(m.replyToId || '');
+    const targetIdent = getResolvedUserIdentity(replyToSenderId, originalMsg?.senderName || m.replyToName || 'User');
+    replyDisplayName = (targetIdent.name || 'User').split(' ')[0] || 'User';
+  } else if (m.replyToName && m.replyToName !== 'Them' && m.replyToName !== 'me') {
+    replyDisplayName = m.replyToName.split(' ')[0];
+  }
+  const newCls = (isLast && isMe) ? 'msg-new' : '';
+  const reactionSummary = renderReactionSummary(m.reactions || {}, [], 'msg-inline');
+  const senderIdentity = getResolvedUserIdentity(m.senderId, m.senderName || '?', m.senderPhoto || null);
+  const allowReply = !m.deleted && m.type !== 'deleted';
+  const replyBtnHtml = allowReply ? `<button class="msg-reply-btn" title="Reply" aria-label="Reply" onclick="setGroupReply('${m.id}')"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 17 4 12 9 7"></polyline><path d="M20 18v-2a4 4 0 0 0-4-4H4"></path></svg></button>` : '';
+  const timeText = m._pending ? 'Sending…' : (m.createdAt ? timeAgo(m.createdAt) : '');
+  return `<div class="msg-row ${isMe ? 'msg-row-sent' : 'msg-row-received'}" id="msg-${m.id}">
+    ${!isMe ? `<div class="msg-avatar-wrap">${avatar(senderIdentity.name || '?', senderIdentity.photo, 'avatar-xs')}</div>` : ''}
+    ${isMe ? replyBtnHtml : ''}
+    <div class="msg-stack ${isMe ? 'msg-stack-sent' : 'msg-stack-received'}">
+      <div class="msg-bubble ${isMe ? 'msg-sent' : 'msg-received'} ${newCls} ${m.locationPin ? 'msg-bubble-pin' : ''}" data-message-id="${m.id}">
+        ${!isMe ? `<div class="gchat-sender">${esc((senderIdentity.name || '?').split(' ')[0] || '?')}</div>` : ''}
+        ${m.replyToId && m.replyToText ? `<div class="msg-reply-snippet" onclick="jumpToMessage('${m.replyToId}','gchat-msgs')">↩ ${esc(replyDisplayName)}: ${esc(clampText(m.replyToText, 50))}</div>` : ''}
+        ${content}
+        <div class="msg-time">${timeText}</div>
+      </div>
+      ${reactionSummary ? `<div class="msg-reaction-line" onclick="event.stopPropagation();openMessageReactionsModal('group','${groupId}','${m.id}','${collection}')">${reactionSummary}</div>` : ''}
+    </div>
+    ${!isMe ? replyBtnHtml : ''}
+  </div>`;
+}
+
 async function openGroupChat(groupId, collection = 'groups') {
   try {
-    const gDoc = await db.collection(collection).doc(groupId).get();
-    if (!gDoc.exists) return toast('Group not found');
-    const group = { id: groupId, ...gDoc.data() };
+    const cacheKey = `${collection}:${groupId}`;
+    let group = _groupDocCache.get(cacheKey) || null;
+    if (!group) {
+      const gDoc = await db.collection(collection).doc(groupId).get();
+      if (!gDoc.exists) return toast('Group not found');
+      group = { id: groupId, ...gDoc.data() };
+      _groupDocCache.set(cacheKey, group);
+    } else {
+      db.collection(collection).doc(groupId).get().then(gDoc => {
+        if (gDoc.exists) {
+          Object.assign(group, { id: groupId, ...gDoc.data() });
+          _groupDocCache.set(cacheKey, group);
+        }
+      }).catch(() => { });
+    }
     const uid = state.user.uid;
     const gName = group.name || group.groupTitle || 'Group';
     const gType = group.type || 'study';
-    await ensureUserContextCache(group.members || []);
+    ensureUserContextCache(group.members || []).catch(() => { });
     const gEmoji = collection === 'assignmentGroups' ? '📋' : (gType === 'study' ? '📚' : gType === 'project' ? '💻' : gType === 'module' ? '🧩' : '🎉');
 
     showScreen('group-chat-view');
@@ -18101,71 +18444,102 @@ async function openGroupChat(groupId, collection = 'groups') {
     const gReply = $('#gchat-reply-indicator');
     if (gReply) gReply.style.display = 'none';
     const msgs = $('#gchat-msgs');
-    if (msgs) msgs.innerHTML = '<div style="text-align:center;padding:32px"><span class="inline-spinner"></span></div>';
+    const cachedGroupMsgs = _groupMessagesCache.get(cacheKey)?.messages || null;
+    const paintFullGroupMessages = (messages = []) => {
+      if (!msgs) return;
+      _gMsgLookup = new Map(messages.map(m => [m.id, m]));
+      const bannerHtml = renderEventGroupChatBanner(group);
+      if (!messages.length) {
+        msgs.innerHTML = `${bannerHtml}<div class="chat-empty-hint" style="text-align:center;padding:32px;opacity:0.5">Start the conversation! 💬</div>`;
+        return;
+      }
+      msgs.innerHTML = bannerHtml + messages.map((m, idx) => renderSingleGroupMessageHtml(m, {
+        uid, groupId, collection, isLast: idx === messages.length - 1
+      })).join('');
+      bindMessageLongPress(msgs, 'group', groupId, collection);
+      scrollToLatest(msgs);
+    };
+    if (cachedGroupMsgs) {
+      paintFullGroupMessages(cachedGroupMsgs);
+    } else if (msgs) {
+      msgs.innerHTML = '<div style="text-align:center;padding:32px"><span class="inline-spinner"></span></div>';
+    }
     _gchatViewportCleanup = setupViewportFollow(msgs);
     gchatUnsub = db.collection(collection).doc(groupId)
       .collection('messages').orderBy('createdAt', 'asc').limit(100)
       .onSnapshot(snap => {
         const messages = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-        _gMsgLookup = new Map(messages.map(m => [m.id, m]));
-        const bannerHtml = renderEventGroupChatBanner(group);
+        _groupMessagesCache.set(cacheKey, { messages, fetchedAt: Date.now() });
+        const previousScrollTop = msgs.scrollTop;
+        const wasNearBottom = msgs.scrollHeight - (previousScrollTop + msgs.clientHeight) < 140;
+        const changes = snap.docChanges();
+        const hasExistingRows = msgs.querySelector('.msg-row') !== null && !msgs.querySelector('.inline-spinner');
+        const hasRemovals = changes.some(ch => ch.type === 'removed');
+
         if (!messages.length) {
-          msgs.innerHTML = `${bannerHtml}<div style="text-align:center;padding:32px;opacity:0.5">Start the conversation! 💬</div>`;
-        } else {
-          msgs.innerHTML = bannerHtml + messages.map((m, idx) => {
-            if (!m.deleted && m.type === 'message_reaction') return '';
-            const isMe = m.senderId === uid;
-            let content = '';
-            if (m.deleted || m.type === 'deleted') {
-              content = '<span class="msg-deleted">Message deleted</span>';
-            }
-            if (m.audioURL) content += renderVoiceMsg(m.audioURL);
-            if (m.poll) content += renderInteractivePoll(m.poll, 'group', groupId, m.id);
-            if (m.locationPin) content = renderLocationPinCard(m.locationPin);
-            if (m.imageURL) {
-              const isVideoMedia = m.mediaType === 'video' || /\.(mp4|webm|mov|m4v)(\?|#|$)/i.test(m.imageURL || '');
-              if (isVideoMedia) {
-                content += `<video src="${m.imageURL}" class="msg-image" style="background:#000" controls playsinline preload="metadata"></video>`;
+          paintFullGroupMessages([]);
+          return;
+        }
+
+        if (hasExistingRows && changes.length > 0 && !hasRemovals) {
+          let appendedAny = false;
+          let needsFullRebuild = false;
+          const domRows = msgs.querySelectorAll('.msg-row');
+          const lastDomId = domRows[domRows.length - 1]?.id?.replace(/^msg-/, '') || '';
+          let lastDomIdx = lastDomId ? messages.findIndex(x => x.id === lastDomId) : -1;
+          for (const ch of changes) {
+            const m = { id: ch.doc.id, ...ch.doc.data() };
+            _gMsgLookup.set(m.id, m);
+            const existingRow = document.getElementById(`msg-${m.id}`);
+            if (existingRow) {
+              const timeEl = existingRow.querySelector('.msg-time');
+              if (timeEl) timeEl.textContent = m.createdAt ? timeAgo(m.createdAt) : '';
+              if ((m.audioURL || m.imageURL) && (existingRow.querySelector('.msg-sending-media') || existingRow.querySelector('img[src^="blob:"], video[src^="blob:"]'))) {
+                existingRow.outerHTML = renderSingleGroupMessageHtml(m, { uid, groupId, collection, isLast: true });
+                appendedAny = true;
               } else {
-                content += `<img src="${m.imageURL}" class="msg-image" onclick="viewImage('${m.imageURL}')">`;
+                const reactionLine = existingRow.querySelector('.msg-reaction-line');
+                const newReactionHTML = renderReactionSummary(m.reactions || {}, [], 'msg-inline');
+                if (reactionLine && newReactionHTML) reactionLine.innerHTML = newReactionHTML;
+                else if (!reactionLine && newReactionHTML) {
+                  const stack = existingRow.querySelector('.msg-stack');
+                  if (stack) {
+                    const rEl = document.createElement('div');
+                    rEl.className = 'msg-reaction-line';
+                    rEl.onclick = ev => { ev.stopPropagation(); openMessageReactionsModal('group', groupId, m.id, collection); };
+                    rEl.innerHTML = newReactionHTML;
+                    stack.appendChild(rEl);
+                  }
+                } else if (reactionLine && !newReactionHTML) reactionLine.remove();
+                if (m.deleted || m.type === 'deleted') {
+                  const bubble = existingRow.querySelector('.msg-bubble');
+                  if (bubble && !bubble.querySelector('.msg-deleted')) {
+                    bubble.innerHTML = '<span class="msg-deleted">Message deleted</span>';
+                  }
+                }
+              }
+            } else if (ch.type === 'added') {
+              if (lastDomIdx !== -1 && ch.newIndex > lastDomIdx) {
+                msgs.querySelector('.chat-empty-hint')?.remove();
+                msgs.insertAdjacentHTML('beforeend', renderSingleGroupMessageHtml(m, { uid, groupId, collection, isLast: true }));
+                lastDomIdx = ch.newIndex;
+                appendedAny = true;
+              } else {
+                needsFullRebuild = true;
+                break;
               }
             }
-            if (!m.deleted && m.text) content += esc(m.text);
-            // Support both new and legacy replies: infer original sender from replyToId when needed.
-            const replyToSenderId = m.replyToSenderId || _gMsgLookup.get(m.replyToId || '')?.senderId;
-            let replyDisplayName = 'Message';
-            if (replyToSenderId === uid) {
-              replyDisplayName = 'You';
-            } else if (replyToSenderId) {
-              const originalMsg = _gMsgLookup.get(m.replyToId || '');
-              const targetIdent = getResolvedUserIdentity(replyToSenderId, originalMsg?.senderName || m.replyToName || 'User');
-              replyDisplayName = (targetIdent.name || 'User').split(' ')[0] || 'User';
-            } else if (m.replyToName && m.replyToName !== 'Them' && m.replyToName !== 'me') {
-              replyDisplayName = m.replyToName.split(' ')[0];
+          }
+          if (!needsFullRebuild) {
+            if (appendedAny) {
+              bindMessageLongPress(msgs, 'group', groupId, collection);
+              if (wasNearBottom) scrollToLatest(msgs);
             }
-            const newCls = (idx === messages.length - 1 && isMe) ? 'msg-new' : '';
-            const reactionSummary = renderReactionSummary(m.reactions || {}, [], 'msg-inline');
-            const senderIdentity = getResolvedUserIdentity(m.senderId, m.senderName || '?', m.senderPhoto || null);
-            const allowReply = !m.deleted && m.type !== 'deleted';
-            const replyBtnHtml = allowReply ? `<button class="msg-reply-btn" title="Reply" aria-label="Reply" onclick="setGroupReply('${m.id}')"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 17 4 12 9 7"></polyline><path d="M20 18v-2a4 4 0 0 0-4-4H4"></path></svg></button>` : '';
-            return `<div class="msg-row ${isMe ? 'msg-row-sent' : 'msg-row-received'}" id="msg-${m.id}">
-              ${!isMe ? `<div class="msg-avatar-wrap">${avatar(senderIdentity.name || '?', senderIdentity.photo, 'avatar-xs')}</div>` : ''}
-              ${isMe ? replyBtnHtml : ''}
-              <div class="msg-stack ${isMe ? 'msg-stack-sent' : 'msg-stack-received'}">
-                <div class="msg-bubble ${isMe ? 'msg-sent' : 'msg-received'} ${newCls} ${m.locationPin ? 'msg-bubble-pin' : ''}" data-message-id="${m.id}">
-                  ${!isMe ? `<div class="gchat-sender">${esc((senderIdentity.name || '?').split(' ')[0] || '?')}</div>` : ''}
-                  ${m.replyToId && m.replyToText ? `<div class="msg-reply-snippet" onclick="jumpToMessage('${m.replyToId}','gchat-msgs')">↩ ${esc(replyDisplayName)}: ${esc(clampText(m.replyToText, 50))}</div>` : ''}
-                  ${content}
-                  <div class="msg-time">${m.createdAt ? timeAgo(m.createdAt) : ''}</div>
-                </div>
-                ${reactionSummary ? `<div class="msg-reaction-line" onclick="event.stopPropagation();openMessageReactionsModal('group','${groupId}','${m.id}','${collection}')">${reactionSummary}</div>` : ''}
-              </div>
-              ${!isMe ? replyBtnHtml : ''}
-            </div>`;
-          }).join('');
-          bindMessageLongPress(msgs, 'group', groupId, collection);
-          scrollToLatest(msgs);
+            return;
+          }
         }
+
+        paintFullGroupMessages(messages);
       });
 
     const gInput = $('#gchat-input');
@@ -18194,13 +18568,8 @@ async function openGroupChat(groupId, collection = 'groups') {
       const safeText = moderation.text;
       const img = gchatPendingImg;
       const gchatFile = window._gchatFile || null;
-      let audioURL = null;
-      if (window._gchatVoiceBlob) {
-        const af = new File([window._gchatVoiceBlob], `voice_${Date.now()}.webm`, { type: 'audio/webm' });
-        audioURL = await uploadToR2(af, 'voice');
-        window._gchatVoiceBlob = null;
-      }
-      if (!safeText && !img && !audioURL) return;
+      const voiceBlob = window._gchatVoiceBlob || null;
+      if (!safeText && !img && !gchatFile && !voiceBlob) return;
       const replyPayload = _gReplyTo ? {
         replyToId: _gReplyTo.id,
         replyToText: _gReplyTo.text,
@@ -18210,44 +18579,97 @@ async function openGroupChat(groupId, collection = 'groups') {
       input.value = '';
       gchatPendingImg = null;
       window._gchatFile = null;
+      window._gchatVoiceBlob = null;
       resizeGInput();
       input.focus();
       _gReplyTo = null;
       if (gReply) gReply.style.display = 'none';
       const preview = $('#gchat-img-preview');
       if (preview) preview.style.display = 'none';
+
+      // Pre-generate real Firestore message ID & append optimistically in <5ms (zero lag / zero list flash!)
+      const msgRef = db.collection(collection).doc(groupId).collection('messages').doc();
+      const optimisticMsg = {
+        id: msgRef.id,
+        text: safeText || '',
+        imageURL: img || null,
+        mediaType: gchatFile ? ((gchatFile.type || '').startsWith('video/') ? 'video' : 'image') : null,
+        audioURL: null,
+        _sendingVoice: !!voiceBlob,
+        _pending: true,
+        senderId: uid,
+        senderName: state.profile.displayName,
+        senderPhoto: resolvePublicPhotoUrl(state.profile.photoURL || '') || null,
+        ...replyPayload,
+        createdAt: { seconds: Math.floor(Date.now() / 1000) }
+      };
+      if (msgs) {
+        msgs.querySelector('.chat-empty-hint')?.remove();
+        msgs.querySelector('.inline-spinner')?.parentElement?.remove();
+        _gMsgLookup.set(msgRef.id, optimisticMsg);
+        msgs.insertAdjacentHTML('beforeend', renderSingleGroupMessageHtml(optimisticMsg, { uid, groupId, collection, isLast: true }));
+        scrollToLatest(msgs);
+      }
+
       try {
+        let audioURL = null;
+        if (voiceBlob) {
+          const vMime = (voiceBlob.type || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+          const vExt = inferExtFromMime(vMime, 'webm');
+          const af = new File([voiceBlob], `voice_${Date.now()}.${vExt}`, { type: vMime });
+          audioURL = await uploadMediaToAzure(af, 'voice');
+          if (!audioURL) {
+            document.getElementById(`msg-${msgRef.id}`)?.remove();
+            return;
+          }
+        }
         let imageURL = null;
         let mediaType = null;
         if (gchatFile) {
-          imageURL = await uploadToR2(gchatFile, 'chat-images');
+          imageURL = await uploadMediaToAzure(gchatFile, 'chat-images');
           mediaType = (gchatFile.type || '').startsWith('video/') ? 'video' : 'image';
+          if (!imageURL && !safeText && !audioURL) {
+            document.getElementById(`msg-${msgRef.id}`)?.remove();
+            return;
+          }
         }
-        await db.collection(collection).doc(groupId).collection('messages').add({
+        const finalDoc = {
           text: safeText || '', imageURL: imageURL || null, mediaType: mediaType || null, audioURL: audioURL || null,
           moderationFlags: moderation.flags,
           senderId: uid, senderName: state.profile.displayName,
-          senderPhoto: state.profile.photoURL || null,
+          senderPhoto: resolvePublicPhotoUrl(state.profile.photoURL || '') || null,
           ...replyPayload,
           createdAt: FieldVal.serverTimestamp()
-        });
-        await db.collection(collection).doc(groupId).update({
+        };
+        await msgRef.set(finalDoc);
+        // Update cached group messages immediately
+        const prevList = _groupMessagesCache.get(cacheKey)?.messages || [];
+        if (!prevList.some(x => x.id === msgRef.id)) {
+          _groupMessagesCache.set(cacheKey, {
+            messages: [...prevList, { ...finalDoc, id: msgRef.id, createdAt: { seconds: Math.floor(Date.now() / 1000) } }],
+            fetchedAt: Date.now()
+          });
+        }
+        db.collection(collection).doc(groupId).update({
           lastMessage: audioURL ? '🎤 Voice' : imageURL ? (mediaType === 'video' ? '📹 Video' : (safeText || '📷 Photo')) : safeText,
           updatedAt: FieldVal.serverTimestamp()
-        });
-        const gDoc = await db.collection(collection).doc(groupId).get().catch(() => null);
-        const gData = gDoc?.data?.() || {};
+        }).catch(() => { });
+        const gData = _groupDocCache.get(cacheKey) || (await db.collection(collection).doc(groupId).get().catch(() => null))?.data?.() || {};
         const gMembers = (gData.members || []).filter(m => m && m !== uid);
-        const gName = gData.groupTitle || gData.assignmentTitle || gData.name || 'Group';
+        const gNameNow = gData.groupTitle || gData.assignmentTitle || gData.name || 'Group';
         const msgSummary = audioURL ? 'sent a voice message' : imageURL ? 'sent a photo' : (safeText || 'sent a message');
-        const gNotifPayload = { groupId, collection, kind: 'group', groupName: gName };
+        const gNotifPayload = { groupId, collection, kind: 'group', groupName: gNameNow };
         if (imageURL && mediaType === 'image' && /^https?:\/\//i.test(imageURL)) {
           gNotifPayload.mediaUrl = imageURL;
         }
         gMembers.forEach(targetId => {
-          addNotification(targetId, 'group', `${msgSummary} in ${gName}`, gNotifPayload).catch(() => { });
+          addNotification(targetId, 'group', `${msgSummary} in ${gNameNow}`, gNotifPayload).catch(() => { });
         });
-      } catch (e) { console.error(e); }
+      } catch (e) {
+        console.error(e);
+        document.getElementById(`msg-${msgRef.id}`)?.remove();
+        toast('Message failed to send');
+      }
     };
     $('#gchat-send').onclick = sendGMsg;
     const groupPlusBtn = $('#gchat-plus-btn'); if (groupPlusBtn) groupPlusBtn.onclick = (e) => { e.stopPropagation(); openChatPlusMenu('group'); };
@@ -21190,7 +21612,150 @@ async function viewPost(pid, options = {}) {
   }
 }
 
-// ─── DM List ─────────────────────────────────────
+// ─── DM List & Instant Chat Thread Prefetch Cache ──────────────────
+const DM_LIST_STORAGE_KEY = 'unibo_dm_list_v1';
+const _dmConvoDocCache = new Map();
+const _dmMessagesCache = new Map();
+const _dmPrefetchInFlight = new Set();
+let _dmConvosListCache = [];
+
+function saveDMListCache(convos = []) {
+  if (!state.user?.uid || state.user?.isDemo || !Array.isArray(convos)) return;
+  _dmConvosListCache = convos;
+  convos.forEach(c => { if (c?.id) _dmConvoDocCache.set(c.id, { ...c, _id: c.id }); });
+  try {
+    const compact = convos.slice(0, 30).map(c => ({
+      id: c.id,
+      participants: c.participants || [],
+      participantNames: c.participantNames || [],
+      participantPhotos: (c.participantPhotos || []).map(p => resolvePublicPhotoUrl(p || '') || null),
+      participantStatuses: c.participantStatuses || {},
+      anonymous: c.anonymous || {},
+      isAnonymous: !!c.isAnonymous,
+      revealed: !!c.revealed,
+      mutuallyRevealed: !!c.mutuallyRevealed,
+      anonAccepted: !!c.anonAccepted,
+      anonStartedBy: c.anonStartedBy || '',
+      anonMsgCount: c.anonMsgCount || 0,
+      lastMessage: c.lastMessage || '',
+      unread: c.unread || {},
+      archived: c.archived || [],
+      updatedAt: c.updatedAt?.seconds ? { seconds: c.updatedAt.seconds } : (c.updatedAt || null)
+    }));
+    localStorage.setItem(DM_LIST_STORAGE_KEY, JSON.stringify({ v: 1, uid: state.user.uid, convos: compact }));
+  } catch (_) { }
+}
+
+function readDMListCache() {
+  if (_dmConvosListCache.length) return _dmConvosListCache;
+  if (!state.user?.uid) return [];
+  try {
+    const parsed = JSON.parse(localStorage.getItem(DM_LIST_STORAGE_KEY) || 'null');
+    if (parsed && parsed.v === 1 && parsed.uid === state.user.uid && Array.isArray(parsed.convos)) {
+      _dmConvosListCache = parsed.convos;
+      parsed.convos.forEach(c => { if (c?.id) _dmConvoDocCache.set(c.id, { ...c, _id: c.id }); });
+      return parsed.convos;
+    }
+  } catch (_) { }
+  return [];
+}
+
+function prefetchDMConversations(convos = []) {
+  if (!navigator.onLine || window.UNIBO_OFFLINE_SDK_FALLBACK || !state.user?.uid || state.user?.isCachedOfflineStub || isNwuDemoActive()) return;
+  const uid = state.user.uid;
+  const active = (convos || [])
+    .filter(c => c?.id && !(c.archived || []).includes(uid))
+    .slice(0, 12);
+  if (!active.length) return;
+
+  const now = Date.now();
+  const queue = active.filter(c => {
+    if (_dmPrefetchInFlight.has(c.id)) return false;
+    const cached = _dmMessagesCache.get(c.id);
+    const updatedSec = Number(c.updatedAt?.seconds || 0);
+    if (cached && (now - cached.fetchedAt) < 45000 && cached.updatedAtSec === updatedSec) return false;
+    return true;
+  });
+  if (!queue.length) return;
+
+  let idx = 0;
+  const worker = async () => {
+    while (idx < queue.length) {
+      const c = queue[idx++];
+      if (!c?.id || _dmPrefetchInFlight.has(c.id)) continue;
+      _dmPrefetchInFlight.add(c.id);
+      try {
+        const snap = await db.collection('conversations').doc(c.id)
+          .collection('messages').orderBy('createdAt', 'desc').limit(35).get();
+        const messages = snap.docs.map(d => ({ id: d.id, ...d.data() })).reverse();
+        _dmMessagesCache.set(c.id, {
+          messages,
+          fetchedAt: Date.now(),
+          updatedAtSec: Number(c.updatedAt?.seconds || 0)
+        });
+      } catch (_) {
+      } finally {
+        _dmPrefetchInFlight.delete(c.id);
+      }
+    }
+  };
+  const concurrency = Math.min(3, queue.length);
+  for (let i = 0; i < concurrency; i++) worker().catch(() => { });
+}
+
+function renderDMListRows(convos = []) {
+  const el = $('#convo-list');
+  if (!el || !state.user?.uid) return;
+  const uid = state.user.uid;
+  const visible = (convos || []).filter(c => !(c.archived || []).includes(uid));
+  let archivedUnread = 0;
+  (convos || []).forEach(c => {
+    if ((c.archived || []).includes(uid)) archivedUnread += (c.unread || {})[uid] || 0;
+  });
+  const archBadge = $('#archive-fab-badge');
+  if (archBadge) {
+    archBadge.textContent = archivedUnread || '';
+    archBadge.style.display = archivedUnread ? 'flex' : 'none';
+  }
+  if (!visible.length) {
+    el.innerHTML = `<div class="empty-state"><div class="empty-state-icon">💬</div><h3>No chats yet</h3><p>Visit a profile to start a conversation</p></div>`;
+    return;
+  }
+  const html = visible.map(c => {
+    const idx = c.participants.indexOf(uid) === 0 ? 1 : 0;
+    const otherUid = c.participants[idx];
+    const rawName = (c.participantNames || [])[idx] || 'User';
+    const rawPhoto = (c.participantPhotos || [])[idx] || null;
+    const otherStatus = (c.participantStatuses || {})[otherUid] || 'offline';
+    const theirAnon = !!((c.anonymous || {})[otherUid]);
+    const resolved = getResolvedUserIdentity(otherUid, rawName, rawPhoto);
+    const displayName = theirAnon ? getAnonDisplayName(c, uid, otherUid) : resolved.name;
+    const displayPhoto = theirAnon ? null : resolved.photo;
+    const previewText = formatConversationLastMessage(c.lastMessage || '', c, uid, displayName);
+    const avatarHtml = theirAnon
+      ? '<div class="avatar-md anon-avatar">👻</div>'
+      : avatar(displayName, displayPhoto, 'avatar-md');
+    const unread = (c.unread || {})[uid] || 0;
+    return `
+      <div class="convo-item ${unread ? 'unread' : ''}" onclick="openChat('${c.id}')" oncontextmenu="event.preventDefault();showConvoActions('${c.id}','${escJs(displayName)}','${otherUid}')">
+        <div class="convo-avatar">${avatarHtml}${otherStatus === 'online' ? '<span class="online-indicator"></span>' : ''}</div>
+        <div class="convo-info">
+          <div class="convo-name">${esc(displayName)}</div>
+          <div class="convo-last-msg">${esc(previewText || 'Start chatting...')}</div>
+        </div>
+        <div class="convo-right">
+          <div class="convo-time">${timeAgo(c.updatedAt)}</div>
+          ${unread ? `<div class="convo-unread-badge">${unread}</div>` : ''}
+          <button class="convo-menu-btn" onclick="event.stopPropagation();showConvoActions('${c.id}','${escJs(displayName)}','${otherUid}')" style="margin-top:4px">⋯</button>
+        </div>
+      </div>`;
+  }).join('');
+  if (el.dataset.dmSig !== html) {
+    el.dataset.dmSig = html;
+    el.innerHTML = html;
+  }
+}
+
 function loadDMList() {
   const container = $('#msg-tab-content'); if (!container) return;
   updateArchiveFabState();
@@ -21199,7 +21764,13 @@ function loadDMList() {
     renderNwuDemoDMList();
     return;
   }
-  container.innerHTML = `<div class="convo-list" id="convo-list"><div style="padding:40px;text-align:center"><span class="inline-spinner"></span></div></div>`;
+  const cachedConvos = readDMListCache();
+  container.innerHTML = `<div class="convo-list" id="convo-list">${cachedConvos.length ? '' : '<div style="padding:40px;text-align:center"><span class="inline-spinner"></span></div>'}</div>`;
+  if (cachedConvos.length) {
+    renderDMListRows(cachedConvos);
+    // Immediately warm all recent chat threads in background the moment Chat tab opens!
+    prefetchDMConversations(cachedConvos);
+  }
 
   unsub();
   const u = db.collection('conversations')
@@ -21209,59 +21780,23 @@ function loadDMList() {
         .map(d => ({ id: d.id, ...d.data() }))
         .sort((a, b) => (b.updatedAt?.seconds || 0) - (a.updatedAt?.seconds || 0));
 
-      const el = $('#convo-list'); if (!el) return;
-      if (!convos.length) {
-        el.innerHTML = `<div class="empty-state"><div class="empty-state-icon">💬</div><h3>No chats yet</h3><p>Visit a profile to start a conversation</p></div>`;
-        return;
-      }
-
+      saveDMListCache(convos);
       const uid = state.user.uid;
       const otherUids = convos.map(c => c.participants.find(p => p !== uid)).filter(Boolean);
-      await ensureUserContextCache(otherUids);
-      let archivedUnread = 0;
-      convos.forEach(c => {
-        if ((c.archived || []).includes(uid)) archivedUnread += (c.unread || {})[uid] || 0;
-      });
-      const archBadge = $('#archive-fab-badge');
-      if (archBadge) {
-        archBadge.textContent = archivedUnread || '';
-        archBadge.style.display = archivedUnread ? 'flex' : 'none';
-      }
-      el.innerHTML = convos.map(c => {
-        const idx = c.participants.indexOf(uid) === 0 ? 1 : 0;
-        const otherUid = c.participants[idx];
-        const rawName = (c.participantNames || [])[idx] || 'User';
-        const rawPhoto = (c.participantPhotos || [])[idx] || null;
-        const otherStatus = (c.participantStatuses || {})[otherUid] || 'offline';
-        const theirAnon = !!((c.anonymous || {})[otherUid]);
-        const resolved = getResolvedUserIdentity(otherUid, rawName, rawPhoto);
-        const displayName = theirAnon ? getAnonDisplayName(c, uid, otherUid) : resolved.name;
-        const displayPhoto = theirAnon ? null : resolved.photo;
-        const previewText = formatConversationLastMessage(c.lastMessage || '', c, uid, displayName);
-        const avatarHtml = theirAnon
-          ? '<div class="avatar-md anon-avatar">👻</div>'
-          : avatar(displayName, displayPhoto, 'avatar-md');
-        const unread = (c.unread || {})[uid] || 0;
-        const isArchived = (c.archived || []).includes(uid);
-        if (isArchived) return '';
-        return `
-          <div class="convo-item ${unread ? 'unread' : ''}" onclick="openChat('${c.id}')" oncontextmenu="event.preventDefault();showConvoActions('${c.id}','${escJs(displayName)}','${otherUid}')">
-            <div class="convo-avatar">${avatarHtml}${otherStatus === 'online' ? '<span class="online-indicator"></span>' : ''}</div>
-            <div class="convo-info">
-              <div class="convo-name">${esc(displayName)}</div>
-              <div class="convo-last-msg">${esc(previewText || 'Start chatting...')}</div>
-            </div>
-            <div class="convo-right">
-              <div class="convo-time">${timeAgo(c.updatedAt)}</div>
-              ${unread ? `<div class="convo-unread-badge">${unread}</div>` : ''}
-              <button class="convo-menu-btn" onclick="event.stopPropagation();showConvoActions('${c.id}','${escJs(displayName)}','${otherUid}')" style="margin-top:4px">⋯</button>
-            </div>
-          </div>`;
-      }).join('');
+      const photoUrls = convos.flatMap(c => c.participantPhotos || []).filter(Boolean);
+      warmAvatarCache(photoUrls);
+      // Paint immediately without waiting for ensureUserContextCache, then refresh identities if any arrived
+      renderDMListRows(convos);
+      prefetchDMConversations(convos);
+      ensureUserContextCache(otherUids).then(() => {
+        if (state.page === 'chat' && (state.lastMsgTab || 'dm') === 'dm') {
+          renderDMListRows(convos);
+        }
+      }).catch(() => { });
     }, err => {
       console.error('Messages query error:', err);
       const el = $('#convo-list');
-      if (el) el.innerHTML = `<div class="empty-state"><div class="empty-state-icon">💬</div><h3>No chats yet</h3><p>Visit a profile to start a conversation</p></div>`;
+      if (el && !cachedConvos.length) el.innerHTML = `<div class="empty-state"><div class="empty-state-icon">💬</div><h3>No chats yet</h3><p>Visit a profile to start a conversation</p></div>`;
     });
   state.unsubs.push(u);
 }
@@ -21598,25 +22133,195 @@ async function setAllowAnonymousMessages(enabled) {
   }
 }
 
+function renderSingleDmMessageHtml(m, { uid, convoId, name, photo, isLast, dateState }) {
+  if (!m.deleted && m.type === 'message_reaction') return '';
+  const isMe = m.senderId === uid;
+  let content = '';
+  if (m.deleted || m.type === 'deleted') {
+    content = '<span class="msg-deleted">Message deleted</span>';
+  }
+  if (m._sendingVoice) {
+    content += '<div class="msg-sending-media">🎤 Sending voice note…</div>';
+  } else if (m.audioURL) {
+    content += renderVoiceMsg(m.audioURL);
+  }
+  if (m.poll) content += renderInteractivePoll(m.poll, 'dm', convoId, m.id);
+  if (m.locationPin) content = renderLocationPinCard(m.locationPin);
+  if (m.imageURL) {
+    const isVideoMedia = m.mediaType === 'video' || /\.(mp4|webm|mov|m4v)(\?|#|$)/i.test(m.imageURL || '');
+    if (isVideoMedia) content += `<video src="${m.imageURL}" class="msg-image" style="background:#000" controls playsinline preload="metadata"></video>`;
+    else content += `<img src="${m.imageURL}" class="msg-image" onclick="viewImage('${m.imageURL}')">`;
+  }
+  const isSharedPost = (!m.deleted && m.type === 'share_post' && m.payload?.postId) || (!m.deleted && m.text && m.text.startsWith('shared post::'));
+  if (isSharedPost) {
+    const pl = m.payload || {};
+    const postId = pl.postId || (m.text ? m.text.replace('shared post::', '').trim() : '');
+    let mediaPreview = '';
+    const mediaUrl = pl.mediaURL || '';
+    const isVid = pl.mediaType === 'video' || /\.(mp4|webm|mov|m4v)(\?|#|$)/i.test(mediaUrl);
+    if (mediaUrl && isVid) {
+      mediaPreview = `<div style="position:relative;border-radius:10px;overflow:hidden;margin-bottom:8px;max-height:140px;background:#000">
+      <video class="inline-video-preview" src="${esc(mediaUrl)}" style="width:100%;max-height:140px;object-fit:cover;display:block" preload="metadata" muted playsinline></video>
+      <div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.3)">
+        <svg width="28" height="28" viewBox="0 0 24 24" fill="white"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+      </div>
+    </div>`;
+    } else if (mediaUrl) {
+      mediaPreview = `<div style="border-radius:10px;overflow:hidden;margin-bottom:8px;max-height:140px"><img src="${esc(mediaUrl)}" style="width:100%;max-height:140px;object-fit:cover;display:block"></div>`;
+    }
+    const snippetText = pl.content ? `<div class="shared-post-body">${esc(pl.content)}</div>` : '';
+    const authorLabel = pl.authorName ? `<span class="shared-post-author">by ${esc(pl.authorName)}</span>` : '';
+    content = `<div class="shared-post-card" onclick="viewPost('${postId}')">
+    ${mediaPreview}
+    <div class="shared-post-header">
+      <span class="shared-post-badge"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg> Shared Post</span>
+      ${authorLabel}
+    </div>
+    ${snippetText}
+    <div class="shared-post-footer"><span>Tap to view post</span> <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="9 18 15 12 9 6"/></svg></div>
+  </div>`;
+  } else if (!m.deleted && m.type === 'story_reply' && m.payload) {
+    const sp = m.payload;
+    let storyThumb = '';
+    if (sp.storyPreview && sp.storyType === 'photo') {
+      storyThumb = `<img src="${sp.storyPreview}" style="width:100%;max-height:100px;object-fit:cover;border-radius:6px;margin-bottom:6px;display:block">`;
+    } else if (sp.storyPreview && sp.storyType === 'video') {
+      storyThumb = `<div style="position:relative;border-radius:6px;overflow:hidden;margin-bottom:6px;max-height:100px">
+      <video src="${sp.storyPreview}" style="width:100%;max-height:100px;object-fit:cover;display:block" preload="metadata" muted></video>
+      <div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.25)">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="white"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+      </div>
+    </div>`;
+    }
+    const captionSnip = sp.storyCaption ? `<div style="font-size:11px;color:var(--text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(sp.storyCaption)}</div>` : '';
+    content = `<div style="background:var(--bg-secondary);border-radius:8px;padding:8px;margin-bottom:6px;border-left:3px solid var(--accent)">
+    <div style="display:flex;align-items:center;gap:4px;margin-bottom:4px">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+      <span style="font-size:11px;font-weight:600;color:var(--accent)">Replied to story</span>
+    </div>
+    ${storyThumb}${captionSnip}
+  </div>${esc(m.text)}`;
+  } else if (!m.deleted && m.type === 'story_like') {
+    const sp = m.payload || {};
+    const otherShort = (name || 'They').split(' ')[0] || 'They';
+    const label = isMe ? '❤️ You liked their story' : `❤️ ${esc(otherShort)} liked your story`;
+    let storyThumb = '';
+    if (sp.storyPreview && sp.storyType === 'photo') {
+      storyThumb = `<img src="${sp.storyPreview}" style="width:100%;max-height:96px;object-fit:cover;border-radius:6px;display:block">`;
+    } else if (sp.storyPreview && sp.storyType === 'video') {
+      storyThumb = `<div style="position:relative;border-radius:6px;overflow:hidden;max-height:96px">
+      <video src="${sp.storyPreview}" style="width:100%;max-height:96px;object-fit:cover;display:block" preload="metadata" muted></video>
+      <div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.2)">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="white"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+      </div>
+    </div>`;
+    }
+    const caption = sp.storyCaption ? `<div class="msg-system-reference">${esc(clampText(sp.storyCaption, 72))}</div>` : '';
+    const openAttr = sp.storyId ? ` onclick="event.stopPropagation();openStoryFromMessage('${sp.storyId}','${sp.storyAuthorId || ''}')"` : '';
+    const storyRef = storyThumb || caption || sp.storyId
+      ? `<div class="msg-story-reference"${openAttr}>${storyThumb}${caption || (!storyThumb ? '<div class="msg-system-reference">Open story</div>' : '')}</div>`
+      : '';
+    content = `<div class="msg-system-pill msg-system-pill-story">${label}</div>${storyRef}`;
+  } else if (!m.deleted && m.type === 'message_reaction' && m.payload) {
+    const otherShort = (name || 'They').split(' ')[0] || 'They';
+    const reactionEmoji = esc(m.payload.emoji || '❤️');
+    const targetMine = m.payload.targetSenderId === uid;
+    const targetPreviewText = clampText(m.payload.targetPreview || summarizeMessageReference(_dmMsgLookup.get(m.payload.targetMessageId || '') || {}), 72);
+    const reference = m.payload.targetMessageId
+      ? `<div class="msg-reply-snippet msg-system-reference" onclick="jumpToMessage('${m.payload.targetMessageId}','chat-msgs')">↩ ${esc(targetPreviewText)}</div>`
+      : `<div class="msg-reply-snippet msg-system-reference">↩ ${esc(targetPreviewText)}</div>`;
+    const label = isMe
+      ? `${reactionEmoji} You reacted to their message`
+      : targetMine
+        ? `${reactionEmoji} ${esc(otherShort)} reacted to your message`
+        : `${reactionEmoji} ${esc(otherShort)} reacted`;
+    content = `<div class="msg-system-pill msg-system-pill-reaction">${label}</div>${reference}`;
+  } else if (!m.deleted && m.text && !m.text.startsWith('shared post::')) {
+    content += esc(m.text);
+  }
+  const ts = m.createdAt || m.timestamp;
+
+  let dateSep = '';
+  const curLabel = dateSeparatorLabel(ts);
+  if (curLabel && dateState && curLabel !== dateState.last) {
+    dateState.last = curLabel;
+    dateSep = `<div class="chat-date-sep"><span>${curLabel}</span></div>`;
+  }
+
+  let statusIcon = '';
+  if (isMe) {
+    const st = m._pending ? 'pending' : (m.status || 'sent');
+    if (st === 'read') statusIcon = '<span class="msg-status read" title="Read">✓✓</span>';
+    else if (st === 'delivered') statusIcon = '<span class="msg-status delivered" title="Delivered">✓✓</span>';
+    else if (st === 'pending') statusIcon = '<span class="msg-status sent" title="Sending">◔</span>';
+    else statusIcon = '<span class="msg-status sent" title="Sent">✓</span>';
+  }
+
+  const senderAnon = m.senderAnon || false;
+  const liveIdentity = getResolvedUserIdentity(m.senderId, name, photo);
+  const displayName = (!isMe && senderAnon) ? 'Anonymous' : liveIdentity.name;
+  const displayPhoto = (!isMe && senderAnon) ? null : liveIdentity.photo;
+  const avatarHTML = senderAnon && !isMe
+    ? '<div class="avatar-xs anon-avatar">👻</div>'
+    : avatar(displayName, displayPhoto, 'avatar-xs');
+
+  const replyToSenderId = m.replyToSenderId || _dmMsgLookup.get(m.replyToId || '')?.senderId;
+  let replyDisplayName = 'Message';
+  if (replyToSenderId === uid) {
+    replyDisplayName = 'You';
+  } else if (replyToSenderId) {
+    const targetIdent = getResolvedUserIdentity(replyToSenderId, (name || 'User'));
+    const fName = (targetIdent.name || 'User').split(' ')[0] || 'User';
+    replyDisplayName = m.senderAnon ? 'Anonymous' : fName;
+  } else if (m.replyToName && m.replyToName !== 'Them' && m.replyToName !== 'me') {
+    replyDisplayName = m.replyToName.split(' ')[0];
+  } else {
+    replyDisplayName = (name || 'User').split(' ')[0] || 'User';
+  }
+  const bubbleSpecialCls = isSharedPost ? 'msg-bubble-shared-post' : (m.locationPin ? 'msg-bubble-pin' : '');
+  const newCls = (isLast && isMe) ? 'msg-new' : '';
+  const reactionSummary = renderReactionSummary(m.reactions || {}, [], 'msg-inline');
+  const allowReply = !m.deleted && !['story_like', 'message_reaction'].includes(m.type || '');
+  const replyBtnHtml = allowReply ? `<button class="msg-reply-btn" title="Reply" aria-label="Reply" onclick="setDmReply('${m.id}')"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 17 4 12 9 7"></polyline><path d="M20 18v-2a4 4 0 0 0-4-4H4"></path></svg></button>` : '';
+
+  return `${dateSep}<div class="msg-row ${isMe ? 'msg-row-sent' : 'msg-row-received'}" id="msg-${m.id}">
+    ${!isMe ? `<div class="msg-avatar-wrap">${avatarHTML}</div>` : ''}
+    ${isMe ? replyBtnHtml : ''}
+    <div class="msg-stack ${isMe ? 'msg-stack-sent' : 'msg-stack-received'}">
+      <div class="msg-bubble ${isMe ? 'msg-sent' : 'msg-received'} ${newCls} ${bubbleSpecialCls}" data-message-id="${m.id}">
+        ${m.replyToId && m.replyToText ? `<div class="msg-reply-snippet" onclick="jumpToMessage('${m.replyToId}','chat-msgs')">↩ ${esc(replyDisplayName)}: ${esc(clampText(m.replyToText, 50))}</div>` : ''}
+        ${content}
+        <div class="msg-time">${ts ? chatTime(ts) : ''}${statusIcon}</div>
+      </div>
+      ${reactionSummary ? `<div class="msg-reaction-line" onclick="event.stopPropagation();openMessageReactionsModal('dm','${convoId}','${m.id}')">${reactionSummary}</div>` : ''}
+    </div>
+    ${!isMe ? replyBtnHtml : ''}
+  </div>`;
+}
+
 async function openChat(convoId) {
   showScreen('chat-view');
   _activeChatConvoId = convoId;
   _activeGroupChat = { id: '', collection: '' };
   const msgs = $('#chat-msgs');
+  const uid = state.user.uid;
   const cachedChat = _dmChatViewCache.get(convoId);
-  if (msgs) {
-    msgs.innerHTML = cachedChat?.html || '<div style="text-align:center;padding:32px"><span class="inline-spinner"></span></div>';
-    if (cachedChat) requestAnimationFrame(() => {
-      if (cachedChat.atBottom) scrollToLatest(msgs);
-      else msgs.scrollTop = cachedChat.scrollTop || 0;
-    });
-  }
+  const cachedPrefetch = _dmMessagesCache.get(convoId);
+  let convo = _dmConvoDocCache.get(convoId) ? { ..._dmConvoDocCache.get(convoId) } : null;
+
   try {
-    const convoDoc = await db.collection('conversations').doc(convoId).get();
-    if (!convoDoc.exists) return toast('Chat not found');
-    const convo = convoDoc.data();
-    convo._id = convoId;
-    const uid = state.user.uid;
+    if (!convo) {
+      if (msgs && !cachedChat?.html && !cachedPrefetch) {
+        msgs.innerHTML = '<div style="text-align:center;padding:32px"><span class="inline-spinner"></span></div>';
+      }
+      const convoDoc = await db.collection('conversations').doc(convoId).get();
+      if (!convoDoc.exists) return toast('Chat not found');
+      convo = { ...convoDoc.data(), _id: convoId, id: convoId };
+      _dmConvoDocCache.set(convoId, convo);
+    } else {
+      convo._id = convoId;
+    }
+
     const idx = convo.participants.indexOf(uid) === 0 ? 1 : 0;
     const otherUid = convo.participants[idx];
     ensureUserContextCache([otherUid]).catch(() => { });
@@ -21625,8 +22330,42 @@ async function openChat(convoId) {
     const photo = resolvedIdentity.photo;
     window._activeChatPartner = { uid: otherUid, name, photo };
 
-    // Set initial header (will be updated by anon listener)
+    // Set initial header immediately from cached conversation doc (0ms!)
     updateAnonUI(convo, uid, name, photo);
+
+    const dateState = { last: '' };
+    const paintAllDmMessages = (messages = [], preserveScroll = null) => {
+      if (!msgs) return;
+      _dmMsgLookup = new Map(messages.map(m => [m.id, m]));
+      dateState.last = '';
+      if (!messages.length) {
+        msgs.innerHTML = '<div class="chat-empty-hint" style="text-align:center;padding:32px;opacity:0.5">Say hi! 👋</div>';
+        return;
+      }
+      msgs.innerHTML = messages.map((m, i) => renderSingleDmMessageHtml(m, {
+        uid, convoId, name, photo, isLast: i === messages.length - 1, dateState
+      })).join('');
+      primeInlineVideoPreviews(msgs);
+      bindMessageLongPress(msgs, 'dm', convoId);
+      const goBottom = preserveScroll === null;
+      _dmChatViewCache.set(convoId, { html: msgs.innerHTML, scrollTop: goBottom ? 0 : preserveScroll, atBottom: goBottom });
+      if (goBottom) scrollToLatest(msgs);
+      else msgs.scrollTop = preserveScroll;
+    };
+
+    // Instant 0ms paint from prefetched messages or cached HTML (zero loading spinner!)
+    if (cachedPrefetch?.messages) {
+      paintAllDmMessages(cachedPrefetch.messages, null);
+    } else if (cachedChat?.html && msgs) {
+      msgs.innerHTML = cachedChat.html;
+      bindMessageLongPress(msgs, 'dm', convoId);
+      requestAnimationFrame(() => {
+        if (cachedChat.atBottom) scrollToLatest(msgs);
+        else msgs.scrollTop = cachedChat.scrollTop || 0;
+      });
+    } else if (msgs) {
+      msgs.innerHTML = '<div style="text-align:center;padding:32px"><span class="inline-spinner"></span></div>';
+    }
 
     // Live peer presence listener (ephemeral for this chat session only)
     if (_chatPeerStatusUnsub) { _chatPeerStatusUnsub(); _chatPeerStatusUnsub = null; }
@@ -21649,246 +22388,123 @@ async function openChat(convoId) {
       const liveConvo = snap.data();
       liveConvo._id = convoId;
       Object.assign(convo, liveConvo);
+      _dmConvoDocCache.set(convoId, { ...convo });
       updateAnonUI(liveConvo, uid, name, photo);
     });
 
-    // Mark as read
+    // Mark as read immediately in background
     db.collection('conversations').doc(convoId).set({ unread: { [uid]: 0 } }, { merge: true }).catch(() => { });
 
-    // Messages listener
+    // Messages real-time listener with incremental append/patch (never tears down DOM on send/receive!)
     if (chatUnsub) chatUnsub();
     if (_chatViewportCleanup) { _chatViewportCleanup(); _chatViewportCleanup = null; }
     _dmReplyTo = null;
     const dmReply = $('#dm-reply-indicator');
     if (dmReply) dmReply.style.display = 'none';
     _chatViewportCleanup = setupViewportFollow(msgs);
+
     chatUnsub = db.collection('conversations').doc(convoId)
       .collection('messages').orderBy('createdAt', 'asc').limit(100)
       .onSnapshot(snap => {
         const messages = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        _dmMessagesCache.set(convoId, {
+          messages,
+          fetchedAt: Date.now(),
+          updatedAtSec: Number(convo.updatedAt?.seconds || 0)
+        });
         const previousScrollTop = msgs.scrollTop;
         const wasNearBottom = _dmChatViewCache.get(convoId)?.atBottom
           || msgs.scrollHeight - (previousScrollTop + msgs.clientHeight) < 140;
-        _dmMsgLookup = new Map(messages.map(m => [m.id, m]));
+
         if (!messages.length) {
-          msgs.innerHTML = '<div style="text-align:center;padding:32px;opacity:0.5">Say hi! 👋</div>';
+          paintAllDmMessages([], null);
         } else {
           const changes = snap.docChanges();
-          const hasExistingRows = msgs.children.length > 0 && !msgs.querySelector('.inline-spinner');
-          const isOnlyStatusOrReactionMods = hasExistingRows && changes.length > 0 && changes.every(ch => {
-            if (ch.type !== 'modified') return false;
-            return !!document.getElementById(`msg-${ch.doc.id}`);
-          });
+          const hasExistingRows = msgs.querySelector('.msg-row') !== null && !msgs.querySelector('.inline-spinner');
+          const hasRemovals = changes.some(ch => ch.type === 'removed');
 
-          if (isOnlyStatusOrReactionMods) {
-            changes.forEach(ch => {
+          // Fast path: incrementally patch modified rows & append newly added rows without wiping DOM!
+          if (hasExistingRows && changes.length > 0 && !hasRemovals) {
+            let needsFullRebuild = false;
+            let appendedAny = false;
+            const domRows = msgs.querySelectorAll('.msg-row');
+            const lastDomId = domRows[domRows.length - 1]?.id?.replace(/^msg-/, '') || '';
+            let lastDomIdx = lastDomId ? messages.findIndex(x => x.id === lastDomId) : -1;
+            for (const ch of changes) {
               const m = { id: ch.doc.id, ...ch.doc.data() };
               _dmMsgLookup.set(m.id, m);
               const row = document.getElementById(`msg-${m.id}`);
-              if (!row) return;
-              const statusEl = row.querySelector('.msg-status');
-              if (statusEl && m.senderId === uid) {
-                const st = m.status || 'sent';
-                statusEl.className = `msg-status ${st}`;
-                statusEl.title = st === 'read' ? 'Read' : (st === 'delivered' ? 'Delivered' : 'Sent');
-                statusEl.textContent = (st === 'read' || st === 'delivered') ? '✓✓' : '✓';
-              }
-              const reactionLine = row.querySelector('.msg-reaction-line');
-              const newReactionHTML = renderReactionSummary(m.reactions || {}, [], 'msg-inline');
-              if (reactionLine && newReactionHTML) {
-                reactionLine.innerHTML = newReactionHTML;
-              } else if (!reactionLine && newReactionHTML) {
-                const stack = row.querySelector('.msg-stack');
-                if (stack) {
-                  const rEl = document.createElement('div');
-                  rEl.className = 'msg-reaction-line';
-                  rEl.onclick = ev => { ev.stopPropagation(); openMessageActionSheet('dm', convoId, m.id); };
-                  rEl.innerHTML = newReactionHTML;
-                  stack.appendChild(rEl);
+              if (row) {
+                if ((m.audioURL || m.imageURL) && (row.querySelector('.msg-sending-media') || row.querySelector('img[src^="blob:"], video[src^="blob:"]'))) {
+                  row.outerHTML = renderSingleDmMessageHtml(m, { uid, convoId, name, photo, isLast: true, dateState: null });
+                  appendedAny = true;
+                  continue;
                 }
-              } else if (reactionLine && !newReactionHTML) {
-                reactionLine.remove();
-              }
-              if (m.deleted || m.type === 'deleted') {
-                const bubble = row.querySelector('.msg-bubble');
-                if (bubble && !bubble.querySelector('.msg-deleted')) {
-                  bubble.innerHTML = '<span class="msg-deleted">Message deleted</span>';
+                const ts = m.createdAt || m.timestamp;
+                const timeEl = row.querySelector('.msg-time');
+                if (timeEl && m.senderId === uid) {
+                  const st = m.status || 'sent';
+                  const icon = st === 'read'
+                    ? '<span class="msg-status read" title="Read">✓✓</span>'
+                    : st === 'delivered'
+                      ? '<span class="msg-status delivered" title="Delivered">✓✓</span>'
+                      : '<span class="msg-status sent" title="Sent">✓</span>';
+                  timeEl.innerHTML = `${ts ? chatTime(ts) : ''}${icon}`;
+                } else if (timeEl && ts) {
+                  timeEl.textContent = chatTime(ts);
+                }
+                const reactionLine = row.querySelector('.msg-reaction-line');
+                const newReactionHTML = renderReactionSummary(m.reactions || {}, [], 'msg-inline');
+                if (reactionLine && newReactionHTML) {
+                  reactionLine.innerHTML = newReactionHTML;
+                } else if (!reactionLine && newReactionHTML) {
+                  const stack = row.querySelector('.msg-stack');
+                  if (stack) {
+                    const rEl = document.createElement('div');
+                    rEl.className = 'msg-reaction-line';
+                    rEl.onclick = ev => { ev.stopPropagation(); openMessageReactionsModal('dm', convoId, m.id); };
+                    rEl.innerHTML = newReactionHTML;
+                    stack.appendChild(rEl);
+                  }
+                } else if (reactionLine && !newReactionHTML) {
+                  reactionLine.remove();
+                }
+                if (m.deleted || m.type === 'deleted') {
+                  const bubble = row.querySelector('.msg-bubble');
+                  if (bubble && !bubble.querySelector('.msg-deleted')) {
+                    bubble.innerHTML = '<span class="msg-deleted">Message deleted</span>';
+                  }
+                }
+              } else if (ch.type === 'added') {
+                // Only append incrementally if new message belongs strictly after the last rendered DOM message
+                if (lastDomIdx !== -1 && ch.newIndex > lastDomIdx) {
+                  msgs.querySelector('.chat-empty-hint')?.remove();
+                  msgs.insertAdjacentHTML('beforeend', renderSingleDmMessageHtml(m, {
+                    uid, convoId, name, photo, isLast: true, dateState
+                  }));
+                  lastDomIdx = ch.newIndex;
+                  appendedAny = true;
+                } else {
+                  needsFullRebuild = true;
+                  break;
                 }
               }
-            });
-            _dmChatViewCache.set(convoId, { html: msgs.innerHTML, scrollTop: previousScrollTop, atBottom: wasNearBottom });
+            }
+            if (!needsFullRebuild) {
+              if (appendedAny) {
+                primeInlineVideoPreviews(msgs);
+                bindMessageLongPress(msgs, 'dm', convoId);
+                if (wasNearBottom) scrollToLatest(msgs);
+              }
+              _dmChatViewCache.set(convoId, { html: msgs.innerHTML, scrollTop: wasNearBottom ? 0 : previousScrollTop, atBottom: wasNearBottom });
+            } else {
+              paintAllDmMessages(messages, wasNearBottom ? null : previousScrollTop);
+            }
+          } else if (hasExistingRows && changes.length === 0) {
+            // Identical snapshot to prefetched cache — skip DOM work completely!
+            _dmMsgLookup = new Map(messages.map(m => [m.id, m]));
           } else {
-            let lastDateLabel = '';
-            msgs.innerHTML = messages.map((m, idx) => {
-              if (!m.deleted && m.type === 'message_reaction') return '';
-              const isMe = m.senderId === uid;
-              let content = '';
-              if (m.deleted || m.type === 'deleted') {
-                content = '<span class="msg-deleted">Message deleted</span>';
-              }
-              if (m.audioURL) content += renderVoiceMsg(m.audioURL);
-              if (m.poll) content += renderInteractivePoll(m.poll, 'dm', convoId, m.id);
-              if (m.locationPin) content = renderLocationPinCard(m.locationPin);
-              if (m.imageURL) {
-                const isVideoMedia = m.mediaType === 'video' || /\.(mp4|webm|mov|m4v)(\?|#|$)/i.test(m.imageURL || '');
-                if (isVideoMedia) content += `<video src="${m.imageURL}" class="msg-image" style="background:#000" controls playsinline preload="metadata"></video>`;
-                else content += `<img src="${m.imageURL}" class="msg-image" onclick="viewImage('${m.imageURL}')">`;
-              }
-              // Handle shared post messages
-              const isSharedPost = (!m.deleted && m.type === 'share_post' && m.payload?.postId) || (!m.deleted && m.text && m.text.startsWith('shared post::'));
-              if (isSharedPost) {
-                const pl = m.payload || {};
-                const postId = pl.postId || (m.text ? m.text.replace('shared post::', '').trim() : '');
-                let mediaPreview = '';
-                const mediaUrl = pl.mediaURL || '';
-                const isVid = pl.mediaType === 'video' || /\.(mp4|webm|mov|m4v)(\?|#|$)/i.test(mediaUrl);
-                if (mediaUrl && isVid) {
-                  mediaPreview = `<div style="position:relative;border-radius:10px;overflow:hidden;margin-bottom:8px;max-height:140px;background:#000">
-                  <video class="inline-video-preview" src="${esc(mediaUrl)}" style="width:100%;max-height:140px;object-fit:cover;display:block" preload="metadata" muted playsinline></video>
-                  <div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.3)">
-                    <svg width="28" height="28" viewBox="0 0 24 24" fill="white"><polygon points="5 3 19 12 5 21 5 3"/></svg>
-                  </div>
-                </div>`;
-                } else if (mediaUrl) {
-                  mediaPreview = `<div style="border-radius:10px;overflow:hidden;margin-bottom:8px;max-height:140px"><img src="${esc(mediaUrl)}" style="width:100%;max-height:140px;object-fit:cover;display:block"></div>`;
-                }
-                const snippetText = pl.content ? `<div class="shared-post-body">${esc(pl.content)}</div>` : '';
-                const authorLabel = pl.authorName ? `<span class="shared-post-author">by ${esc(pl.authorName)}</span>` : '';
-                content = `<div class="shared-post-card" onclick="viewPost('${postId}')">
-                ${mediaPreview}
-                <div class="shared-post-header">
-                  <span class="shared-post-badge"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg> Shared Post</span>
-                  ${authorLabel}
-                </div>
-                ${snippetText}
-                <div class="shared-post-footer"><span>Tap to view post</span> <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="9 18 15 12 9 6"/></svg></div>
-              </div>`;
-              } else if (!m.deleted && m.type === 'story_reply' && m.payload) {
-                const sp = m.payload;
-                let storyThumb = '';
-                if (sp.storyPreview && sp.storyType === 'photo') {
-                  storyThumb = `<img src="${sp.storyPreview}" style="width:100%;max-height:100px;object-fit:cover;border-radius:6px;margin-bottom:6px;display:block">`;
-                } else if (sp.storyPreview && sp.storyType === 'video') {
-                  storyThumb = `<div style="position:relative;border-radius:6px;overflow:hidden;margin-bottom:6px;max-height:100px">
-                  <video src="${sp.storyPreview}" style="width:100%;max-height:100px;object-fit:cover;display:block" preload="metadata" muted></video>
-                  <div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.25)">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="white"><polygon points="5 3 19 12 5 21 5 3"/></svg>
-                  </div>
-                </div>`;
-                }
-                const captionSnip = sp.storyCaption ? `<div style="font-size:11px;color:var(--text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(sp.storyCaption)}</div>` : '';
-                content = `<div style="background:var(--bg-secondary);border-radius:8px;padding:8px;margin-bottom:6px;border-left:3px solid var(--accent)">
-                <div style="display:flex;align-items:center;gap:4px;margin-bottom:4px">
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-                  <span style="font-size:11px;font-weight:600;color:var(--accent)">Replied to story</span>
-                </div>
-                ${storyThumb}${captionSnip}
-              </div>${esc(m.text)}`;
-              } else if (!m.deleted && m.type === 'story_like') {
-                const sp = m.payload || {};
-                const otherShort = (name || 'They').split(' ')[0] || 'They';
-                const label = isMe ? '❤️ You liked their story' : `❤️ ${esc(otherShort)} liked your story`;
-                let storyThumb = '';
-                if (sp.storyPreview && sp.storyType === 'photo') {
-                  storyThumb = `<img src="${sp.storyPreview}" style="width:100%;max-height:96px;object-fit:cover;border-radius:6px;display:block">`;
-                } else if (sp.storyPreview && sp.storyType === 'video') {
-                  storyThumb = `<div style="position:relative;border-radius:6px;overflow:hidden;max-height:96px">
-                  <video src="${sp.storyPreview}" style="width:100%;max-height:96px;object-fit:cover;display:block" preload="metadata" muted></video>
-                  <div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.2)">
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="white"><polygon points="5 3 19 12 5 21 5 3"/></svg>
-                  </div>
-                </div>`;
-                }
-                const caption = sp.storyCaption ? `<div class="msg-system-reference">${esc(clampText(sp.storyCaption, 72))}</div>` : '';
-                const openAttr = sp.storyId ? ` onclick="event.stopPropagation();openStoryFromMessage('${sp.storyId}','${sp.storyAuthorId || ''}')"` : '';
-                const storyRef = storyThumb || caption || sp.storyId
-                  ? `<div class="msg-story-reference"${openAttr}>${storyThumb}${caption || (!storyThumb ? '<div class="msg-system-reference">Open story</div>' : '')}</div>`
-                  : '';
-                content = `<div class="msg-system-pill msg-system-pill-story">${label}</div>${storyRef}`;
-              } else if (!m.deleted && m.type === 'message_reaction' && m.payload) {
-                const otherShort = (name || 'They').split(' ')[0] || 'They';
-                const reactionEmoji = esc(m.payload.emoji || '❤️');
-                const targetMine = m.payload.targetSenderId === uid;
-                const targetPreviewText = clampText(m.payload.targetPreview || summarizeMessageReference(_dmMsgLookup.get(m.payload.targetMessageId || '') || {}), 72);
-                const reference = m.payload.targetMessageId
-                  ? `<div class="msg-reply-snippet msg-system-reference" onclick="jumpToMessage('${m.payload.targetMessageId}','chat-msgs')">↩ ${esc(targetPreviewText)}</div>`
-                  : `<div class="msg-reply-snippet msg-system-reference">↩ ${esc(targetPreviewText)}</div>`;
-                const label = isMe
-                  ? `${reactionEmoji} You reacted to their message`
-                  : targetMine
-                    ? `${reactionEmoji} ${esc(otherShort)} reacted to your message`
-                    : `${reactionEmoji} ${esc(otherShort)} reacted`;
-                content = `<div class="msg-system-pill msg-system-pill-reaction">${label}</div>${reference}`;
-              } else if (!m.deleted && m.text && !m.text.startsWith('shared post::')) {
-                content += esc(m.text);
-              }
-              const ts = m.createdAt || m.timestamp;
-
-              // Date separator
-              let dateSep = '';
-              const curLabel = dateSeparatorLabel(ts);
-              if (curLabel && curLabel !== lastDateLabel) {
-                lastDateLabel = curLabel;
-                dateSep = `<div class="chat-date-sep"><span>${curLabel}</span></div>`;
-              }
-
-              // Delivery status for sent messages
-              let statusIcon = '';
-              if (isMe) {
-                const st = m.status || 'sent';
-                if (st === 'read') statusIcon = '<span class="msg-status read" title="Read">✓✓</span>';
-                else if (st === 'delivered') statusIcon = '<span class="msg-status delivered" title="Delivered">✓✓</span>';
-                else statusIcon = '<span class="msg-status sent" title="Sent">✓</span>';
-              }
-
-              // Determine anonymous display
-              const senderAnon = m.senderAnon || false;
-              const liveIdentity = getResolvedUserIdentity(m.senderId, name, photo);
-              const displayName = (!isMe && senderAnon) ? 'Anonymous' : liveIdentity.name;
-              const displayPhoto = (!isMe && senderAnon) ? null : liveIdentity.photo;
-              const avatarHTML = senderAnon && !isMe
-                ? '<div class="avatar-xs anon-avatar">👻</div>'
-                : avatar(displayName, displayPhoto, 'avatar-xs');
-
-              // Support both new and legacy replies: infer original sender from replyToId when needed.
-              const replyToSenderId = m.replyToSenderId || _dmMsgLookup.get(m.replyToId || '')?.senderId;
-              let replyDisplayName = 'Message';
-              if (replyToSenderId === uid) {
-                replyDisplayName = 'You';
-              } else if (replyToSenderId) {
-                const targetIdent = getResolvedUserIdentity(replyToSenderId, (name || 'User'));
-                const fName = (targetIdent.name || 'User').split(' ')[0] || 'User';
-                replyDisplayName = m.senderAnon ? 'Anonymous' : fName;
-              } else if (m.replyToName && m.replyToName !== 'Them' && m.replyToName !== 'me') {
-                replyDisplayName = m.replyToName.split(' ')[0];
-              } else {
-                replyDisplayName = (name || 'User').split(' ')[0] || 'User';
-              }
-              const bubbleSpecialCls = isSharedPost ? 'msg-bubble-shared-post' : (m.locationPin ? 'msg-bubble-pin' : '');
-              const newCls = (idx === messages.length - 1 && isMe) ? 'msg-new' : '';
-              const reactionSummary = renderReactionSummary(m.reactions || {}, [], 'msg-inline');
-              const allowReply = !m.deleted && !['story_like', 'message_reaction'].includes(m.type || '');
-              const replyBtnHtml = allowReply ? `<button class="msg-reply-btn" title="Reply" aria-label="Reply" onclick="setDmReply('${m.id}')"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 17 4 12 9 7"></polyline><path d="M20 18v-2a4 4 0 0 0-4-4H4"></path></svg></button>` : '';
-
-              return `${dateSep}<div class="msg-row ${isMe ? 'msg-row-sent' : 'msg-row-received'}" id="msg-${m.id}">
-              ${!isMe ? `<div class="msg-avatar-wrap">${avatarHTML}</div>` : ''}
-              ${isMe ? replyBtnHtml : ''}
-              <div class="msg-stack ${isMe ? 'msg-stack-sent' : 'msg-stack-received'}">
-                <div class="msg-bubble ${isMe ? 'msg-sent' : 'msg-received'} ${newCls} ${bubbleSpecialCls}" data-message-id="${m.id}">
-                  ${m.replyToId && m.replyToText ? `<div class="msg-reply-snippet" onclick="jumpToMessage('${m.replyToId}','chat-msgs')">↩ ${esc(replyDisplayName)}: ${esc(clampText(m.replyToText, 50))}</div>` : ''}
-                  ${content}
-                  <div class="msg-time">${ts ? chatTime(ts) : ''}${statusIcon}</div>
-                </div>
-                ${reactionSummary ? `<div class="msg-reaction-line" onclick="event.stopPropagation();openMessageReactionsModal('dm','${convoId}','${m.id}')">${reactionSummary}</div>` : ''}
-              </div>
-              ${!isMe ? replyBtnHtml : ''}
-            </div>`;
-            }).join('');
-            primeInlineVideoPreviews(msgs);
-            bindMessageLongPress(msgs, 'dm', convoId);
-            _dmChatViewCache.set(convoId, { html: msgs.innerHTML, scrollTop: wasNearBottom ? 0 : previousScrollTop, atBottom: wasNearBottom });
-            if (wasNearBottom) scrollToLatest(msgs);
-            else msgs.scrollTop = previousScrollTop;
+            paintAllDmMessages(messages, wasNearBottom ? null : previousScrollTop);
           }
         }
 
@@ -21904,7 +22520,7 @@ async function openChat(convoId) {
         }
       });
 
-    // Send message + image
+    // Send message + image + voice (optimistic instant bubble with pre-generated Firestore ID!)
     const input = $('#chat-input');
     let chatPendingImg = null;
     let prevDmHeight = 40;
@@ -21925,20 +22541,18 @@ async function openChat(convoId) {
     }
 
     const sendMsg = async () => {
-      // Check if blocked before sending
-      const otherUid = convo.participants.find(p => p !== uid);
+      const otherUidNow = convo.participants.find(p => p !== uid);
       const myBlocked = state.profile.blockedUsers || [];
       const blockedBy = state.profile.blockedBy || [];
-      if (myBlocked.includes(otherUid)) {
+      if (myBlocked.includes(otherUidNow)) {
         toast('You blocked this user');
         return;
       }
-      if (blockedBy.includes(otherUid)) {
+      if (blockedBy.includes(otherUidNow)) {
         toast('This user has blocked you');
         return;
       }
 
-      // Per-recipient anonymous message limit
       if (convo.isAnonymous && convo.anonStartedBy === uid && !convo.anonAccepted) {
         const currentCount = convo.anonMsgCount || 0;
         if (currentCount >= 2) {
@@ -21950,56 +22564,101 @@ async function openChat(convoId) {
       const text = input.value.trim();
       const moderation = applySoftKeywordFilterText(text);
       const safeText = moderation.text;
-      let img = chatPendingImg;
+      const img = chatPendingImg;
       const chatFile = window._chatFile || null;
-      if (!safeText && !img && !window._chatVoiceBlob) return;
+      const voiceBlob = window._chatVoiceBlob || null;
+      if (!safeText && !img && !chatFile && !voiceBlob) return;
       const replyPayload = _dmReplyTo ? {
         replyToId: _dmReplyTo.id,
         replyToText: _dmReplyTo.text,
         replyToName: _dmReplyTo.name,
         replyToSenderId: _dmReplyTo.senderId
       } : {};
-      input.value = ''; chatPendingImg = null; window._chatFile = null;
+      input.value = ''; chatPendingImg = null; window._chatFile = null; window._chatVoiceBlob = null;
+      const vrec = $('#voice-recorder'); if (vrec) vrec.style.display = 'none';
       resizeDmInput();
       input.focus();
       _dmReplyTo = null;
       if (dmReply) dmReply.style.display = 'none';
       const preview = $('#chat-img-preview'); if (preview) preview.style.display = 'none';
+
+      // Pre-generate real Firestore doc ID & append bubble in <5ms (zero lag, zero duplicate on server echo!)
+      const msgRef = db.collection('conversations').doc(convoId).collection('messages').doc();
+      const senderAnon = !!(convo?.anonymous || {})[uid];
+      const optimisticMsg = {
+        id: msgRef.id,
+        text: safeText || '',
+        imageURL: img || null,
+        mediaType: chatFile ? ((chatFile.type || '').startsWith('video/') ? 'video' : 'image') : null,
+        audioURL: null,
+        _sendingVoice: !!voiceBlob,
+        _pending: true,
+        senderId: uid,
+        senderAnon,
+        ...replyPayload,
+        createdAt: { seconds: Math.floor(Date.now() / 1000) },
+        status: 'sent'
+      };
+      if (msgs) {
+        msgs.querySelector('.chat-empty-hint')?.remove();
+        msgs.querySelector('.inline-spinner')?.parentElement?.remove();
+        _dmMsgLookup.set(msgRef.id, optimisticMsg);
+        msgs.insertAdjacentHTML('beforeend', renderSingleDmMessageHtml(optimisticMsg, {
+          uid, convoId, name, photo, isLast: true, dateState
+        }));
+        scrollToLatest(msgs);
+        _dmChatViewCache.set(convoId, { html: msgs.innerHTML, scrollTop: 0, atBottom: true });
+      }
+
       try {
-        // Upload image to R2 if file exists
         let imageURL = null;
         let mediaType = null;
         if (chatFile) {
-          imageURL = await uploadToR2(chatFile, 'chat-images');
+          imageURL = await uploadMediaToAzure(chatFile, 'chat-images');
           mediaType = (chatFile.type || '').startsWith('video/') ? 'video' : 'image';
+          if (!imageURL && !safeText && !voiceBlob) {
+            document.getElementById(`msg-${msgRef.id}`)?.remove();
+            return;
+          }
         }
-        // Upload voice to R2
         let audioURL = null;
-        if (window._chatVoiceBlob) {
-          const af = new File([window._chatVoiceBlob], `voice_${Date.now()}.webm`, { type: 'audio/webm' });
-          audioURL = await uploadToR2(af, 'voice');
-          window._chatVoiceBlob = null;
-          const vrec = $('#voice-recorder'); if (vrec) vrec.style.display = 'none';
+        if (voiceBlob) {
+          const vMime = (voiceBlob.type || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+          const vExt = inferExtFromMime(vMime, 'webm');
+          const af = new File([voiceBlob], `voice_${Date.now()}.${vExt}`, { type: vMime });
+          audioURL = await uploadMediaToAzure(af, 'voice');
+          if (!audioURL) {
+            document.getElementById(`msg-${msgRef.id}`)?.remove();
+            return;
+          }
         }
-        // Check if sender is currently anonymous
-        const senderAnon = !!(convo?.anonymous || {})[uid];
-        await db.collection('conversations').doc(convoId).collection('messages').add({
+        const finalDoc = {
           text: safeText || '', imageURL: imageURL || null, mediaType: mediaType || null, audioURL: audioURL || null,
           moderationFlags: moderation.flags,
           senderId: uid, senderAnon, ...replyPayload,
           createdAt: FieldVal.serverTimestamp(), status: 'sent'
-        });
+        };
+        await msgRef.set(finalDoc);
         const lastMsg = audioURL ? '🎤 Voice' : imageURL ? (mediaType === 'video' ? '📹 Video' : (safeText || '📷 Photo')) : safeText;
         const mergeData = {
           lastMessage: lastMsg, updatedAt: FieldVal.serverTimestamp(),
-          unread: { [otherUid]: FieldVal.increment(1), [uid]: 0 }
+          unread: { [otherUidNow]: FieldVal.increment(1), [uid]: 0 }
         };
-        // Increment anon msg counter for initiator
         if (convo?.isAnonymous && convo?.anonStartedBy === uid && !convo?.anonAccepted) {
           mergeData.anonMsgCount = FieldVal.increment(1);
           convo.anonMsgCount = (convo.anonMsgCount || 0) + 1;
         }
-        await db.collection('conversations').doc(convoId).set(mergeData, { merge: true });
+        // Update local caches immediately so switching back to Chat tab shows the latest message instantly
+        convo.lastMessage = lastMsg;
+        convo.updatedAt = { seconds: Math.floor(Date.now() / 1000) };
+        _dmConvoDocCache.set(convoId, { ...convo });
+        const cachedThread = _dmMessagesCache.get(convoId);
+        if (cachedThread && !cachedThread.messages.some(x => x.id === msgRef.id)) {
+          cachedThread.messages.push({ ...finalDoc, id: msgRef.id, createdAt: convo.updatedAt });
+          cachedThread.fetchedAt = Date.now();
+          cachedThread.updatedAtSec = convo.updatedAt.seconds;
+        }
+        db.collection('conversations').doc(convoId).set(mergeData, { merge: true }).catch(() => { });
         const notifPreview = audioURL
           ? '🎤 Voice message'
           : imageURL
@@ -22009,8 +22668,12 @@ async function openChat(convoId) {
         if (imageURL && mediaType === 'image' && /^https?:\/\//i.test(imageURL)) {
           dmNotifPayload.mediaUrl = imageURL;
         }
-        addNotification(otherUid, 'message', notifPreview, dmNotifPayload, { anonymous: senderAnon }).catch(() => { });
-      } catch (e) { console.error(e); }
+        addNotification(otherUidNow, 'message', notifPreview, dmNotifPayload, { anonymous: senderAnon }).catch(() => { });
+      } catch (e) {
+        console.error(e);
+        document.getElementById(`msg-${msgRef.id}`)?.remove();
+        toast('Message failed to send');
+      }
     };
     $('#chat-send').onclick = sendMsg;
     const dmPlusBtn = $('#chat-plus-btn'); if (dmPlusBtn) dmPlusBtn.onclick = (e) => { e.stopPropagation(); openChatPlusMenu('dm'); };
@@ -23957,16 +24620,24 @@ async function ensureMicrophoneStream() {
   }
 }
 
+let _voiceMimeType = 'audio/webm';
+
 async function startVoiceRecord(ctx = '') {
   if (_voiceRecorder && _voiceRecorder.state !== 'inactive') return;
   _voiceContext = ctx;
   const stream = await ensureMicrophoneStream();
   if (!stream) return;
+  const preferredMimes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus', 'audio/ogg'];
+  const chosenMime = (typeof MediaRecorder !== 'undefined' && typeof MediaRecorder.isTypeSupported === 'function')
+    ? (preferredMimes.find(m => MediaRecorder.isTypeSupported(m)) || '')
+    : '';
   try {
-    _voiceRecorder = new MediaRecorder(stream, { mimeType: 'audio/webm' });
+    _voiceRecorder = chosenMime ? new MediaRecorder(stream, { mimeType: chosenMime }) : new MediaRecorder(stream);
+    _voiceMimeType = (_voiceRecorder.mimeType || chosenMime || 'audio/webm').split(';')[0].trim() || 'audio/webm';
   } catch (_) {
     try {
       _voiceRecorder = new MediaRecorder(stream);
+      _voiceMimeType = (_voiceRecorder.mimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm';
     } catch (err) {
       stream.getTracks().forEach(track => track.stop());
       toast('Voice notes are not supported on this device');
@@ -23974,7 +24645,7 @@ async function startVoiceRecord(ctx = '') {
     }
   }
   _voiceChunks = [];
-  _voiceRecorder.ondataavailable = e => { if (e.data.size > 0) _voiceChunks.push(e.data); };
+  _voiceRecorder.ondataavailable = e => { if (e.data && e.data.size > 0) _voiceChunks.push(e.data); };
   _voiceRecorder.start();
   _voiceStartTime = Date.now();
   const timerId = ctx ? 'gchat-voice-timer' : 'voice-timer';
@@ -24003,14 +24674,19 @@ function cancelVoiceRecord(ctx = '') {
 
 function stopVoiceAndSend(ctx = '') {
   if (!_voiceRecorder) return;
+  const activeMime = (_voiceRecorder.mimeType || _voiceMimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm';
   _voiceRecorder.onstop = () => {
-    const blob = new Blob(_voiceChunks, { type: 'audio/webm' });
+    const blob = new Blob(_voiceChunks, { type: activeMime });
     _voiceRecorder.stream.getTracks().forEach(t => t.stop());
     _voiceRecorder = null; _voiceChunks = [];
     clearInterval(_voiceInterval);
     const recId = ctx ? 'gchat-voice-recorder' : 'voice-recorder';
     const el = document.getElementById(recId);
     if (el) el.style.display = 'none';
+    if (!blob.size) {
+      toast('Voice note was empty — hold/record a bit longer');
+      return;
+    }
     if (ctx === 'gchat') {
       window._gchatVoiceBlob = blob;
       document.getElementById('gchat-send')?.click();
@@ -25951,14 +26627,25 @@ document.addEventListener('DOMContentLoaded', () => {
     if (toggleBtn) toggleBtn.onclick = toggleResidencesViewMode;
 
     renderResidencesShell();
+    updateResidencesToggleBtn();
+    if (_resViewMode === 'map') initResidencesMap();
     const list = await loadResidencesData();
     populateResidencesSuburbs(list);
     applyResidencesFilters();
   }
 
   function closeResidencesView() {
-    destroyResidencesMap();
+    parkResidencesMap();
     showScreen('app');
+  }
+
+  function parkResidencesMap() {
+    if (_persistentResMapEl && _persistentResMapEl.parentElement) {
+      const lot = getUniboMapParkingLot();
+      if (_persistentResMapEl.parentElement !== lot) {
+        lot.appendChild(_persistentResMapEl);
+      }
+    }
   }
 
   function destroyResidencesMap() {
@@ -25969,6 +26656,10 @@ document.addEventListener('DOMContentLoaded', () => {
     if (_resMapInstance) {
       try { _resMapInstance.remove(); } catch (_) { }
       _resMapInstance = null;
+    }
+    if (_persistentResMapEl) {
+      try { _persistentResMapEl.remove(); } catch (_) { }
+      _persistentResMapEl = null;
     }
   }
 
@@ -26016,6 +26707,7 @@ document.addEventListener('DOMContentLoaded', () => {
   function renderResidencesShell() {
     const body = $('#residences-body');
     if (!body) return;
+    parkResidencesMap();
     body.innerHTML = `
     <div class="res-controls">
       <div class="res-search-row">
@@ -26381,9 +27073,26 @@ document.addEventListener('DOMContentLoaded', () => {
       const el = document.getElementById('residences-map');
       if (!el) return;
 
+      if (_resMapInstance && _persistentResMapEl) {
+        if (_persistentResMapEl.parentElement !== el) {
+          el.innerHTML = '';
+          el.appendChild(_persistentResMapEl);
+        }
+        try { _resMapInstance.resize(); } catch (_) { }
+        setTimeout(() => {
+          try { _resMapInstance?.resize(); } catch (_) { }
+        }, 100);
+        renderResidencesMapMarkers(getFilteredResidences());
+        return;
+      }
+
       if (!_resMapInstance && typeof maplibregl !== 'undefined') {
+        _persistentResMapEl = document.createElement('div');
+        _persistentResMapEl.style.cssText = 'width:100%;height:100%;';
+        el.innerHTML = '';
+        el.appendChild(_persistentResMapEl);
         _resMapInstance = new maplibregl.Map({
-          container: 'residences-map',
+          container: _persistentResMapEl,
           style: 'https://tiles.openfreemap.org/styles/bright',
           center: [25.6080, -25.8275],
           zoom: 14.5,
