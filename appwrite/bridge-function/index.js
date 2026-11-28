@@ -1106,7 +1106,7 @@ async function dbDelete(databases, dbId, tableOrCollectionId, docId) {
 
 function sanitizePushPhotoUrl(raw = '') {
   const val = String(raw || '').trim();
-  if (!val || /^data:/i.test(val) || val.length > 380) return '';
+  if (!val || /^(?:data|blob):/i.test(val) || val.length > 512) return '';
   return /^https?:\/\//i.test(val) ? val : '';
 }
 
