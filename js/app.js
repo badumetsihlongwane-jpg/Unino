@@ -21,6 +21,9 @@ const APP_VERSION = 48;
 
 // ─── Admin / Official Account ────────────────────
 const ADMIN_EMAIL = 'admin@mynwu.ac.za';
+function isAdminLoginEmail(email) {
+  return String(email || '').trim().toLowerCase() === ADMIN_EMAIL.toLowerCase();
+}
 const VERIFIED_UIDS = new Set(); // campus-verified users
 let _isAdmin = false;
 let verifiedUsersUnsub = null;
@@ -5423,25 +5426,21 @@ async function openOfflineBuildingsQuickModal() {
   openModal(`
     <div class="modal-header">
       <div>
-        <h2>Campus Buildings</h2>
-        <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">NWU Mahikeng · Works offline</div>
+        <h2>Campus Buildings · Block A</h2>
+        <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">NWU Mahikeng · Visible in 360° · Works offline</div>
       </div>
       <button type="button" class="icon-btn" onclick="closeModal()">&times;</button>
     </div>
     <div class="modal-body offline-buildings-modal" id="offline-buildings-body">
       <div class="offline-buildings-controls">
-        <input type="text" id="offline-bld-search" placeholder="Search building (e.g. A1, Library, B2, Pool…)" autocomplete="off">
-        <div class="offline-bld-blocks" id="offline-bld-blocks">
-          ${['all', 'A', 'B', 'C', 'D', 'E'].map(b => `<button type="button" class="edit-chip-sm ${b === 'all' ? 'active' : ''}" data-oblock="${b}">${b === 'all' ? 'All' : `Block ${b}`}</button>`).join('')}
-        </div>
+        <input type="text" id="offline-bld-search" placeholder="Search Block A buildings (e.g. A1, A4, A6, Library…)" autocomplete="off">
       </div>
       <div id="offline-bld-list" class="offline-bld-list"><div style="padding:28px;text-align:center"><span class="inline-spinner"></span></div></div>
     </div>
   `);
 
-  const places = _cachedExploreGeoPlaces.length ? _cachedExploreGeoPlaces : await getMahikengGeoPlaces();
+  const places = (_cachedExploreGeoPlaces.length ? _cachedExploreGeoPlaces : await getMahikengGeoPlaces()).filter(p => p.block === 'A');
   _cachedExploreGeoPlaces = places;
-  let activeBlock = 'all';
   let query = '';
 
   const renderList = () => {
@@ -5449,12 +5448,12 @@ async function openOfflineBuildingsQuickModal() {
     if (!listEl) return;
     const q = normalizePlaceKey(query);
     const items = (places || []).filter(p => {
-      if (activeBlock !== 'all' && p.block !== activeBlock) return false;
-      if (q) return normalizePlaceKey(`${p.code} ${p.subtitle} block ${p.block}`).includes(q);
+      if (p.block !== 'A') return false;
+      if (q) return normalizePlaceKey(`${p.code} ${p.subtitle}`).includes(q);
       return true;
     });
     if (!items.length) {
-      listEl.innerHTML = `<div class="empty-state" style="padding:24px 12px"><p>No matching campus buildings.</p></div>`;
+      listEl.innerHTML = `<div class="empty-state" style="padding:24px 12px"><p>No matching Block A buildings.</p></div>`;
       return;
     }
     listEl.innerHTML = items.map(place => {
@@ -5477,43 +5476,44 @@ async function openOfflineBuildingsQuickModal() {
   renderList();
   const inp = document.getElementById('offline-bld-search');
   if (inp) inp.oninput = e => { query = e.target.value || ''; renderList(); };
-  document.querySelectorAll('#offline-bld-blocks [data-oblock]').forEach(btn => {
-    btn.onclick = () => {
-      activeBlock = btn.dataset.oblock || 'all';
-      document.querySelectorAll('#offline-bld-blocks [data-oblock]').forEach(b => b.classList.toggle('active', b === btn));
-      renderList();
-    };
-  });
 }
 
 function tryInstantCachedBoot() {
-  if (_bootReady || state.user || isNwuDemoActive()) return false;
-  const snap = readOfflineProfileSnapshot();
-  if (!snap?.user?.uid || !snap?.profile) return false;
+  try {
+    if (_bootReady || state.user || isNwuDemoActive()) return false;
+    const snap = readOfflineProfileSnapshot();
+    if (!snap?.user?.uid || !snap?.profile) return false;
 
-  _bootedFromOfflineCache = true;
-  state.user = {
-    ...snap.user,
-    isCachedOfflineStub: true,
-    getIdToken: () => Promise.reject(new Error('offline-session-stub')),
-    reload: () => Promise.resolve(),
-    updateProfile: () => Promise.resolve()
-  };
-  state.profile = { ...snap.profile };
-  state.manualStatus = state.profile.manualStatus || state.profile.status || 'online';
-  state.status = state.profile.status || state.manualStatus;
-  _isAdmin = isAdminLoginEmail(state.user.email || '');
-  if (_isAdmin || state.profile.manualVerified) VERIFIED_UIDS.add(state.user.uid);
-  state.isPreviewUnverified = !(state.user.emailVerified || _isAdmin || state.profile.manualVerified || state.profile.isVerified);
-  updateCachedUserRecord(state.user.uid, state.profile);
+    _bootedFromOfflineCache = true;
+    state.user = {
+      ...snap.user,
+      isCachedOfflineStub: true,
+      getIdToken: () => Promise.reject(new Error('offline-session-stub')),
+      reload: () => Promise.resolve(),
+      updateProfile: () => Promise.resolve()
+    };
+    state.profile = { ...snap.profile };
+    state.manualStatus = state.profile.manualStatus || state.profile.status || 'online';
+    state.status = state.profile.status || state.manualStatus;
+    _isAdmin = isAdminLoginEmail(state.user.email || '');
+    if (_isAdmin || state.profile.manualVerified) VERIFIED_UIDS.add(state.user.uid);
+    state.isPreviewUnverified = !(state.user.emailVerified || _isAdmin || state.profile.manualVerified || state.profile.isVerified);
+    updateCachedUserRecord(state.user.uid, state.profile);
 
-  const cachedPosts = readCachedFeedSnapshot();
-  if (cachedPosts.length && (!state.posts || !state.posts.length)) {
-    state.posts = cachedPosts;
+    const cachedPosts = readCachedFeedSnapshot();
+    if (cachedPosts.length && (!state.posts || !state.posts.length)) {
+      state.posts = cachedPosts;
+    }
+
+    enterApp({ fromCache: true });
+    return true;
+  } catch (err) {
+    console.warn('Instant cached boot fallback:', err);
+    _bootedFromOfflineCache = false;
+    state.user = null;
+    state.profile = null;
+    return false;
   }
-
-  enterApp({ fromCache: true });
-  return true;
 }
 
 function initTheme() {
@@ -5879,7 +5879,6 @@ if (typeof window !== 'undefined') {
 //  AUTH
 // ══════════════════════════════════════════════════
 function initAuth() {
-  const isAdminLoginEmail = email => (email || '').trim().toLowerCase() === ADMIN_EMAIL.toLowerCase();
   const loginEmailValue = () => ($('#l-email')?.value || '').trim();
 
   $$('.password-toggle').forEach(btn => {
@@ -6010,7 +6009,7 @@ function initAuth() {
     $('#login-form').classList.add('active');
   });
 
-  $$('.apk-download-btn').forEach(btn => {
+  $$('a.apk-download-btn[download]').forEach(btn => {
     btn.addEventListener('click', () => {
       toast('Starting Unibo APK download…');
     });
@@ -7207,22 +7206,22 @@ function startLiveSessionServices() {
 
 function enterApp(options = {}) {
   showScreen('app');
+  markBootReady('Loaded');
   const content = $('#content');
   if (content && !(Array.isArray(state.posts) && state.posts.length)) {
     content.innerHTML = `<div class="app-loading-shell"><div class="app-loading-card"><span class="inline-spinner"></span><h3>Loading your campus feed…</h3><p>If your network is slow, the app will stay visible instead of going blank.</p></div></div>`;
   }
-  setupHeader(); setupNav();
-  renderUnverifiedPreviewBanner();
-  updateOfflineStatusBanner();
-  maybeRenderPwaInstallBanner();
+  try { setupHeader(); setupNav(); } catch (e) { console.warn('enterApp chrome setup:', e); }
+  try { renderUnverifiedPreviewBanner(); } catch (_) { }
+  try { updateOfflineStatusBanner(); } catch (_) { }
+  try { maybeRenderPwaInstallBanner(); } catch (_) { }
   initNativeShell().catch(() => { });
   if (!_inAppBackInit) {
     // Fence: replace current history with app state, then push initial state
     history.replaceState({ app: true, screen: 'app', page: 'feed' }, '');
     _inAppBackInit = true;
   }
-  navigate('feed');
-  setTimeout(() => markBootReady('Loaded'), 60);
+  try { navigate('feed'); } catch (e) { console.error('enterApp initial navigate:', e); }
   if (!options.fromCache) {
     startLiveSessionServices();
   }
@@ -7669,7 +7668,7 @@ function renderCampusPulseSidebar() {
         </button>
         <button type="button" class="pulse-shortcut-btn" onclick="openCampus360Viewer()">
           <strong>${uiIcon('map', 14)} Buildings</strong>
-          <span>32 Mahikeng blocks</span>
+          <span>Block A · 360° buildings</span>
         </button>
       </div>
     </div>
@@ -9066,6 +9065,29 @@ function renderFeed() {
     searchInput.addEventListener('blur', () => {
       setTimeout(() => { const box = $('#feed-people-suggestions'); if (box) box.style.display = 'none'; }, 200);
     });
+  }
+
+  // While booting from cached offline session (before Firebase auth resolves) or offline,
+  // avoid firing an unauthenticated Firestore listener; show cached posts or offline campus tools immediately.
+  if (state.user?.isCachedOfflineStub || !navigator.onLine || window.UNIBO_OFFLINE_SDK_FALLBACK) {
+    if (Array.isArray(state.posts) && state.posts.length) {
+      renderFeedResults(state.posts);
+    } else if (!navigator.onLine || window.UNIBO_OFFLINE_SDK_FALLBACK) {
+      const feedHost = document.getElementById('feed-posts');
+      if (feedHost) {
+        feedHost.innerHTML = `
+          <div class="empty-state" style="padding:28px 16px">
+            <h3>You're offline</h3>
+            <p style="margin-bottom:14px">360° Campus Tour, Block A Buildings, Residences &amp; your Timetable still work offline.</p>
+            <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
+              <button type="button" class="btn-primary btn-sm" onclick="openCampus360Viewer()">🌐 360° Tour</button>
+              <button type="button" class="btn-outline btn-sm" onclick="openOfflineBuildingsQuickModal()">🏛️ Block A Buildings</button>
+              <button type="button" class="btn-outline btn-sm" onclick="openResidencesView()">🏠 Residences</button>
+            </div>
+          </div>`;
+      }
+    }
+    return;
   }
 
   // Real-time posts
@@ -13227,6 +13249,7 @@ async function getMahikengGeoPlaces() {
       const info = classifyMahikengBuilding(pt.label);
       return { ...pt, ...info };
     })
+    .filter(pt => pt.block === 'A')
     .sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true, sensitivity: 'base' }));
 }
 
@@ -14266,20 +14289,12 @@ async function renderExplorePlacesView() {
 
     <div class="places-controls-wrap">
       <div class="places-section-head">
-        <h3>Mahikeng Campus Buildings</h3>
+        <h3>Mahikeng Campus · Block A</h3>
         <span id="explore-places-count" style="font-size:12px;color:var(--text-secondary)">Loading…</span>
       </div>
       <div class="search-bar places-search-bar">
         ${uiIcon('search', 16)}
-        <input type="text" id="explore-places-search" placeholder="Search A6, A5, B3, D1-Pool, E6…" value="${esc(_explorePlacesQuery)}">
-      </div>
-      <div class="places-block-pills" role="tablist" aria-label="Filter campus blocks">
-        <button type="button" class="places-block-pill ${_explorePlacesBlock === 'all' ? 'active' : ''}" data-block="all" onclick="setExplorePlacesBlock('all')">All</button>
-        <button type="button" class="places-block-pill ${_explorePlacesBlock === 'A' ? 'active' : ''}" data-block="A" onclick="setExplorePlacesBlock('A')">Block A</button>
-        <button type="button" class="places-block-pill ${_explorePlacesBlock === 'B' ? 'active' : ''}" data-block="B" onclick="setExplorePlacesBlock('B')">Block B</button>
-        <button type="button" class="places-block-pill ${_explorePlacesBlock === 'C' ? 'active' : ''}" data-block="C" onclick="setExplorePlacesBlock('C')">Block C</button>
-        <button type="button" class="places-block-pill ${_explorePlacesBlock === 'D' ? 'active' : ''}" data-block="D" onclick="setExplorePlacesBlock('D')">Block D</button>
-        <button type="button" class="places-block-pill ${_explorePlacesBlock === 'E' ? 'active' : ''}" data-block="E" onclick="setExplorePlacesBlock('E')">Block E</button>
+        <input type="text" id="explore-places-search" placeholder="Search Block A buildings (A1, A4, A6, A12…)" value="${esc(_explorePlacesQuery)}">
       </div>
     </div>
 
