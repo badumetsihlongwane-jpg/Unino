@@ -184,7 +184,12 @@ public class UninoFirebaseMessagingService extends FirebaseMessagingService {
             title,
             "Unibo"
         );
-        String senderPhoto = resolvePublicAvatarUrl(data != null ? valueOrDefault(data.get("senderPhoto"), "") : "");
+        String rawSenderPhoto = firstNonBlank(
+            data != null ? valueOrDefault(data.get("senderPhoto"), "") : "",
+            data != null ? valueOrDefault(data.get("avatarUrl"), "") : "",
+            data != null ? valueOrDefault(data.get("photo"), "") : ""
+        );
+        String senderPhoto = resolvePublicAvatarUrl(rawSenderPhoto);
         String mediaUrl = data != null ? valueOrDefault(data.get("mediaUrl"), "") : "";
 
         boolean isDm = "dm".equalsIgnoreCase(kind) || (!TextUtils.isEmpty(convoId) && !"group".equalsIgnoreCase(kind));
@@ -407,7 +412,7 @@ public class UninoFirebaseMessagingService extends FirebaseMessagingService {
         if (TextUtils.isEmpty(urlStr)) return null;
         byte[] cached = AVATAR_BYTES_CACHE.get(urlStr);
         if (cached != null && cached.length > 0) return cached;
-        byte[] fetched = fetchBytes(urlStr, 512 * 1024, 3000);
+        byte[] fetched = fetchBytes(urlStr, 2 * 1024 * 1024, 5000);
         if (fetched != null && fetched.length > 0) {
             AVATAR_BYTES_CACHE.put(urlStr, fetched);
         }
