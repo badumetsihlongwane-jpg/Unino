@@ -36,18 +36,17 @@ flowchart LR
     FBAuth["Firebase Auth\n@mynwu.ac.za verification"]
     Firestore["Cloud Firestore\nPosts, DMs, Profiles, 360° Config, Timetables"]
     Bridge["Appwrite Cloud Function\nappwrite/bridge-function (Frankfurt)"]
-    Azure["Azure Blob Storage\nprofilesunibo / profile-pictures"]
+    Azure["Azure Blob Storage (profilesunibo)\nprofile-pictures & app-media containers"]
     FCM["Firebase Cloud Messaging\nHigh-priority data-only push"]
-    R2["Cloudflare R2 Worker\nFeed, Story, Chat & 360° HD Media"]
 
     Client <--> SW
     Client <--> FBAuth
     Client <--> Firestore
     Client -- "Bearer Firebase ID Token" --> Bridge
-    Bridge -- "SharedKey PUT/DELETE + 5yr Read SAS" --> Azure
+    Bridge -- "SharedKey + Write/Read SAS" --> Azure
+    Client -- "Direct PUT (Write SAS) / Streaming GET (Read SAS)" --> Azure
     Bridge -- "Appwrite Messaging Push" --> FCM
     FCM --> Client
-    Client <--> R2
 ```
 
 ### Service Stack
@@ -57,10 +56,9 @@ flowchart LR
 | **Web / PWA** | Vanilla JS, HTML5, CSS3, Service Worker, Vite | Zero-framework fast SPA hosted on GitHub Pages (`unibo.social`) & Firebase Hosting |
 | **Mobile App** | Capacitor 7 (`com.unino.app`), Android SDK 35, Java | Native Android shell, FCM `MessagingStyle` notifications, StatusBar, Share & Filesystem |
 | **Auth & Database** | Firebase Auth + Cloud Firestore (`unino-b215f`) | `@mynwu.ac.za` student verification, real-time feed/chat/profiles, `firestore.rules` |
-| **Server Bridge** | Appwrite Cloud Function (`Node.js`, `node-appwrite`) | Verifies Firebase ID tokens; handles secure Azure Blob profile picture uploads/deletes & FCM push dispatch |
-| **Profile Pictures** | Azure Blob Storage (`profilesunibo` / `profile-pictures`) | Private container, server-side magic-byte validation (JPEG/PNG/WebP ≤ 2 MB), orphan cleanup, 5-year read-only SAS URLs |
-| **General Media** | Cloudflare R2 + Worker (`worker/`) | Feed photos/videos, stories, chat media, and on-demand HD 360° textures |
-| **Maps & 360°** | WebGL custom equirectangular shader, MapLibre GL 5, Leaflet 1.9 | 360° aerial viewer, Campus Radar, and Residences map |
+| **Server Bridge** | Appwrite Cloud Function (`Node.js`, `node-appwrite`) | Verifies Firebase ID tokens; issues short-lived Azure write-SAS URLs, proxies small uploads, deletes owned blobs & dispatches FCM pushes |
+| **Cloud Media Storage** | Azure Blob Storage (`profilesunibo`: `profile-pictures` & `app-media`) | All profile pictures, voice notes, feed photos/videos, stories, chat attachments, events, listings, residences & 360° HD panoramas |
+| **Maps & 360°** | WebGL custom equirectangular shader, MapLibre GL 5 (persistent parked instances), Leaflet 1.9 | 360° aerial viewer, zero-reload Campus Radar & Residences map |
 
 ---
 
