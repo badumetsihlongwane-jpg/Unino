@@ -12,11 +12,8 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="Unibo">
   <link rel="apple-touch-icon" sizes="180x180" href="unino-icon.png">
-  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
-  <meta http-equiv="Pragma" content="no-cache">
-  <meta http-equiv="Expires" content="0">
   <link rel="stylesheet" href="css/styles.css?v=83">
-  <link rel="stylesheet" href="css/unibo-redesign.css?v=7">
+  <link rel="stylesheet" href="css/unibo-redesign.css?v=8">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
@@ -43,6 +40,10 @@
     <div class="splash-logo brand-logo-shell"><div class="unibo-brand-mark unibo-brand-mark-xl"><img src="new_logo.png" alt="Unibo" class="brand-logo-img" data-theme-logo></div></div>
     <h1 class="splash-title">Unibo</h1>
     <div class="spinner"></div><div class="splash-status">Starting Unibo…</div>
+    <div class="splash-offline-quick" id="splash-offline-quick" style="display:none">
+      <button type="button" class="offline-quick-pill" onclick="openCampus360Viewer()">🌐 360° Campus Tour</button>
+      <button type="button" class="offline-quick-pill" onclick="openOfflineBuildingsQuickModal()">🏛️ Campus Buildings</button>
+    </div>
   </div>
 </div>
 
@@ -62,6 +63,13 @@
       </div>
       <button type="submit" class="btn-accent w100" id="l-btn">Log In</button>
       <p class="switch-text">No account? <a href="#" id="to-signup">Sign Up</a></p>
+      <div class="auth-offline-quick">
+        <div class="auth-apk-divider"><span>quick campus tools · works offline</span></div>
+        <div class="auth-install-grid">
+          <button type="button" class="apk-download-btn" onclick="openCampus360Viewer()">🌐 <span>360° Tour</span></button>
+          <button type="button" class="apk-download-btn" onclick="openOfflineBuildingsQuickModal()">🏛️ <span>Buildings</span></button>
+        </div>
+      </div>
       <div class="auth-apk-wrap web-only">
         <div class="auth-apk-divider"><span>or install the app</span></div>
         <div class="auth-install-grid">
@@ -588,8 +596,8 @@
 <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore-compat.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/appwrite@14.0.1"></script>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
-<script src="js/firebase-config.js?v=67"></script>
-<script src="js/app.js?v=91"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" defer></script>
+<script src="js/firebase-config.js?v=68"></script>
+<script src="js/app.js?v=92"></script>
 </body>
 </html>

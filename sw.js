@@ -1,26 +1,185 @@
-// Unibo PWA Service Worker — Lightweight, network-first (never traps stale code or Firebase traffic)
-const SW_VERSION = 'unibo-pwa-v1';
+// Unibo PWA Service Worker — Offline-first app shell, 360° tour/buildings cache & persistent avatar cache
+const SW_SHELL_CACHE = 'unibo-shell-v2';
+const SW_ASSET_CACHE = 'unibo-assets-v2';
+const SW_AVATAR_CACHE = 'unibo-avatars-v1';
+const MAX_AVATAR_CACHE_ENTRIES = 180;
+
+const PRECACHE_URLS = [
+  './',
+  './index.html',
+  './manifest.json',
+  './new_logo.png',
+  './unino-icon.png',
+  './favicon.png',
+  './css/styles.css?v=83',
+  './css/unibo-redesign.css?v=8',
+  './js/firebase-config.js?v=67',
+  './js/app.js?v=92',
+  './NWUCAMP.geojson',
+  './data/approved_residences.json',
+  './data/nwu_timetable_weekly.json',
+  './data/nwu_courses_quick_suggest.json',
+  './assets/tour360/library_aerial_preview.webp',
+  './assets/tour360/main_gate_preview.webp',
+  './assets/tour360/north_east_aerial_preview.webp',
+  './assets/tour360/north_west_aerial_preview.webp',
+  './assets/tour360/north_eastern_overview_preview.webp',
+  './assets/tour360/north_eastern_high_preview.webp'
+];
+
+function isAvatarImageUrl(url) {
+  const href = url.href || '';
+  if (url.hostname.endsWith('.blob.core.windows.net') && url.pathname.startsWith('/profile-pictures/')) return true;
+  if (url.hostname.endsWith('.appwrite.run') && (url.pathname.startsWith('/avatar/') || url.pathname.startsWith('/profile-picture/'))) return true;
+  if (url.hostname.includes('app-media.badumetsihlongwane.workers.dev') && /\/profile\//i.test(url.pathname)) return true;
+  if (/\/storage\/buckets\/6b06c81b00165508f719\/files\//i.test(href)) return true;
+  return false;
+}
+
+function isCacheableCdnAsset(url) {
+  return (
+    url.hostname === 'www.gstatic.com' ||
+    url.hostname === 'unpkg.com' ||
+    url.hostname === 'cdn.jsdelivr.net' ||
+    url.hostname === 'cdnjs.cloudflare.com' ||
+    url.hostname === 'fonts.googleapis.com' ||
+    url.hostname === 'fonts.gstatic.com'
+  );
+}
+
+function isHeavyStaticCampusAsset(url) {
+  if (url.origin !== self.location.origin) return false;
+  return (
+    url.pathname.includes('/assets/tour360/') ||
+    url.pathname.endsWith('.geojson') ||
+    url.pathname.includes('/data/') ||
+    /\.(png|jpg|jpeg|webp|svg|ico|woff2?)$/i.test(url.pathname)
+  );
+}
+
+async function trimCache(cacheName, maxEntries) {
+  try {
+    const cache = await caches.open(cacheName);
+    const keys = await cache.keys();
+    if (keys.length <= maxEntries) return;
+    const excess = keys.length - maxEntries;
+    await Promise.all(keys.slice(0, excess).map(k => cache.delete(k)));
+  } catch (_) {}
+}
 
 self.addEventListener('install', event => {
   self.skipWaiting();
-});
-
-self.addEventListener('activate', event => {
   event.waitUntil(
-    caches.keys().then(keys =>
-      Promise.all(keys.filter(k => k !== SW_VERSION).map(k => caches.delete(k)))
-    ).then(() => self.clients.claim())
+    caches.open(SW_SHELL_CACHE).then(cache =>
+      Promise.allSettled(
+        PRECACHE_URLS.map(u =>
+          fetch(u, { cache: 'reload' }).then(resp => {
+            if (resp && resp.ok) return cache.put(u, resp);
+          }).catch(() => {})
+        )
+      )
+    )
   );
 });
 
-// Always prefer network so Unibo updates land instantly; never intercept cross-origin APIs
+self.addEventListener('activate', event => {
+  const keep = new Set([SW_SHELL_CACHE, SW_ASSET_CACHE, SW_AVATAR_CACHE]);
+  event.waitUntil(
+    caches.keys()
+      .then(keys => Promise.all(keys.filter(k => !keep.has(k)).map(k => caches.delete(k))))
+      .then(() => self.clients.claim())
+  );
+});
+
 self.addEventListener('fetch', event => {
   const req = event.request;
   if (req.method !== 'GET') return;
-  const url = new URL(req.url);
+
+  let url;
+  try {
+    url = new URL(req.url);
+  } catch (_) {
+    return;
+  }
+
+  // 1. Profile pictures (Azure Blob SAS / Appwrite proxy / legacy R2): Cache-First so avatars load in 0ms
+  //    and never re-download unless the user uploads a new profile picture (new versioned URL).
+  if (isAvatarImageUrl(url)) {
+    event.respondWith(
+      caches.open(SW_AVATAR_CACHE).then(async cache => {
+        const hit = await cache.match(req);
+        if (hit) return hit;
+        const resp = await fetch(req);
+        if (resp && (resp.ok || resp.type === 'opaque')) {
+          cache.put(req, resp.clone()).then(() => trimCache(SW_AVATAR_CACHE, MAX_AVATAR_CACHE_ENTRIES)).catch(() => {});
+        }
+        return resp;
+      }).catch(() => caches.match(req))
+    );
+    return;
+  }
+
+  // 2. External CDN libraries & fonts (Firebase SDK, Leaflet, MapLibre, Fonts): Cache-First + background refresh
+  if (isCacheableCdnAsset(url)) {
+    event.respondWith(
+      caches.open(SW_ASSET_CACHE).then(async cache => {
+        const hit = await cache.match(req);
+        const networkPromise = fetch(req).then(resp => {
+          if (resp && (resp.ok || resp.type === 'opaque')) {
+            cache.put(req, resp.clone()).catch(() => {});
+          }
+          return resp;
+        }).catch(() => null);
+        if (hit) return hit;
+        const fresh = await networkPromise;
+        return fresh || new Response('', { status: 504 });
+      })
+    );
+    return;
+  }
+
+  // Never intercept other cross-origin APIs (Firestore, Firebase Auth, Appwrite bridge APIs, R2 uploads, map tiles)
   if (url.origin !== self.location.origin) return;
+
+  // 3. Static local campus assets (360° WebPs, NWUCAMP.geojson, residences/timetable JSON, icons): Cache-First + background refresh
+  if (isHeavyStaticCampusAsset(url)) {
+    event.respondWith(
+      caches.open(SW_SHELL_CACHE).then(async cache => {
+        const hit = await cache.match(req, { ignoreSearch: false }) || await cache.match(url.pathname);
+        const net = fetch(req).then(resp => {
+          if (resp && resp.ok) cache.put(req, resp.clone()).catch(() => {});
+          return resp;
+        }).catch(() => null);
+        if (hit) return hit;
+        const fresh = await net;
+        return fresh || new Response('', { status: 504 });
+      })
+    );
+    return;
+  }
+
+  // 4. App shell documents (index.html, js/app.js, css/*): Stale-While-Revalidate so app boots instantly
+  //    even offline or on flaky campus Wi-Fi, while staying fresh in the background.
   event.respondWith(
-    fetch(req).catch(() => caches.match(req))
+    caches.open(SW_SHELL_CACHE).then(async cache => {
+      const cached = await cache.match(req)
+        || (req.mode === 'navigate' ? (await cache.match('./index.html') || await cache.match('./')) : null);
+      const netPromise = fetch(req).then(resp => {
+        if (resp && resp.ok) cache.put(req, resp.clone()).catch(() => {});
+        return resp;
+      }).catch(() => null);
+
+      if (cached) {
+        event.waitUntil(netPromise);
+        return cached;
+      }
+      const fresh = await netPromise;
+      if (fresh) return fresh;
+      if (req.mode === 'navigate') {
+        return (await cache.match('./index.html')) || (await cache.match('./')) || new Response('Offline', { status: 503 });
+      }
+      return new Response('', { status: 504 });
+    })
   );
 });
 
