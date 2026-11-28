@@ -11,6 +11,7 @@ const includeFiles = [
   'verify.html',
   'manifest.json',
   'sw.js',
+  'robots.txt',
   'design1.html',
   'design2.html',
   'design3.html',
