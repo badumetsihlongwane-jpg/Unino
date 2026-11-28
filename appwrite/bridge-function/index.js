@@ -10,17 +10,25 @@ import {
 } from 'node-appwrite';
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8' };
-const FUNCTION_VERSION = '2026-11-27-azure-v12';
+const FUNCTION_VERSION = '2026-11-28-azure-media-v13';
 const DEFAULT_PUSH_PROVIDER_ID = '69dd5e4600355126b5b0';
 const DEFAULT_AVATAR_BUCKET_ID = '6b06c81b00165508f719';
 const DEFAULT_BRIDGE_PUBLIC_URL = 'https://69dd474c000ed9db9d03.fra.appwrite.run';
 const DEFAULT_AZURE_PROFILE_CONTAINER = 'profile-pictures';
+const DEFAULT_AZURE_MEDIA_CONTAINER = 'app-media';
 const AZURE_BLOB_API_VERSION = '2023-11-03';
 const MAX_PROFILE_IMAGE_BYTES = 2 * 1024 * 1024;
+const MAX_MEDIA_PROXY_BYTES = 4 * 1024 * 1024;
+const ADMIN_EMAIL = 'admin@mynwu.ac.za';
+const ALLOWED_MEDIA_FOLDERS = new Set([
+  'posts', 'images', 'videos', 'stories', 'comments', 'events',
+  'listings', 'group-covers', 'voice', 'chat-images', 'residences', 'tour360', 'general'
+]);
 const _schemaCache = new Map();
 const _avatarRefCache = new Map();
 let _avatarBucketEnsured = false;
-let _azureContainerEnsured = false;
+const _azureContainersEnsured = new Set();
+let _azureMediaCorsEnsured = false;
 
 function corsHeaders(req) {
   const origin = (req?.headers?.origin || req?.headers?.Origin || '').trim();
@@ -560,12 +568,14 @@ function getAzureBlobConfig() {
   const accountKey = String(parsed.AccountKey || process.env.AZURE_STORAGE_ACCOUNT_KEY || '').trim();
   const endpointSuffix = String(parsed.EndpointSuffix || process.env.AZURE_STORAGE_ENDPOINT_SUFFIX || 'core.windows.net').trim();
   const container = String(process.env.AZURE_STORAGE_CONTAINER || DEFAULT_AZURE_PROFILE_CONTAINER).trim().toLowerCase() || DEFAULT_AZURE_PROFILE_CONTAINER;
+  const mediaContainer = String(process.env.AZURE_MEDIA_CONTAINER || DEFAULT_AZURE_MEDIA_CONTAINER).trim().toLowerCase() || DEFAULT_AZURE_MEDIA_CONTAINER;
   return {
     ready: Boolean(accountName && accountKey),
     accountName,
     accountKey,
     endpointSuffix,
     container,
+    mediaContainer,
     blobHost: accountName ? `https://${accountName}.blob.${endpointSuffix}` : ''
   };
 }
@@ -599,22 +609,29 @@ function signAzureSharedKey(cfg, method, pathAndQuery, headers = {}, contentLeng
   return { ...hdrs, Authorization: `SharedKey ${cfg.accountName}:${sig}` };
 }
 
-function generateAzureBlobReadSasUrl(cfg, blobName, years = 5) {
+function generateAzureBlobSasUrl(cfg, containerName, blobName, { permissions = 'r', ttlSeconds = 5 * 365 * 24 * 3600 } = {}) {
   const keyBuf = Buffer.from(cfg.accountKey, 'base64');
   const sv = AZURE_BLOB_API_VERSION;
-  const sp = 'r';
+  const sp = permissions;
   const st = new Date(Date.now() - 5 * 60 * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
-  const se = new Date(Date.now() + years * 365 * 24 * 3600 * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const se = new Date(Date.now() + ttlSeconds * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
   const spr = 'https';
   const sr = 'b';
-  const canonicalizedResource = `/blob/${cfg.accountName}/${cfg.container}/${blobName}`;
+  const canonicalizedResource = `/blob/${cfg.accountName}/${containerName}/${blobName}`;
   const stringToSign = [
     sp, st, se, canonicalizedResource,
     '', '', spr, sv, sr, '', '', '', '', '', '', ''
   ].join('\n');
   const sig = crypto.createHmac('sha256', keyBuf).update(stringToSign, 'utf8').digest('base64');
   const qs = new URLSearchParams({ sv, st, se, sr, sp, spr, sig }).toString();
-  return `${cfg.blobHost}/${cfg.container}/${blobName}?${qs}`;
+  return `${cfg.blobHost}/${containerName}/${blobName}?${qs}`;
+}
+
+function generateAzureBlobReadSasUrl(cfg, blobName, years = 5) {
+  return generateAzureBlobSasUrl(cfg, cfg.container, blobName, {
+    permissions: 'r',
+    ttlSeconds: years * 365 * 24 * 3600
+  });
 }
 
 function sanitizeAzureUid(uid = '') {
@@ -667,15 +684,16 @@ function extractOwnedAzureBlobName(uid = '', prevBlobName = '', prevPhotoUrl = '
   return '';
 }
 
-async function ensureAzureProfileContainer(cfg) {
-  if (_azureContainerEnsured) return true;
-  const pq = `/${cfg.container}?restype=container`;
+async function ensureAzureContainer(cfg, containerName) {
+  const target = String(containerName || cfg.container || DEFAULT_AZURE_PROFILE_CONTAINER).trim().toLowerCase();
+  if (_azureContainersEnsured.has(target)) return true;
+  const pq = `/${target}?restype=container`;
   const check = await fetch(`${cfg.blobHost}${pq}`, {
     method: 'GET',
     headers: signAzureSharedKey(cfg, 'GET', pq)
   });
   if (check.ok) {
-    _azureContainerEnsured = true;
+    _azureContainersEnsured.add(target);
     return true;
   }
   if (check.status === 404) {
@@ -684,7 +702,7 @@ async function ensureAzureProfileContainer(cfg) {
       headers: signAzureSharedKey(cfg, 'PUT', pq)
     });
     if (created.ok || created.status === 409) {
-      _azureContainerEnsured = true;
+      _azureContainersEnsured.add(target);
       return true;
     }
     const detail = await created.text().catch(() => '');
@@ -692,6 +710,301 @@ async function ensureAzureProfileContainer(cfg) {
   }
   const detail = await check.text().catch(() => '');
   throw new Error(`azure-container-check-${check.status}: ${detail.slice(0, 140)}`);
+}
+
+async function ensureAzureProfileContainer(cfg) {
+  return ensureAzureContainer(cfg, cfg.container);
+}
+
+async function ensureAzureBlobServiceCorsForUploads(cfg) {
+  if (_azureMediaCorsEnsured) return true;
+  try {
+    const xmlBody = [
+      '<?xml version="1.0" encoding="utf-8"?>',
+      '<StorageServiceProperties>',
+      '  <Cors>',
+      '    <CorsRule>',
+      '      <AllowedOrigins>*</AllowedOrigins>',
+      '      <AllowedMethods>GET,HEAD,OPTIONS,PUT</AllowedMethods>',
+      '      <AllowedHeaders>*</AllowedHeaders>',
+      '      <ExposedHeaders>*</ExposedHeaders>',
+      '      <MaxAgeInSeconds>86400</MaxAgeInSeconds>',
+      '    </CorsRule>',
+      '  </Cors>',
+      '</StorageServiceProperties>'
+    ].join('\n');
+    const bodyBuf = Buffer.from(xmlBody, 'utf8');
+    const pq = '/?restype=service&comp=properties';
+    const resp = await fetch(`${cfg.blobHost}${pq}`, {
+      method: 'PUT',
+      headers: signAzureSharedKey(cfg, 'PUT', pq, {
+        'Content-Type': 'application/xml',
+        'Content-Length': String(bodyBuf.length)
+      }, bodyBuf.length),
+      body: bodyBuf
+    });
+    if (resp.ok || resp.status === 202) {
+      _azureMediaCorsEnsured = true;
+      return true;
+    }
+  } catch (_) { }
+  return false;
+}
+
+function sanitizeMediaFolder(rawFolder = '') {
+  const clean = String(rawFolder || 'general').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+  if (ALLOWED_MEDIA_FOLDERS.has(clean)) return clean;
+  return 'general';
+}
+
+function resolveAllowedMediaSpec(rawMime = '', fileName = '', folder = 'general') {
+  const baseMime = String(rawMime || '').split(';')[0].trim().toLowerCase();
+  const extMatch = String(fileName || '').toLowerCase().match(/\.([a-z0-9]{2,5})$/);
+  const fileExt = extMatch ? extMatch[1] : '';
+
+  const MIME_TABLE = {
+    'image/jpeg': { mime: 'image/jpeg', ext: 'jpg', kind: 'image', maxBytes: 12 * 1024 * 1024 },
+    'image/jpg': { mime: 'image/jpeg', ext: 'jpg', kind: 'image', maxBytes: 12 * 1024 * 1024 },
+    'image/png': { mime: 'image/png', ext: 'png', kind: 'image', maxBytes: 12 * 1024 * 1024 },
+    'image/webp': { mime: 'image/webp', ext: 'webp', kind: 'image', maxBytes: folder === 'tour360' ? 25 * 1024 * 1024 : 12 * 1024 * 1024 },
+    'image/gif': { mime: 'image/gif', ext: 'gif', kind: 'image', maxBytes: 12 * 1024 * 1024 },
+    'image/avif': { mime: 'image/avif', ext: 'avif', kind: 'image', maxBytes: 12 * 1024 * 1024 },
+    'image/heic': { mime: 'image/heic', ext: 'heic', kind: 'image', maxBytes: 12 * 1024 * 1024 },
+    'audio/webm': { mime: 'audio/webm', ext: 'webm', kind: 'audio', maxBytes: 15 * 1024 * 1024 },
+    'audio/ogg': { mime: 'audio/ogg', ext: 'ogg', kind: 'audio', maxBytes: 15 * 1024 * 1024 },
+    'audio/mp4': { mime: 'audio/mp4', ext: 'm4a', kind: 'audio', maxBytes: 15 * 1024 * 1024 },
+    'audio/x-m4a': { mime: 'audio/mp4', ext: 'm4a', kind: 'audio', maxBytes: 15 * 1024 * 1024 },
+    'audio/mpeg': { mime: 'audio/mpeg', ext: 'mp3', kind: 'audio', maxBytes: 15 * 1024 * 1024 },
+    'audio/wav': { mime: 'audio/wav', ext: 'wav', kind: 'audio', maxBytes: 15 * 1024 * 1024 },
+    'audio/aac': { mime: 'audio/aac', ext: 'aac', kind: 'audio', maxBytes: 15 * 1024 * 1024 },
+    'audio/3gpp': { mime: 'audio/3gpp', ext: '3gp', kind: 'audio', maxBytes: 15 * 1024 * 1024 },
+    'video/mp4': { mime: 'video/mp4', ext: 'mp4', kind: 'video', maxBytes: 100 * 1024 * 1024 },
+    'video/webm': { mime: 'video/webm', ext: 'webm', kind: 'video', maxBytes: 100 * 1024 * 1024 },
+    'video/quicktime': { mime: 'video/quicktime', ext: 'mov', kind: 'video', maxBytes: 100 * 1024 * 1024 },
+    'video/x-matroska': { mime: 'video/x-matroska', ext: 'mkv', kind: 'video', maxBytes: 100 * 1024 * 1024 },
+    'video/3gpp': { mime: 'video/3gpp', ext: '3gp', kind: 'video', maxBytes: 100 * 1024 * 1024 }
+  };
+
+  if (MIME_TABLE[baseMime]) return MIME_TABLE[baseMime];
+
+  const EXT_FALLBACK = {
+    jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif',
+    mp4: folder === 'voice' ? 'audio/mp4' : 'video/mp4',
+    m4a: 'audio/mp4', ogg: 'audio/ogg', mp3: 'audio/mpeg', wav: 'audio/wav', aac: 'audio/aac',
+    webm: folder === 'voice' ? 'audio/webm' : 'video/webm',
+    mov: 'video/quicktime', mkv: 'video/x-matroska'
+  };
+  if (fileExt && EXT_FALLBACK[fileExt]) return MIME_TABLE[EXT_FALLBACK[fileExt]];
+  if (folder === 'voice') return MIME_TABLE['audio/webm'];
+  throw new Error(`unsupported-media-type: ${baseMime || fileExt || 'unknown'}`);
+}
+
+async function createAzureMediaUploadSas(auth, { folder = 'general', contentType = '', fileName = '', sizeBytes = 0 } = {}) {
+  const cfg = getAzureBlobConfig();
+  if (!cfg.ready) throw new Error('missing-azure-storage-config');
+
+  const safeUid = sanitizeAzureUid(auth?.uid || '');
+  if (!safeUid) throw new Error('invalid-uid');
+
+  const cleanFolder = sanitizeMediaFolder(folder);
+  const isAdmin = String(auth?.email || '').trim().toLowerCase() === ADMIN_EMAIL;
+  if (cleanFolder === 'tour360' && !isAdmin) {
+    throw new Error('forbidden-admin-only');
+  }
+
+  const spec = resolveAllowedMediaSpec(contentType, fileName, cleanFolder);
+  const declaredSize = Number(sizeBytes || 0);
+  if (Number.isFinite(declaredSize) && declaredSize > spec.maxBytes) {
+    throw new Error(`media-too-large: max ${Math.round(spec.maxBytes / (1024 * 1024))}MB for ${spec.kind}`);
+  }
+
+  await ensureAzureContainer(cfg, cfg.mediaContainer);
+  await ensureAzureBlobServiceCorsForUploads(cfg);
+
+  let blobName = '';
+  let mediaUrl = '';
+  if (cleanFolder === 'tour360') {
+    const safeFile = String(fileName || `scene_${Date.now()}.${spec.ext}`).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 96);
+    blobName = `tour360/${safeFile}`;
+    mediaUrl = `${DEFAULT_BRIDGE_PUBLIC_URL}/media/tour360/${encodeURIComponent(safeFile)}`;
+  } else {
+    const rand = crypto.randomBytes(4).toString('hex');
+    blobName = `${cleanFolder}/${safeUid}/${Date.now()}_${rand}.${spec.ext}`;
+    mediaUrl = generateAzureBlobSasUrl(cfg, cfg.mediaContainer, blobName, {
+      permissions: 'r',
+      ttlSeconds: 5 * 365 * 24 * 3600
+    });
+  }
+
+  const uploadUrl = generateAzureBlobSasUrl(cfg, cfg.mediaContainer, blobName, {
+    permissions: 'cw',
+    ttlSeconds: 15 * 60
+  });
+
+  return {
+    ok: true,
+    provider: 'azure-blob',
+    accountName: cfg.accountName,
+    container: cfg.mediaContainer,
+    folder: cleanFolder,
+    blobName,
+    contentType: spec.mime,
+    kind: spec.kind,
+    uploadUrl,
+    mediaUrl,
+    expiresInSeconds: 900
+  };
+}
+
+async function uploadMediaViaAzureProxy(auth, { folder = 'general', contentType = '', fileName = '', dataUrl = '', dataBase64 = '' } = {}) {
+  const cfg = getAzureBlobConfig();
+  if (!cfg.ready) throw new Error('missing-azure-storage-config');
+
+  const safeUid = sanitizeAzureUid(auth?.uid || '');
+  if (!safeUid) throw new Error('invalid-uid');
+
+  const cleanFolder = sanitizeMediaFolder(folder);
+  const isAdmin = String(auth?.email || '').trim().toLowerCase() === ADMIN_EMAIL;
+  if (cleanFolder === 'tour360' && !isAdmin) throw new Error('forbidden-admin-only');
+
+  let rawBase64 = String(dataBase64 || '').trim();
+  let inferredMime = contentType;
+  if (!rawBase64 && dataUrl) {
+    const m = String(dataUrl).trim().match(/^data:([^;,]+)(?:;[^,]*)?;base64,([A-Za-z0-9+/=\s]+)$/i);
+    if (!m) throw new Error('invalid-media-data-url');
+    inferredMime = inferredMime || m[1];
+    rawBase64 = m[2];
+  }
+  if (!rawBase64) throw new Error('missing-media-payload');
+
+  const spec = resolveAllowedMediaSpec(inferredMime, fileName, cleanFolder);
+  const buf = Buffer.from(rawBase64.replace(/\s+/g, ''), 'base64');
+  if (!buf.length) throw new Error('empty-media-payload');
+  if (buf.length > MAX_MEDIA_PROXY_BYTES) {
+    throw new Error('media-proxy-too-large: use /media/upload-url for files over 4MB');
+  }
+
+  await ensureAzureContainer(cfg, cfg.mediaContainer);
+
+  let blobName = '';
+  let mediaUrl = '';
+  if (cleanFolder === 'tour360') {
+    const safeFile = String(fileName || `scene_${Date.now()}.${spec.ext}`).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 96);
+    blobName = `tour360/${safeFile}`;
+    mediaUrl = `${DEFAULT_BRIDGE_PUBLIC_URL}/media/tour360/${encodeURIComponent(safeFile)}`;
+  } else {
+    const rand = crypto.randomBytes(4).toString('hex');
+    blobName = `${cleanFolder}/${safeUid}/${Date.now()}_${rand}.${spec.ext}`;
+    mediaUrl = generateAzureBlobSasUrl(cfg, cfg.mediaContainer, blobName, {
+      permissions: 'r',
+      ttlSeconds: 5 * 365 * 24 * 3600
+    });
+  }
+
+  const blobPath = `/${cfg.mediaContainer}/${blobName}`;
+  const putResp = await fetch(`${cfg.blobHost}${blobPath}`, {
+    method: 'PUT',
+    headers: signAzureSharedKey(cfg, 'PUT', blobPath, {
+      'x-ms-blob-type': 'BlockBlob',
+      'x-ms-blob-cache-control': 'public, max-age=31536000, immutable',
+      'Content-Type': spec.mime,
+      'Content-Length': String(buf.length)
+    }, buf.length),
+    body: buf
+  });
+  if (!putResp.ok) {
+    const detail = await putResp.text().catch(() => '');
+    throw new Error(`azure-media-upload-${putResp.status}: ${detail.slice(0, 160)}`);
+  }
+
+  return {
+    ok: true,
+    provider: 'azure-blob',
+    accountName: cfg.accountName,
+    container: cfg.mediaContainer,
+    folder: cleanFolder,
+    blobName,
+    mediaUrl,
+    contentType: spec.mime,
+    kind: spec.kind,
+    sizeBytes: buf.length
+  };
+}
+
+function extractOwnedAzureMediaBlobName(auth, blobName = '', mediaUrl = '', cfg = null) {
+  const safeUid = sanitizeAzureUid(auth?.uid || '');
+  if (!safeUid) return '';
+  const isAdmin = String(auth?.email || '').trim().toLowerCase() === ADMIN_EMAIL;
+  const container = cfg?.mediaContainer || DEFAULT_AZURE_MEDIA_CONTAINER;
+  const candidates = [];
+  if (blobName) candidates.push(String(blobName).trim().replace(/^\/+/, ''));
+  if (mediaUrl) {
+    try {
+      const parsed = new URL(String(mediaUrl).trim());
+      if (parsed.hostname.endsWith('.blob.core.windows.net')) {
+        const prefix = `/${container}/`;
+        if (parsed.pathname.startsWith(prefix)) {
+          candidates.push(decodeURIComponent(parsed.pathname.slice(prefix.length)));
+        }
+      }
+    } catch (_) { }
+  }
+  for (const cand of candidates) {
+    if (!cand || cand.includes('..') || cand.includes('\\')) continue;
+    const parts = cand.split('/');
+    if (parts.length === 3 && ALLOWED_MEDIA_FOLDERS.has(parts[0]) && (parts[1] === safeUid || isAdmin) && /^[a-zA-Z0-9._-]{4,140}$/.test(parts[2])) {
+      return cand;
+    }
+    if (isAdmin && parts.length === 2 && parts[0] === 'tour360' && /^[a-zA-Z0-9._-]{4,120}$/.test(parts[1])) {
+      return cand;
+    }
+  }
+  return '';
+}
+
+async function deleteAzureMediaBlob(cfg, auth, blobName = '', mediaUrl = '') {
+  const owned = extractOwnedAzureMediaBlobName(auth, blobName, mediaUrl, cfg);
+  if (!owned) return { deleted: false, reason: 'no-owned-media-blob' };
+  const blobPath = `/${cfg.mediaContainer}/${owned}`;
+  const resp = await fetch(`${cfg.blobHost}${blobPath}`, {
+    method: 'DELETE',
+    headers: signAzureSharedKey(cfg, 'DELETE', blobPath)
+  });
+  if (resp.ok || resp.status === 202 || resp.status === 404) {
+    return { deleted: resp.status !== 404, existed: resp.status !== 404, blobName: owned, container: cfg.mediaContainer };
+  }
+  const detail = await resp.text().catch(() => '');
+  throw new Error(`azure-media-delete-${resp.status}: ${detail.slice(0, 140)}`);
+}
+
+async function serveAzureTour360Proxy(req, res, fileName = '') {
+  const clean = String(fileName || '').trim().replace(/^\/+/, '');
+  if (!/^[a-zA-Z0-9._-]{4,120}$/.test(clean) || clean.includes('..')) {
+    return json(req, res, 400, { ok: false, error: 'invalid-tour360-file' });
+  }
+  const cfg = getAzureBlobConfig();
+  if (!cfg.ready) return json(req, res, 503, { ok: false, error: 'missing-azure-storage-config' });
+  try {
+    const blobPath = `/${cfg.mediaContainer}/tour360/${clean}`;
+    const resp = await fetch(`${cfg.blobHost}${blobPath}`, {
+      method: 'GET',
+      headers: signAzureSharedKey(cfg, 'GET', blobPath)
+    });
+    if (!resp.ok) {
+      return json(req, res, resp.status === 404 ? 404 : 502, { ok: false, error: 'tour360-fetch-failed', status: resp.status });
+    }
+    const buf = Buffer.from(await resp.arrayBuffer());
+    const ct = String(resp.headers.get('content-type') || 'image/webp').split(';')[0].trim() || 'image/webp';
+    const headers = {
+      'content-type': ct,
+      'cache-control': 'public, max-age=31536000, immutable',
+      ...corsHeaders(req)
+    };
+    if (typeof res.binary === 'function') return res.binary(buf, 200, headers);
+    return res.send(buf, 200, headers);
+  } catch (e) {
+    return json(req, res, 502, { ok: false, error: 'tour360-proxy-error', detail: String(e?.message || e).slice(0, 120) });
+  }
 }
 
 async function deleteAzureProfileBlob(cfg, uid = '', blobNameOrUrl = '', prevPhotoUrl = '') {
@@ -1264,6 +1577,10 @@ export default async ({ req, res, log, error }) => {
       const blobPath = decodeURIComponent(path.slice('/profile-picture/'.length));
       return await serveAzureProfileBlobProxy(req, res, blobPath);
     }
+    if (path.startsWith('/media/tour360/')) {
+      const fileName = decodeURIComponent(path.slice('/media/tour360/'.length));
+      return await serveAzureTour360Proxy(req, res, fileName);
+    }
     const azureCfg = getAzureBlobConfig();
     return json(req, res, 200, {
       ok: true,
@@ -1273,7 +1590,13 @@ export default async ({ req, res, log, error }) => {
       path,
       azureProfilePicturesReady: azureCfg.ready,
       azureContainer: azureCfg.ready ? azureCfg.container : '',
-      routes: ['/push-sync', '/event-sync', '/profile-picture', '/delete-profile-picture', '/upload-avatar', '/avatar/:fileId']
+      azureMediaReady: azureCfg.ready,
+      azureMediaContainer: azureCfg.ready ? azureCfg.mediaContainer : '',
+      routes: [
+        '/push-sync', '/event-sync',
+        '/profile-picture', '/delete-profile-picture', '/upload-avatar', '/avatar/:fileId',
+        '/media/upload-url', '/media/upload', '/media/delete', '/media/tour360/:file'
+      ]
     });
   }
 
@@ -1326,6 +1649,51 @@ export default async ({ req, res, log, error }) => {
       const deleted = await deleteAzureProfileBlob(cfg, auth.uid, blobName, photoUrl);
       log(`profile-picture delete uid=${auth.uid} deleted=${deleted.deleted} blob=${deleted.blobName || 'none'}`);
       return json(req, res, 200, { ok: true, route: 'delete-profile-picture', result: deleted });
+    }
+
+    if (method === 'POST' && path === '/media/upload-url') {
+      try {
+        const sas = await createAzureMediaUploadSas(auth, body);
+        log(`media-upload-url uid=${auth.uid} folder=${sas.folder} blob=${sas.blobName} mime=${sas.contentType}`);
+        return json(req, res, 200, { ok: true, route: 'media-upload-url', result: sas });
+      } catch (mErr) {
+        const errMsg = String(mErr?.message || mErr);
+        const status = errMsg.startsWith('forbidden-')
+          ? 403
+          : (errMsg.startsWith('unsupported-') || errMsg.startsWith('media-too-large') || errMsg.startsWith('invalid-'))
+            ? 400
+            : errMsg.includes('missing-azure-storage-config')
+              ? 503
+              : 502;
+        return json(req, res, status, { ok: false, route: 'media-upload-url', error: errMsg });
+      }
+    }
+
+    if (method === 'POST' && path === '/media/upload') {
+      try {
+        const uploaded = await uploadMediaViaAzureProxy(auth, body);
+        log(`media-upload-proxy uid=${auth.uid} folder=${uploaded.folder} blob=${uploaded.blobName} bytes=${uploaded.sizeBytes}`);
+        return json(req, res, 200, { ok: true, route: 'media-upload', result: uploaded });
+      } catch (mErr) {
+        const errMsg = String(mErr?.message || mErr);
+        const status = errMsg.startsWith('forbidden-')
+          ? 403
+          : (errMsg.startsWith('unsupported-') || errMsg.startsWith('media-proxy-too-large') || errMsg.startsWith('invalid-') || errMsg.startsWith('missing-media') || errMsg.startsWith('empty-media'))
+            ? 400
+            : errMsg.includes('missing-azure-storage-config')
+              ? 503
+              : 502;
+        return json(req, res, status, { ok: false, route: 'media-upload', error: errMsg });
+      }
+    }
+
+    if ((method === 'DELETE' && path === '/media') || (method === 'POST' && path === '/media/delete')) {
+      const cfg = getAzureBlobConfig();
+      if (!cfg.ready) return json(req, res, 503, { ok: false, error: 'missing-azure-storage-config' });
+      const { blobName = '', mediaUrl = '' } = body;
+      const deleted = await deleteAzureMediaBlob(cfg, auth, blobName, mediaUrl);
+      log(`media-delete uid=${auth.uid} deleted=${deleted.deleted} blob=${deleted.blobName || 'none'}`);
+      return json(req, res, 200, { ok: true, route: 'media-delete', result: deleted });
     }
 
     if (method === 'POST' && path === '/upload-avatar') {
