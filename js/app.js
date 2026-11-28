@@ -2476,6 +2476,7 @@ async function ensureUserContextCache(userIds = [], options = {}) {
       const next = doc.exists ? { id: doc.id, ...doc.data() } : null;
       _userContextCache[uid] = next;
       updateCachedUserRecord(uid, next || {});
+      if (next?.photoURL) warmAvatarCache([next.photoURL]);
     } catch (e) {
       console.error('user context', e);
       _userContextCache[uid] = null;
@@ -3615,7 +3616,14 @@ function initials(n) {
   return (p[0][0] + (p[1] ? p[1][0] : '')).toUpperCase();
 }
 
-function resolvePublicPhotoUrl(raw) {
+// ─── Smart Persistent Avatar Cache (0ms hits across reloads & offline; auto-updates when URL changes) ───
+const AVATAR_CACHE_NAME = 'unibo-avatars-v1';
+const AVATAR_CACHE_MAX = 180;
+const _avatarObjectUrlMap = new Map();
+const _avatarInFlight = new Map();
+let _avatarCacheHydrated = false;
+
+function normalizeAvatarRemoteUrl(raw) {
   const url = String(raw || '').trim();
   if (!url) return '';
   // Rewrite private Appwrite push_avatars storage URLs through the authenticated bridge /avatar proxy
@@ -3627,10 +3635,145 @@ function resolvePublicPhotoUrl(raw) {
   return url;
 }
 
+function isCacheableRemoteAvatar(url) {
+  if (!url || !/^https:\/\//i.test(url)) return false;
+  return (
+    url.includes('.blob.core.windows.net/profile-pictures/') ||
+    url.includes('.appwrite.run/avatar/') ||
+    url.includes('.appwrite.run/profile-picture/') ||
+    (url.includes('app-media.badumetsihlongwane.workers.dev/Images/') && url.includes('/profile/'))
+  );
+}
+
+function resolvePublicPhotoUrl(raw) {
+  const remote = normalizeAvatarRemoteUrl(raw);
+  if (!remote) return '';
+  if (remote.startsWith('blob:') || remote.startsWith('data:')) return remote;
+  return _avatarObjectUrlMap.get(remote) || remote;
+}
+
+function registerCachedAvatarBlob(remoteUrl, blob) {
+  if (!remoteUrl || !blob || !blob.size) return '';
+  const prev = _avatarObjectUrlMap.get(remoteUrl);
+  if (prev) return prev;
+  try {
+    const objUrl = URL.createObjectURL(blob);
+    _avatarObjectUrlMap.set(remoteUrl, objUrl);
+    return objUrl;
+  } catch (_) {
+    return '';
+  }
+}
+
+async function putBlobInAvatarCache(remoteUrl, blob) {
+  const normalized = normalizeAvatarRemoteUrl(remoteUrl);
+  if (!normalized || !blob || !blob.size) return;
+  registerCachedAvatarBlob(normalized, blob);
+  if (typeof caches === 'undefined') return;
+  try {
+    const cache = await caches.open(AVATAR_CACHE_NAME);
+    const resp = new Response(blob, {
+      status: 200,
+      headers: {
+        'Content-Type': blob.type || 'image/jpeg',
+        'Cache-Control': 'public, max-age=31536000, immutable'
+      }
+    });
+    await cache.put(normalized, resp);
+    const keys = await cache.keys();
+    if (keys.length > AVATAR_CACHE_MAX) {
+      const excess = keys.length - AVATAR_CACHE_MAX;
+      await Promise.all(keys.slice(0, excess).map(k => cache.delete(k)));
+    }
+  } catch (_) { }
+}
+
+async function evictAvatarFromCache(rawUrl) {
+  const normalized = normalizeAvatarRemoteUrl(rawUrl);
+  if (!normalized) return;
+  const objUrl = _avatarObjectUrlMap.get(normalized);
+  if (objUrl) {
+    _avatarObjectUrlMap.delete(normalized);
+    try { URL.revokeObjectURL(objUrl); } catch (_) { }
+  }
+  if (typeof caches === 'undefined') return;
+  try {
+    const cache = await caches.open(AVATAR_CACHE_NAME);
+    await cache.delete(normalized);
+  } catch (_) { }
+}
+
+async function hydrateAvatarCacheFromStorage() {
+  if (_avatarCacheHydrated || typeof caches === 'undefined') return;
+  _avatarCacheHydrated = true;
+  try {
+    const cache = await caches.open(AVATAR_CACHE_NAME);
+    const keys = await cache.keys();
+    // Hydrate most recent 90 avatars into instant 0ms ObjectURLs
+    const recent = keys.slice(-90);
+    await Promise.all(recent.map(async req => {
+      try {
+        const url = req.url;
+        if (!url || _avatarObjectUrlMap.has(url)) return;
+        const resp = await cache.match(req);
+        if (!resp || !resp.ok) return;
+        const blob = await resp.blob();
+        if (blob && blob.size) registerCachedAvatarBlob(url, blob);
+      } catch (_) { }
+    }));
+  } catch (_) { }
+}
+
+function warmAvatarCache(urls = []) {
+  if (typeof caches === 'undefined' || !navigator.onLine) return;
+  const unique = [...new Set((urls || []).map(normalizeAvatarRemoteUrl))]
+    .filter(u => isCacheableRemoteAvatar(u) && !_avatarObjectUrlMap.has(u) && !_avatarInFlight.has(u))
+    .slice(0, 16);
+  if (!unique.length) return;
+
+  let idx = 0;
+  const worker = async () => {
+    while (idx < unique.length) {
+      const targetUrl = unique[idx++];
+      if (_avatarObjectUrlMap.has(targetUrl) || _avatarInFlight.has(targetUrl)) continue;
+      const task = (async () => {
+        try {
+          const cache = await caches.open(AVATAR_CACHE_NAME);
+          const hit = await cache.match(targetUrl);
+          if (hit && hit.ok) {
+            const b = await hit.blob();
+            if (b && b.size) registerCachedAvatarBlob(targetUrl, b);
+            return;
+          }
+          const resp = await fetch(targetUrl, { mode: 'cors', credentials: 'omit' });
+          if (!resp.ok) return;
+          const blob = await resp.blob();
+          if (!blob || !blob.size || blob.size > 1024 * 1024) return;
+          await putBlobInAvatarCache(targetUrl, blob);
+        } catch (_) {
+        } finally {
+          _avatarInFlight.delete(targetUrl);
+        }
+      })();
+      _avatarInFlight.set(targetUrl, task);
+      await task;
+    }
+  };
+  // Max 4 concurrent background fetches so feed/UI stays silky smooth
+  const concurrency = Math.min(4, unique.length);
+  for (let i = 0; i < concurrency; i++) worker().catch(() => { });
+}
+
 function avatar(name, photo, cls = 'avatar-sm') {
   const bg = colorFor(name);
+  const remote = normalizeAvatarRemoteUrl(photo);
   const resolved = resolvePublicPhotoUrl(photo);
-  if (resolved) return `<div class="${cls}" style="background:${bg}"><img src="${resolved}" alt="" loading="lazy" decoding="async" onerror="this.remove();this.parentElement.textContent='${initials(name)}'"></div>`;
+  if (resolved) {
+    if (remote && isCacheableRemoteAvatar(remote) && !_avatarObjectUrlMap.has(remote)) {
+      warmAvatarCache([remote]);
+    }
+    return `<div class="${cls}" style="background:${bg}"><img src="${resolved}" alt="" loading="lazy" decoding="async" onerror="this.remove();this.parentElement.textContent='${initials(name)}'"></div>`;
+  }
   return `<div class="${cls}" style="background:${bg}">${initials(name)}</div>`;
 }
 
@@ -4346,7 +4489,9 @@ function extractAzureProfileBlobName(photoUrl = '') {
 
 async function uploadProfilePictureToAzure(fileOrDataUrl, prevBlobName = '', prevPhotoUrl = '') {
   if (!auth.currentUser) throw new Error('You must be signed in to update your profile picture.');
-  const dataUrl = await compressProfilePictureDataUrl(fileOrDataUrl, 360, 0.84);
+  const dataUrl = (typeof fileOrDataUrl === 'string' && fileOrDataUrl.startsWith('data:image/'))
+    ? fileOrDataUrl
+    : await compressProfilePictureDataUrl(fileOrDataUrl, 360, 0.84);
   const base = String(window.UNINO_APPWRITE_BRIDGE_BASE_URL || 'https://69dd474c000ed9db9d03.fra.appwrite.run').replace(/\/+$/, '');
   const resolvedPrevBlob = prevBlobName || extractAzureProfileBlobName(prevPhotoUrl);
   const resp = await postToAppwriteBridge(`${base}/profile-picture`, {
@@ -4359,6 +4504,12 @@ async function uploadProfilePictureToAzure(fileOrDataUrl, prevBlobName = '', pre
     const serverErr = payload?.error || `Upload failed (HTTP ${resp.status})`;
     throw new Error(serverErr);
   }
+  // Pre-seed local persistent avatar cache with the exact uploaded JPEG bytes (0ms load, zero re-download!)
+  try {
+    const blob = await fetch(dataUrl).then(r => r.blob());
+    if (blob && blob.size) await putBlobInAvatarCache(payload.result.photoURL, blob);
+    if (prevPhotoUrl && prevPhotoUrl !== payload.result.photoURL) evictAvatarFromCache(prevPhotoUrl).catch(() => { });
+  } catch (_) { }
   return payload.result;
 }
 
@@ -5123,10 +5274,246 @@ function markBootReady(message = '') {
 
 function ensureBootFallback() {
   if (_bootFallbackTimer) clearTimeout(_bootFallbackTimer);
+  const revealSplashQuickTools = () => {
+    const quick = document.getElementById('splash-offline-quick');
+    if (quick) quick.style.display = 'flex';
+  };
+  if (!navigator.onLine || window.UNIBO_OFFLINE_SDK_FALLBACK) {
+    revealSplashQuickTools();
+  }
   _bootFallbackTimer = setTimeout(() => {
     if (_bootReady) return;
-    showBootStatus('Still starting… reconnecting to your account.');
-  }, 4500);
+    showBootStatus(navigator.onLine ? 'Still connecting… or open campus tools right away:' : 'Offline mode · Open 360° Tour or Buildings anytime:');
+    revealSplashQuickTools();
+  }, 1800);
+}
+
+// ─── Offline-First Session, Feed & Campus Snapshot Helpers ──────────────
+const OFFLINE_SESSION_KEY = 'unibo_offline_session_v1';
+const OFFLINE_FEED_KEY = 'unibo_cached_feed_v1';
+const OFFLINE_GEOJSON_KEY = 'unibo_campus_geojson_v1';
+let _bootedFromOfflineCache = false;
+let _realtimeListenersStarted = false;
+
+function saveOfflineProfileSnapshot(user = state.user, profile = state.profile) {
+  if (!user?.uid || user?.isDemo || !profile) return;
+  try {
+    const snap = {
+      v: 1,
+      savedAt: Date.now(),
+      user: {
+        uid: user.uid,
+        email: user.email || profile.email || '',
+        displayName: profile.displayName || user.displayName || '',
+        emailVerified: !!(user.emailVerified || profile.isVerified || profile.manualVerified),
+        photoURL: profile.photoURL || user.photoURL || ''
+      },
+      profile: {
+        id: profile.id || user.uid,
+        displayName: profile.displayName || user.displayName || 'Student',
+        firstName: profile.firstName || '',
+        email: profile.email || user.email || '',
+        photoURL: profile.photoURL || '',
+        avatarBlobName: profile.avatarBlobName || '',
+        avatarStorageProvider: profile.avatarStorageProvider || '',
+        bio: profile.bio || '',
+        major: profile.major || profile.course || '',
+        course: profile.course || profile.major || '',
+        year: profile.year || 'Year 1',
+        university: profile.university || 'NWU',
+        campus: profile.campus || '',
+        address: profile.address || '',
+        gender: profile.gender || '',
+        modules: Array.isArray(profile.modules) ? profile.modules : [],
+        friends: Array.isArray(profile.friends) ? profile.friends : [],
+        status: profile.status || 'online',
+        manualStatus: profile.manualStatus || 'online',
+        manualVerified: !!profile.manualVerified,
+        isVerified: !!(profile.isVerified || user.emailVerified),
+        geoLat: profile.geoLat ?? null,
+        geoLng: profile.geoLng ?? null,
+        allowAutoFill: profile.allowAutoFill !== false,
+        allowAnonymousMessages: profile.allowAnonymousMessages !== false,
+        locationSharingEnabled: profile.locationSharingEnabled !== false,
+        anonIdentity: profile.anonIdentity || '',
+        timetableCustomizations: profile.timetableCustomizations || null,
+        timetableStream: profile.timetableStream || '',
+        moduleGroups: profile.moduleGroups || {}
+      }
+    };
+    localStorage.setItem(OFFLINE_SESSION_KEY, JSON.stringify(snap));
+  } catch (_) { }
+}
+
+function readOfflineProfileSnapshot() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(OFFLINE_SESSION_KEY) || 'null');
+    if (raw && raw.v === 1 && raw.user?.uid && raw.profile) return raw;
+  } catch (_) { }
+  return null;
+}
+
+function clearOfflineSessionCache() {
+  try {
+    localStorage.removeItem(OFFLINE_SESSION_KEY);
+    localStorage.removeItem(OFFLINE_FEED_KEY);
+  } catch (_) { }
+}
+
+function saveCachedFeedSnapshot(posts = []) {
+  if (!Array.isArray(posts) || !posts.length || state.user?.isDemo) return;
+  try {
+    const compact = posts.slice(0, 25).map(p => ({
+      id: p.id,
+      authorId: p.authorId || '',
+      authorName: p.authorName || 'Student',
+      authorPhoto: p.authorPhoto || null,
+      authorUni: p.authorUni || '',
+      content: p.content || '',
+      imageURL: p.imageURL || null,
+      imageURLs: Array.isArray(p.imageURLs) ? p.imageURLs.slice(0, 4) : [],
+      mediaType: p.mediaType || null,
+      isAnonymous: !!p.isAnonymous,
+      visibility: p.visibility || 'public',
+      moduleTags: Array.isArray(p.moduleTags) ? p.moduleTags.slice(0, 6) : [],
+      likes: Array.isArray(p.likes) ? p.likes.slice(0, 40) : [],
+      commentsCount: p.commentsCount || 0,
+      createdAt: p.createdAt?.seconds ? { seconds: p.createdAt.seconds } : (p.createdAt || null)
+    }));
+    localStorage.setItem(OFFLINE_FEED_KEY, JSON.stringify({ v: 1, savedAt: Date.now(), posts: compact }));
+  } catch (_) { }
+}
+
+function readCachedFeedSnapshot() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(OFFLINE_FEED_KEY) || 'null');
+    if (parsed && parsed.v === 1 && Array.isArray(parsed.posts)) return parsed.posts;
+  } catch (_) { }
+  return [];
+}
+
+function updateOfflineStatusBanner() {
+  const existing = document.getElementById('offline-status-banner');
+  const isOffline = !navigator.onLine || !!window.UNIBO_OFFLINE_SDK_FALLBACK;
+  if (!isOffline) {
+    if (existing) existing.remove();
+    return;
+  }
+  if (existing) return;
+  const appEl = document.getElementById('app');
+  const hdr = document.getElementById('hdr');
+  if (!appEl || !hdr) return;
+  const bar = document.createElement('div');
+  bar.id = 'offline-status-banner';
+  bar.className = 'offline-status-banner';
+  bar.innerHTML = `
+    <div class="offline-status-copy">
+      <span class="offline-dot"></span>
+      <span><strong>Offline</strong> · 360° Tour, Buildings &amp; cached data ready</span>
+    </div>
+    <div class="offline-status-actions">
+      <button type="button" class="offline-quick-chip" onclick="openCampus360Viewer()">360° Tour</button>
+      <button type="button" class="offline-quick-chip" onclick="openOfflineBuildingsQuickModal()">Buildings</button>
+    </div>
+  `;
+  hdr.insertAdjacentElement('afterend', bar);
+}
+
+async function openOfflineBuildingsQuickModal() {
+  openModal(`
+    <div class="modal-header">
+      <div>
+        <h2>Campus Buildings</h2>
+        <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">NWU Mahikeng · Works offline</div>
+      </div>
+      <button type="button" class="icon-btn" onclick="closeModal()">&times;</button>
+    </div>
+    <div class="modal-body offline-buildings-modal" id="offline-buildings-body">
+      <div class="offline-buildings-controls">
+        <input type="text" id="offline-bld-search" placeholder="Search building (e.g. A1, Library, B2, Pool…)" autocomplete="off">
+        <div class="offline-bld-blocks" id="offline-bld-blocks">
+          ${['all', 'A', 'B', 'C', 'D', 'E'].map(b => `<button type="button" class="edit-chip-sm ${b === 'all' ? 'active' : ''}" data-oblock="${b}">${b === 'all' ? 'All' : `Block ${b}`}</button>`).join('')}
+        </div>
+      </div>
+      <div id="offline-bld-list" class="offline-bld-list"><div style="padding:28px;text-align:center"><span class="inline-spinner"></span></div></div>
+    </div>
+  `);
+
+  const places = _cachedExploreGeoPlaces.length ? _cachedExploreGeoPlaces : await getMahikengGeoPlaces();
+  _cachedExploreGeoPlaces = places;
+  let activeBlock = 'all';
+  let query = '';
+
+  const renderList = () => {
+    const listEl = document.getElementById('offline-bld-list');
+    if (!listEl) return;
+    const q = normalizePlaceKey(query);
+    const items = (places || []).filter(p => {
+      if (activeBlock !== 'all' && p.block !== activeBlock) return false;
+      if (q) return normalizePlaceKey(`${p.code} ${p.subtitle} block ${p.block}`).includes(q);
+      return true;
+    });
+    if (!items.length) {
+      listEl.innerHTML = `<div class="empty-state" style="padding:24px 12px"><p>No matching campus buildings.</p></div>`;
+      return;
+    }
+    listEl.innerHTML = items.map(place => {
+      const distM = Math.round(distanceKmBetween(MAHIKENG_360_LIBRARY_ORIGIN, { lat: place.lat, lng: place.lng }) * 1000);
+      const bearing = bearingToCardinal(calcBearingDeg(MAHIKENG_360_LIBRARY_ORIGIN.lat, MAHIKENG_360_LIBRARY_ORIGIN.lng, place.lat, place.lng));
+      const encCode = encodeURIComponent(place.code);
+      return `
+        <div class="offline-bld-row">
+          <div class="explore-place-code">${esc(place.code)}</div>
+          <div class="offline-bld-info">
+            <strong>Building ${esc(place.code)}</strong>
+            <span>${esc(place.subtitle)}</span>
+            <small>${distM}m ${bearing} from Library</small>
+          </div>
+          <button type="button" class="btn-primary btn-xs" onclick="closeModal();openCampus360Viewer('${encCode}')">360°</button>
+        </div>`;
+    }).join('');
+  };
+
+  renderList();
+  const inp = document.getElementById('offline-bld-search');
+  if (inp) inp.oninput = e => { query = e.target.value || ''; renderList(); };
+  document.querySelectorAll('#offline-bld-blocks [data-oblock]').forEach(btn => {
+    btn.onclick = () => {
+      activeBlock = btn.dataset.oblock || 'all';
+      document.querySelectorAll('#offline-bld-blocks [data-oblock]').forEach(b => b.classList.toggle('active', b === btn));
+      renderList();
+    };
+  });
+}
+
+function tryInstantCachedBoot() {
+  if (_bootReady || state.user || isNwuDemoActive()) return false;
+  const snap = readOfflineProfileSnapshot();
+  if (!snap?.user?.uid || !snap?.profile) return false;
+
+  _bootedFromOfflineCache = true;
+  state.user = {
+    ...snap.user,
+    isCachedOfflineStub: true,
+    getIdToken: () => Promise.reject(new Error('offline-session-stub')),
+    reload: () => Promise.resolve(),
+    updateProfile: () => Promise.resolve()
+  };
+  state.profile = { ...snap.profile };
+  state.manualStatus = state.profile.manualStatus || state.profile.status || 'online';
+  state.status = state.profile.status || state.manualStatus;
+  _isAdmin = isAdminLoginEmail(state.user.email || '');
+  if (_isAdmin || state.profile.manualVerified) VERIFIED_UIDS.add(state.user.uid);
+  state.isPreviewUnverified = !(state.user.emailVerified || _isAdmin || state.profile.manualVerified || state.profile.isVerified);
+  updateCachedUserRecord(state.user.uid, state.profile);
+
+  const cachedPosts = readCachedFeedSnapshot();
+  if (cachedPosts.length && (!state.posts || !state.posts.length)) {
+    state.posts = cachedPosts;
+  }
+
+  enterApp({ fromCache: true });
+  return true;
 }
 
 function initTheme() {
@@ -6372,7 +6759,7 @@ function initAuth() {
 
   setupSignupCourseAndModuleFlow();
 
-  // AUTH STATE
+  // AUTH STATE (Instant cached boot + non-blocking online sync)
   auth.onAuthStateChanged(async user => {
     if (isNwuDemoActive() && (!user || user.isAnonymous)) {
       initNwuDemoSession();
@@ -6380,85 +6767,151 @@ function initAuth() {
     }
     if (user) {
       _sessionRecoveryInFlight = false;
-      try {
-        await user.reload();
-        await user.getIdToken(true);
-      } catch (err) {
-        if (await recoverInvalidSession(err, 'Auth refresh failed')) return;
-      }
       const isAdminUser = isAdminLoginEmail(user.email || '');
       if (!isStudentEmail(user.email || '') && !isAdminUser) {
         toast('Enter a valid 7 or 8-digit NWU student email (e.g. 12345678@mynwu.ac.za)');
+        clearOfflineSessionCache();
         await auth.signOut().catch(() => { });
         return;
       }
+
+      const alreadyBootedSameUser = _bootedFromOfflineCache && state.user?.uid === user.uid;
       state.user = user;
-      try {
-        const doc = await db.collection('users').doc(user.uid).get();
-        state.profile = doc.exists
-          ? { id: doc.id, ...doc.data() }
-          : { id: user.uid, displayName: user.displayName, email: user.email, status: 'online', modules: [] };
-      } catch (err) {
-        if (await recoverInvalidSession(err, 'Profile load failed')) return;
-        if (isPermissionDeniedError(err)) {
-          console.error('Profile load denied:', err);
-          toast('Could not access your profile. Log in again.');
+
+      // Hydrate immediately from cached profile snapshot so splash never waits on Firestore/Auth reload!
+      if (!alreadyBootedSameUser) {
+        const snap = readOfflineProfileSnapshot();
+        const cachedAcademic = readCachedAcademicProfile(user.uid);
+        const cachedMatch = (snap && snap.user?.uid === user.uid && snap.profile) ? snap.profile : null;
+        state.profile = cachedMatch
+          ? { ...cachedMatch, ...(cachedAcademic || {}) }
+          : {
+            id: user.uid,
+            displayName: user.displayName || 'Student',
+            email: user.email || '',
+            photoURL: user.photoURL || '',
+            status: 'online',
+            modules: [],
+            ...(cachedAcademic || {})
+          };
+        state.manualStatus = state.profile.manualStatus || state.profile.status || 'online';
+        state.status = state.profile.status || state.manualStatus;
+        _isAdmin = isAdminUser;
+        if (_isAdmin || state.profile.manualVerified) VERIFIED_UIDS.add(user.uid);
+        const isSimUnv = window.location.search.includes('test_verify=1') || window.location.hash.includes('test_verify');
+        if (isSimUnv) sessionStorage.setItem('unibo_simulate_unverified', 'true');
+        else sessionStorage.removeItem('unibo_simulate_unverified');
+        const isVerifiedNow = !isSimUnv && (!!user.emailVerified || isAdminUser || !!state.profile.manualVerified || !!state.profile.isVerified);
+        state.isPreviewUnverified = !isVerifiedNow;
+
+        const cachedPosts = readCachedFeedSnapshot();
+        if (cachedPosts.length && (!state.posts || !state.posts.length)) {
+          state.posts = cachedPosts;
+        }
+        // Enter the app immediately if we have a cached profile OR are offline — zero blocking splash!
+        if (cachedMatch || !navigator.onLine) {
+          _bootedFromOfflineCache = true;
+          enterApp({ fromCache: true });
+        }
+      }
+
+      // Sync latest Auth token & Firestore profile in the background (non-blocking if already entered)
+      const syncFreshSession = async () => {
+        if (!navigator.onLine) {
+          updateOfflineStatusBanner();
+          return;
+        }
+        try {
+          await user.reload().catch(() => { });
+          await user.getIdToken().catch(() => { });
+        } catch (err) {
+          if (await recoverInvalidSession(err, 'Auth refresh failed')) return;
+        }
+
+        try {
+          const doc = await db.collection('users').doc(user.uid).get();
+          const freshProfile = doc.exists
+            ? { id: doc.id, ...doc.data() }
+            : { id: user.uid, displayName: user.displayName, email: user.email, status: 'online', modules: [] };
+          state.profile = freshProfile;
+        } catch (err) {
+          if (await recoverInvalidSession(err, 'Profile load failed')) return;
+          if (isPermissionDeniedError(err)) {
+            console.error('Profile load denied:', err);
+            toast('Could not access your profile. Log in again.');
+            clearOfflineSessionCache();
+            await auth.signOut().catch(() => { });
+            return;
+          }
+          const cachedAcademic = readCachedAcademicProfile(user.uid);
+          if (!state.profile) {
+            state.profile = {
+              id: user.uid,
+              displayName: user.displayName,
+              email: user.email,
+              status: 'online',
+              modules: [],
+              ...(cachedAcademic || {})
+            };
+          }
+        }
+
+        cacheAcademicProfile(state.profile);
+        saveOfflineProfileSnapshot(user, state.profile);
+        updateCachedUserRecord(user.uid, state.profile);
+        if (state.profile?.photoURL) warmAvatarCache([state.profile.photoURL]);
+
+        state.manualStatus = state.profile.manualStatus || state.profile.status || 'online';
+        state.status = state.profile.status || state.manualStatus;
+        _isAdmin = isAdminUser;
+        if (_isAdmin || state.profile.manualVerified) VERIFIED_UIDS.add(user.uid);
+
+        const isSimulatedUnverified = sessionStorage.getItem('unibo_simulate_unverified') === 'true';
+        const isEmailVerified = !isSimulatedUnverified && (!!user.emailVerified || isAdminUser || !!state.profile.manualVerified);
+        state.isPreviewUnverified = !isEmailVerified;
+
+        if (state.profile?.suspended && !isAdminUser) {
+          toast('This account has been suspended by Unibo Admin.');
+          clearOfflineSessionCache();
           await auth.signOut().catch(() => { });
           return;
         }
-        const cachedAcademic = readCachedAcademicProfile(user.uid);
-        state.profile = {
-          id: user.uid,
-          displayName: user.displayName,
-          email: user.email,
-          status: 'online',
-          modules: [],
-          ...(cachedAcademic || {})
-        };
-      }
-      cacheAcademicProfile(state.profile);
-      state.manualStatus = state.profile.manualStatus || state.profile.status || 'online';
-      state.status = state.profile.status || state.manualStatus;
-      // Admin detection
-      _isAdmin = isAdminUser;
-      if (_isAdmin || state.profile.manualVerified) VERIFIED_UIDS.add(user.uid);
 
-      // Diagnostic logging
-      console.log('[Unibo Auth Check]', {
-        email: user.email,
-        emailVerified: user.emailVerified,
-        manualVerified: state.profile?.manualVerified,
-        isAdmin: isAdminUser
-      });
+        if (!_bootedFromOfflineCache) {
+          enterApp({ fromCache: false });
+        } else {
+          // Already inside the app shell — silently upgrade header & bind realtime listeners without disrupting current view!
+          setupHeader();
+          renderUnverifiedPreviewBanner();
+          updateOfflineStatusBanner();
+          startLiveSessionServices();
+          if (state.page === 'feed' && !state.unsubs.length) {
+            renderFeed();
+          }
+        }
 
-      // Support testing verification gate on-demand via URL (?test_verify=1)
-      if (window.location.search.includes('test_verify=1') || window.location.hash.includes('test_verify')) {
-        sessionStorage.setItem('unibo_simulate_unverified', 'true');
-      } else {
-        sessionStorage.removeItem('unibo_simulate_unverified');
-      }
+        if (!isEmailVerified && !alreadyBootedSameUser) {
+          setTimeout(() => {
+            toast('Preview mode active · Verify your @mynwu.ac.za email to unlock full campus access.');
+          }, 700);
+        }
+      };
 
-      // ── Soft-Gated Email Verification (Preview Mode Inside App) ──
-      const isSimulatedUnverified = sessionStorage.getItem('unibo_simulate_unverified') === 'true';
-      const isEmailVerified = !isSimulatedUnverified && (!!user.emailVerified || isAdminUser || !!state.profile.manualVerified);
-      state.isPreviewUnverified = !isEmailVerified;
-      if (state.profile?.suspended && !isAdminUser) {
-        toast('This account has been suspended by Unibo Admin.');
-        await auth.signOut().catch(() => { });
-        return;
-      }
-
-      enterApp();
-      if (!isEmailVerified) {
-        setTimeout(() => {
-          toast('Preview mode active · Verify your @mynwu.ac.za email to unlock full campus access.');
-        }, 700);
-      }
+      syncFreshSession().catch(err => console.warn('Background session sync error:', err));
     } else {
       if (isNwuDemoActive()) {
         initNwuDemoSession();
         return;
       }
+      // If we're offline and already booted from cached session, stay in offline mode so user can use 360° Tour, Buildings & Timetable!
+      if (_bootedFromOfflineCache && (!navigator.onLine || window.UNIBO_OFFLINE_SDK_FALLBACK)) {
+        updateOfflineStatusBanner();
+        markBootReady('Offline mode');
+        return;
+      }
+      _bootedFromOfflineCache = false;
+      _realtimeListenersStarted = false;
+      clearOfflineSessionCache();
       if (_nativePushToken && state.user?.uid) removePushTokenForUser(state.user.uid, _nativePushToken).catch(() => { });
       if (verifiedUsersUnsub) { verifiedUsersUnsub(); verifiedUsersUnsub = null; }
       if (_groupAlertUnsub) { _groupAlertUnsub(); _groupAlertUnsub = null; }
@@ -6723,17 +7176,11 @@ window.showEmailVerificationScreen = showEmailVerificationScreen;
 // ══════════════════════════════════════════════════
 //  ENTER APP
 // ══════════════════════════════════════════════════
-function enterApp() {
-  showScreen('app');
-  const content = $('#content');
-  if (content) content.innerHTML = `<div class="app-loading-shell"><div class="app-loading-card"><span class="inline-spinner"></span><h3>Loading your campus feed…</h3><p>If your network is slow, the app will stay visible instead of going blank.</p></div></div>`;
-  setupHeader(); setupNav();
-  renderUnverifiedPreviewBanner();
-  maybeRenderPwaInstallBanner();
+function startLiveSessionServices() {
+  if (_realtimeListenersStarted || !state.user || state.user.isCachedOfflineStub || !navigator.onLine || window.UNIBO_OFFLINE_SDK_FALLBACK) return;
+  _realtimeListenersStarted = true;
   if (typeof loadAcademicCalendarConfig === 'function') loadAcademicCalendarConfig().catch(() => { });
   if (typeof loadCampusAnnouncementBanner === 'function') loadCampusAnnouncementBanner().catch(() => { });
-  initNativeShell().catch(() => { });
-  // Request notification permissions eagerly then init push
   requestLocalNotificationPermission().then(() => {
     initNativePushNotifications();
     refreshPushRegistration(true);
@@ -6742,13 +7189,6 @@ function enterApp() {
     refreshPushRegistration(true);
   });
   consumeNativeFcmTokenHint();
-  if (!_inAppBackInit) {
-    // Fence: replace current history with app state, then push initial state
-    history.replaceState({ app: true, screen: 'app', page: 'feed' }, '');
-    _inAppBackInit = true;
-  }
-  navigate('feed');
-  setTimeout(() => markBootReady('Loaded'), 220);
   listenForVerifiedUsers();
   if (!state.user?.isDemo) {
     listenForNotifications();
@@ -6763,6 +7203,29 @@ function enterApp() {
   }
   listenForOnlineCount();
   cleanupExpiredStories();
+}
+
+function enterApp(options = {}) {
+  showScreen('app');
+  const content = $('#content');
+  if (content && !(Array.isArray(state.posts) && state.posts.length)) {
+    content.innerHTML = `<div class="app-loading-shell"><div class="app-loading-card"><span class="inline-spinner"></span><h3>Loading your campus feed…</h3><p>If your network is slow, the app will stay visible instead of going blank.</p></div></div>`;
+  }
+  setupHeader(); setupNav();
+  renderUnverifiedPreviewBanner();
+  updateOfflineStatusBanner();
+  maybeRenderPwaInstallBanner();
+  initNativeShell().catch(() => { });
+  if (!_inAppBackInit) {
+    // Fence: replace current history with app state, then push initial state
+    history.replaceState({ app: true, screen: 'app', page: 'feed' }, '');
+    _inAppBackInit = true;
+  }
+  navigate('feed');
+  setTimeout(() => markBootReady('Loaded'), 60);
+  if (!options.fromCache) {
+    startLiveSessionServices();
+  }
 }
 
 let _onlineCountSub = null;
@@ -8663,6 +9126,8 @@ function renderFeed() {
       const onlyModifications = snap.docChanges().every(ch => ch.type === 'modified');
 
       state.posts = scored;
+      saveCachedFeedSnapshot(scored);
+      warmAvatarCache(scored.map(p => p.authorPhoto).filter(Boolean));
 
       if (idsUnchanged && onlyModifications) {
         // Just refresh the like/reaction UI on changed post cards — no full re-render
@@ -14836,9 +15301,16 @@ async function loadCampusGeoJson() {
         const res = await fetch(path, { cache: 'force-cache' });
         if (!res.ok) continue;
         const data = await res.json();
-        if (data && Array.isArray(data.features)) return data;
+        if (data && Array.isArray(data.features)) {
+          try { localStorage.setItem(OFFLINE_GEOJSON_KEY, JSON.stringify(data)); } catch (_) { }
+          return data;
+        }
       } catch (_) { }
     }
+    try {
+      const cached = JSON.parse(localStorage.getItem(OFFLINE_GEOJSON_KEY) || 'null');
+      if (cached && Array.isArray(cached.features)) return cached;
+    } catch (_) { }
     return null;
   })()
     .then(data => {
@@ -21562,8 +22034,208 @@ async function unblockUser(uid, name = '') {
 }
 
 // ══════════════════════════════════════════════════
-//  PROFILE — Fixed avatar position (inside cover)
+//  PROFILE — Instant Render + 1-Tap Photo View & Edit
 // ══════════════════════════════════════════════════
+let _avatarUploadInFlight = false;
+
+function setAvatarUploadingVisualState(uploading) {
+  _avatarUploadInFlight = !!uploading;
+  document.getElementById('hdr-avatar')?.classList.toggle('avatar-uploading-ring', _avatarUploadInFlight);
+  document.querySelector('#prof-body .profile-avatar-large')?.classList.toggle('avatar-uploading-ring', _avatarUploadInFlight);
+}
+
+function applyOptimisticOwnAvatar(displayUrl = '') {
+  if (!state.user?.uid || !state.profile) return;
+  const uid = state.user.uid;
+  state.profile.photoURL = displayUrl;
+  updateCachedUserRecord(uid, { ...state.profile, photoURL: displayUrl });
+  setupHeader();
+  if (Array.isArray(state.posts)) {
+    state.posts.forEach(post => {
+      if (post && post.authorId === uid && !post.isAnonymous) post.authorPhoto = displayUrl || null;
+    });
+  }
+  // Instantly patch the open profile avatar without re-rendering the entire page
+  const profBackUid = $('#prof-back')?.dataset?.uid;
+  const profAv = document.querySelector('#prof-body .profile-avatar-large');
+  if (profBackUid === uid && profAv) {
+    const clean = resolvePublicPhotoUrl(displayUrl);
+    const name = state.profile.displayName || 'You';
+    profAv.innerHTML = clean
+      ? `<img src="${clean}" alt="" onerror="this.remove();this.parentElement.textContent='${initials(name)}'">`
+      : initials(name);
+  }
+}
+
+function openOwnProfilePhotoSheet() {
+  if (!state.user?.uid || !state.profile) return;
+  if (isNwuDemoActive()) {
+    toast('Institutional Preview: Profile photo editing is disabled in demo mode.');
+    return;
+  }
+  const p = state.profile;
+  const resolved = resolvePublicPhotoUrl(p.photoURL);
+  const name = p.displayName || 'You';
+  openModal(`
+    <div class="modal-header">
+      <div>
+        <h2>Profile Picture</h2>
+        <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">Tap photo to zoom · Changes sync in background</div>
+      </div>
+      <button type="button" class="icon-btn" onclick="closeModal()" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body photo-quick-sheet">
+      <div class="photo-quick-preview ${resolved ? 'clickable' : ''}" ${resolved ? `onclick="closeModal();viewImage('${escJs(resolved)}')"` : `onclick="triggerQuickAvatarPick()"`}>
+        ${resolved
+          ? `<img src="${resolved}" alt="${esc(name)}" onerror="this.remove();this.parentElement.textContent='${initials(name)}'">`
+          : `<div class="photo-quick-initials" style="background:${colorFor(name)}">${initials(name)}</div>`}
+      </div>
+      <div class="photo-quick-actions">
+        <button type="button" class="btn-primary btn-full" onclick="triggerQuickAvatarPick()">
+          ${resolved ? '📷 Change Profile Photo' : '📷 Upload Profile Photo'}
+        </button>
+        ${resolved ? `<button type="button" class="btn-outline btn-full" onclick="closeModal();viewImage('${escJs(resolved)}')">🔍 View Fullscreen</button>` : ''}
+        ${resolved ? `<button type="button" class="btn-ghost btn-full" style="color:var(--red,#ef4444)" onclick="quickRemoveProfilePhotoOptimistic()">🗑️ Remove Photo</button>` : ''}
+      </div>
+    </div>
+  `);
+}
+
+function triggerQuickAvatarPick() {
+  if (!state.user?.uid) return;
+  if (isNwuDemoActive()) return toast('Disabled in preview mode.');
+  let picker = document.getElementById('unibo-quick-avatar-input');
+  if (!picker) {
+    picker = document.createElement('input');
+    picker.type = 'file';
+    picker.accept = 'image/jpeg,image/png,image/webp,image/gif,image/*';
+    picker.id = 'unibo-quick-avatar-input';
+    picker.style.display = 'none';
+    document.body.appendChild(picker);
+  }
+  picker.value = '';
+  picker.onchange = e => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    quickUpdateProfilePhotoOptimistic(file);
+  };
+  picker.click();
+}
+
+async function quickUpdateProfilePhotoOptimistic(file) {
+  if (!file || !state.user?.uid || !state.profile) return;
+  try {
+    validateProfilePhotoFile(file);
+  } catch (valErr) {
+    toast(valErr?.message || 'Please choose a valid image.');
+    return;
+  }
+  if (!navigator.onLine || window.UNIBO_OFFLINE_SDK_FALLBACK) {
+    toast('You are offline — reconnect to upload a new profile photo.');
+    return;
+  }
+
+  const uid = state.user.uid;
+  const prevPhotoUrl = String(state.profile.photoURL || '').trim();
+  const prevBlobName = String(state.profile.avatarBlobName || '').trim() || extractAzureProfileBlobName(prevPhotoUrl);
+  const prevProvider = state.profile.avatarStorageProvider || '';
+
+  let compressedDataUrl = '';
+  try {
+    compressedDataUrl = await compressProfilePictureDataUrl(file, 360, 0.84);
+  } catch (err) {
+    toast(err?.message || 'Could not process image.');
+    return;
+  }
+
+  // 1. Instant optimistic UI update (~40ms) — user never waits on Azure cold start!
+  closeModal();
+  applyOptimisticOwnAvatar(compressedDataUrl);
+  setAvatarUploadingVisualState(true);
+  toast('Profile photo updated! Syncing…');
+
+  // 2. Upload to Azure Blob Storage & sync Firestore in background
+  (async () => {
+    try {
+      const uploaded = await uploadProfilePictureToAzure(compressedDataUrl, prevBlobName, prevPhotoUrl);
+      const updates = {
+        photoURL: uploaded.photoURL,
+        avatarBlobName: uploaded.blobName || '',
+        avatarStorageProvider: 'azure-blob',
+        avatarRef: '',
+        avatarFileId: ''
+      };
+      await db.collection('users').doc(uid).update(updates);
+      Object.assign(state.profile, updates);
+      saveOfflineProfileSnapshot(state.user, state.profile);
+      updateCachedUserRecord(uid, { ...state.profile, ...updates });
+      shadowSyncUserProfile(uid, { ...state.profile, ...updates });
+      syncProfilePhotoAcrossApp(uid, uploaded.photoURL).catch(() => { });
+      state.user.updateProfile?.({ photoURL: uploaded.photoURL }).catch(() => { });
+      if (prevPhotoUrl && prevPhotoUrl.startsWith(R2_BASE) && prevPhotoUrl.includes(`/${uid}/profile/`)) {
+        deleteFromR2(prevPhotoUrl).catch(() => { });
+      }
+      applyOptimisticOwnAvatar(uploaded.photoURL);
+      toast('Profile photo synced ✓');
+    } catch (err) {
+      console.error('Background profile photo upload failed:', err);
+      // Roll back cleanly so UI never lies about failed upload
+      state.profile.photoURL = prevPhotoUrl;
+      state.profile.avatarBlobName = prevBlobName;
+      state.profile.avatarStorageProvider = prevProvider;
+      applyOptimisticOwnAvatar(prevPhotoUrl);
+      const msg = String(err?.message || '');
+      toast(msg.includes('invalid-image') || msg.includes('too-large')
+        ? msg.replace(/^[^:]+:\s*/, '')
+        : 'Photo sync failed — reverted. Please try again.');
+    } finally {
+      setAvatarUploadingVisualState(false);
+    }
+  })();
+}
+
+async function quickRemoveProfilePhotoOptimistic() {
+  if (!state.user?.uid || !state.profile) return;
+  if (!navigator.onLine || window.UNIBO_OFFLINE_SDK_FALLBACK) {
+    toast('You are offline — reconnect to remove your profile photo.');
+    return;
+  }
+  const uid = state.user.uid;
+  const prevPhotoUrl = String(state.profile.photoURL || '').trim();
+  const prevBlobName = String(state.profile.avatarBlobName || '').trim() || extractAzureProfileBlobName(prevPhotoUrl);
+  const prevProvider = state.profile.avatarStorageProvider || '';
+
+  closeModal();
+  applyOptimisticOwnAvatar('');
+  toast('Profile photo removed!');
+
+  (async () => {
+    try {
+      if (prevBlobName) {
+        await deleteProfilePictureFromAzure(prevBlobName, prevPhotoUrl).catch(() => { });
+      } else if (prevPhotoUrl && prevPhotoUrl.startsWith(R2_BASE) && prevPhotoUrl.includes(`/${uid}/profile/`)) {
+        await deleteFromR2(prevPhotoUrl).catch(() => { });
+      }
+      if (prevPhotoUrl) evictAvatarFromCache(prevPhotoUrl).catch(() => { });
+      const updates = { photoURL: '', avatarBlobName: '', avatarStorageProvider: '', avatarRef: '', avatarFileId: '' };
+      await db.collection('users').doc(uid).update(updates);
+      Object.assign(state.profile, updates);
+      saveOfflineProfileSnapshot(state.user, state.profile);
+      updateCachedUserRecord(uid, { ...state.profile, ...updates });
+      shadowSyncUserProfile(uid, { ...state.profile, ...updates });
+      syncProfilePhotoAcrossApp(uid, '').catch(() => { });
+      state.user.updateProfile?.({ photoURL: '' }).catch(() => { });
+    } catch (err) {
+      console.error('Background profile photo remove failed:', err);
+      state.profile.photoURL = prevPhotoUrl;
+      state.profile.avatarBlobName = prevBlobName;
+      state.profile.avatarStorageProvider = prevProvider;
+      applyOptimisticOwnAvatar(prevPhotoUrl);
+      toast('Could not remove photo — please try again.');
+    }
+  })();
+}
+
 async function openProfile(uid) {
   if (uid && state.user?.uid && uid !== state.user.uid && !isCurrentUserVerified()) {
     openVerificationCenterModal('view other student profiles');
@@ -21574,21 +22246,16 @@ async function openProfile(uid) {
   const body = $('#prof-body');
   const backBtn = $('#prof-back');
   if (backBtn) backBtn.dataset.uid = uid;
-  body.innerHTML = '<div style="padding:60px;text-align:center"><span class="inline-spinner" style="width:28px;height:28px;color:var(--accent)"></span></div>';
-  $('#prof-top-name').textContent = '';
+  const isMe = uid === state.user?.uid;
 
-  try {
-    let user;
-    if (uid === state.user.uid) { user = state.profile; }
-    else if (typeof DEMO_STUDENT_PROFILES !== 'undefined' && DEMO_STUDENT_PROFILES[uid]) {
-      user = DEMO_STUDENT_PROFILES[uid];
-    } else {
-      const doc = await db.collection('users').doc(uid).get();
-      if (!doc.exists) throw new Error('Not found');
-      user = { id: doc.id, ...doc.data() };
-    }
+  // Instant-render helper so profile opens with 0ms spinner when cached!
+  let activeProfileTab = 'posts';
+  let currentPosts = [];
+  let currentUserObj = null;
 
-    const isMe = uid === state.user.uid;
+  const paintProfileView = (user, posts) => {
+    currentUserObj = user;
+    currentPosts = posts;
     const profileIdentity = isMe
       ? { name: user.displayName || 'You', photo: user.photoURL || null }
       : getResolvedUserIdentity(uid, user.displayName || 'User', user.photoURL || null);
@@ -21596,42 +22263,26 @@ async function openProfile(uid) {
 
     $('#prof-top-name').textContent = profileDisplayName;
 
-    let posts = [];
-    try {
-      if (typeof DEMO_STUDENT_PROFILES !== 'undefined' && DEMO_STUDENT_PROFILES[uid]) {
-        posts = DEMO_STUDENT_PROFILES[uid].demoPosts || [];
-      } else if (isNwuDemoActive() && isMe) {
-        posts = user.demoPosts || [];
-      } else {
-        const pSnap = await db.collection('posts').where('authorId', '==', uid).limit(20).get();
-        posts = pSnap.docs.map(d => ({ id: d.id, ...d.data() }));
-        posts.sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
-
-        // Filter logic: If not me and not friend, hide friends-only posts
-        if (uid !== state.user.uid) {
-          const isFriend = (state.profile.friends || []).includes(uid);
-          if (!isFriend) {
-            posts = posts.filter(p => p.visibility !== 'friends');
-          }
-          posts = posts.filter(p => !p.isAnonymous);
-        }
-      }
-    } catch (e) { console.error('Posts', e); }
-
     const modules = user.modules || [];
     const myModulesSet = new Set(normalizeModules(state.profile?.modules || []));
-    const showFriendCount = user.showFriendsCount !== false && isMe; // only show to self unless they opted in
-
+    const showFriendCount = user.showFriendsCount !== false && isMe;
     const resolvedProfilePhoto = resolvePublicPhotoUrl(user.photoURL);
-    // KEY FIX: avatar-wrap is INSIDE profile-cover so position:absolute works relative to cover
+    const avatarClickAttr = isMe
+      ? `onclick="openOwnProfilePhotoSheet()"`
+      : (resolvedProfilePhoto ? `onclick="viewImage('${escJs(resolvedProfilePhoto)}')"` : '');
+    const avatarClickableCls = (isMe || resolvedProfilePhoto) ? ' clickable' : '';
+    const uploadingCls = (isMe && _avatarUploadInFlight) ? ' avatar-uploading-ring' : '';
+
     body.innerHTML = `
       <div class="profile-cover">
         <div class="profile-cover-grid"></div>
         <div class="profile-avatar-wrap">
-          <div class="profile-avatar-large${resolvedProfilePhoto ? ' clickable' : ''}" ${resolvedProfilePhoto ? `onclick="viewImage('${resolvedProfilePhoto}')"` : ''}>
+          <div class="profile-avatar-large${avatarClickableCls}${uploadingCls}" ${avatarClickAttr} title="${isMe ? 'View or change profile picture' : ''}">
             ${resolvedProfilePhoto ? `<img src="${resolvedProfilePhoto}" alt="" onerror="this.remove();this.parentElement.textContent='${initials(profileDisplayName)}'">` : initials(profileDisplayName)}
           </div>
-          ${user.status === 'online' ? '<div class="avatar-online-dot"></div>' : ''}
+          ${isMe && !isNwuDemoActive()
+            ? `<button type="button" class="profile-avatar-edit-badge" onclick="event.stopPropagation();openOwnProfilePhotoSheet()" aria-label="Change profile picture" title="View or change photo"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path><circle cx="12" cy="13" r="4"></circle></svg></button>`
+            : (user.status === 'online' ? '<div class="avatar-online-dot"></div>' : '')}
         </div>
       </div>
 
@@ -21647,7 +22298,7 @@ async function openProfile(uid) {
         ${modules.length ? `<div class="profile-modules">${modules.map(m => `<span class="module-chip module-chip-academic ${!isMe && myModulesSet.has(String(m).toUpperCase()) ? 'is-shared' : ''} clickable" onclick="openModuleFeed('${escJs(m)}')">${uiIcon('book', 11)} ${esc(m)}</span>`).join('')}</div>` : ''}
 
         <div class="profile-stats">
-          <div class="profile-stat"><div class="stat-num">${posts.length}</div><div class="stat-label">Posts</div></div>
+          <div class="profile-stat"><div class="stat-num" id="prof-posts-count">${posts.length}</div><div class="stat-label">Posts</div></div>
           ${showFriendCount ? `<button class="profile-stat profile-stat-btn" onclick="openFriendsList('${uid}','${escJs(user.displayName)}')"><div class="stat-num">${(user.friends || []).length}</div><div class="stat-label">Friends</div></button>` : ''}
           ${modules.length ? `<div class="profile-stat"><div class="stat-num">${modules.length}</div><div class="stat-label">Modules</div></div>` : ''}
         </div>
@@ -21687,17 +22338,15 @@ async function openProfile(uid) {
       </div>
 
       <div class="profile-tabs">
-        <button class="profile-tab active" data-pt="posts">Posts</button>
-        <button class="profile-tab" data-pt="photos">Media</button>
-        <button class="profile-tab" data-pt="about">Academic &amp; Bio</button>
+        <button class="profile-tab ${activeProfileTab === 'posts' ? 'active' : ''}" data-pt="posts">Posts</button>
+        <button class="profile-tab ${activeProfileTab === 'photos' ? 'active' : ''}" data-pt="photos">Media</button>
+        <button class="profile-tab ${activeProfileTab === 'about' ? 'active' : ''}" data-pt="about">Academic &amp; Bio</button>
       </div>
       <div id="profile-tab-content">${renderProfilePosts(posts, user)}</div>
     `;
     initProfilePostInteractions();
 
-    // Wire tabs + horizontal swipe across Profile tabs (Posts ↔ Photos ↔ About)
     const profileTabOrder = ['posts', 'photos', 'about'];
-    let activeProfileTab = 'posts';
     const switchProfileTab = next => {
       if (!profileTabOrder.includes(next)) return;
       activeProfileTab = next;
@@ -21705,13 +22354,13 @@ async function openProfile(uid) {
       const tc = $('#profile-tab-content');
       if (!tc) return;
       if (next === 'posts') {
-        tc.innerHTML = renderProfilePosts(posts, user);
+        tc.innerHTML = renderProfilePosts(currentPosts, currentUserObj);
         initProfilePostInteractions();
       } else if (next === 'photos') {
-        tc.innerHTML = renderProfilePhotos(posts);
+        tc.innerHTML = renderProfilePhotos(currentPosts);
         primeInlineVideoPreviews(tc);
       } else {
-        tc.innerHTML = renderProfileAbout(user);
+        tc.innerHTML = renderProfileAbout(currentUserObj);
         if (uid === state.user.uid && (state.profile.blockedUsers || []).length) {
           setTimeout(() => loadBlockedUsersList(), 100);
         }
@@ -21725,9 +22374,85 @@ async function openProfile(uid) {
       getIndex: () => Math.max(0, profileTabOrder.indexOf(activeProfileTab)),
       onSelect: idx => switchProfileTab(profileTabOrder[idx])
     });
+  };
+
+  // Instant 0ms render from local state/cache before any network roundtrip!
+  const cachedUser = isMe
+    ? state.profile
+    : (typeof DEMO_STUDENT_PROFILES !== 'undefined' && DEMO_STUDENT_PROFILES[uid])
+      ? DEMO_STUDENT_PROFILES[uid]
+      : (_userContextCache[uid] && !_userContextCache[uid].pending ? _userContextCache[uid] : null);
+  const cachedLocalPosts = (state.posts || []).filter(p => p && p.authorId === uid && (isMe || !p.isAnonymous));
+
+  if (cachedUser) {
+    paintProfileView(cachedUser, cachedLocalPosts);
+  } else {
+    body.innerHTML = '<div style="padding:60px;text-align:center"><span class="inline-spinner" style="width:28px;height:28px;color:var(--accent)"></span></div>';
+    $('#prof-top-name').textContent = '';
+  }
+
+  try {
+    let user = cachedUser;
+    if (!isMe && !(typeof DEMO_STUDENT_PROFILES !== 'undefined' && DEMO_STUDENT_PROFILES[uid])) {
+      if (navigator.onLine && !window.UNIBO_OFFLINE_SDK_FALLBACK) {
+        const doc = await db.collection('users').doc(uid).get();
+        if (!doc.exists && !user) throw new Error('Not found');
+        if (doc.exists) {
+          user = { id: doc.id, ...doc.data() };
+          updateCachedUserRecord(uid, user);
+          if (user.photoURL) warmAvatarCache([user.photoURL]);
+        }
+      } else if (!user) {
+        throw new Error('Offline');
+      }
+    }
+    if (!user) throw new Error('Not found');
+
+    let posts = cachedLocalPosts;
+    try {
+      if (typeof DEMO_STUDENT_PROFILES !== 'undefined' && DEMO_STUDENT_PROFILES[uid]) {
+        posts = DEMO_STUDENT_PROFILES[uid].demoPosts || [];
+      } else if (isNwuDemoActive() && isMe) {
+        posts = user.demoPosts || [];
+      } else if (navigator.onLine && !window.UNIBO_OFFLINE_SDK_FALLBACK) {
+        const pSnap = await db.collection('posts').where('authorId', '==', uid).limit(20).get();
+        posts = pSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+        posts.sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
+        if (uid !== state.user.uid) {
+          const isFriend = (state.profile.friends || []).includes(uid);
+          if (!isFriend) posts = posts.filter(p => p.visibility !== 'friends');
+          posts = posts.filter(p => !p.isAnonymous);
+        }
+      }
+    } catch (e) { console.error('Posts', e); }
+
+    // Only update if user is still viewing this exact profile
+    if ($('#prof-back')?.dataset?.uid !== uid) return;
+
+    if (!cachedUser) {
+      paintProfileView(user, posts);
+    } else {
+      // Quietly refresh posts count & tab content without flashing header/avatar
+      currentUserObj = user;
+      currentPosts = posts;
+      const countEl = document.getElementById('prof-posts-count');
+      if (countEl) countEl.textContent = String(posts.length);
+      const tc = $('#profile-tab-content');
+      if (tc) {
+        if (activeProfileTab === 'posts') {
+          tc.innerHTML = renderProfilePosts(posts, user);
+          initProfilePostInteractions();
+        } else if (activeProfileTab === 'photos') {
+          tc.innerHTML = renderProfilePhotos(posts);
+          primeInlineVideoPreviews(tc);
+        }
+      }
+    }
   } catch (e) {
     console.error(e);
-    body.innerHTML = '<div class="empty-state"><h3>Could not load profile</h3></div>';
+    if (!cachedUser) {
+      body.innerHTML = '<div class="empty-state"><h3>Could not load profile</h3></div>';
+    }
   }
 
   $('#prof-back').onclick = () => showScreen('app');
@@ -22221,8 +22946,17 @@ async function loadBlockedUsersList() {
   }
 }
 
-// ─── Edit Profile (with modules & course autocomplete) ─────────────────
-function editProfile() {
+function switchEditProfileTab(tabName = 'profile') {
+  document.querySelectorAll('.edit-tab-btn').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.etab === tabName);
+  });
+  document.querySelectorAll('.edit-tab-pane').forEach(pane => {
+    pane.classList.toggle('active', pane.dataset.epane === tabName);
+  });
+}
+
+// ─── Edit Profile (Clean 3-Tab Layout + Instant Optimistic Save) ──────────
+function editProfile(initialTab = 'profile') {
   if (isNwuDemoActive()) {
     toast('Institutional Preview: Profile editing is disabled in demo mode.');
     return;
@@ -22234,8 +22968,10 @@ function editProfile() {
   let currentSemesterFilter = getCurrentCampusSemester();
   const currentAnonIdentity = getUserAnonIdentity(p);
   const gpsStatus = getUserCoords(p)
-    ? `GPS saved: ${Number(p.geoLat).toFixed(5)}, ${Number(p.geoLng).toFixed(5)}`
-    : 'No GPS location saved yet';
+    ? `Saved (${Number(p.geoLat).toFixed(4)}, ${Number(p.geoLng).toFixed(4)})`
+    : 'Not set';
+  const resolvedEditPhoto = resolvePublicPhotoUrl(p.photoURL);
+  const isVerifiedNow = !!(state.user?.emailVerified || p.manualVerified || _isAdmin);
 
   loadCoursesCatalogue().then(() => {
     const pillsWrap = $('#edit-mod-pills-wrap');
@@ -22246,213 +22982,177 @@ function editProfile() {
     <div class="modal-header edit-profile-header">
       <div>
         <h2>Edit Profile</h2>
-        <p class="edit-profile-sub">Update your info, degree, academic modules, and persona</p>
       </div>
       <button class="icon-btn" onclick="closeModal()" aria-label="Close">&times;</button>
     </div>
     <div class="modal-body edit-profile-body">
-      <!-- 1. Avatar Preview & Upload -->
-      <div class="edit-avatar-section">
-        <div class="edit-avatar-wrap" id="edit-avatar-preview" onclick="$('#edit-photo')?.click()" title="Click to change photo">
-          ${resolvePublicPhotoUrl(p.photoURL)
-      ? `<img src="${resolvePublicPhotoUrl(p.photoURL)}" class="edit-avatar-img" alt="Avatar" onerror="this.outerHTML='<div class=\\'edit-avatar-fallback\\'>${initials(p.displayName || 'User')}</div>'">`
+      <!-- Compact Avatar Header Row -->
+      <div class="edit-avatar-compact-row">
+        <div class="edit-avatar-wrap is-compact" id="edit-avatar-preview" onclick="$('#edit-photo')?.click()" title="Tap to change photo">
+          ${resolvedEditPhoto
+      ? `<img src="${resolvedEditPhoto}" class="edit-avatar-img" alt="Avatar" onerror="this.outerHTML='<div class=\\'edit-avatar-fallback\\'>${initials(p.displayName || 'User')}</div>'">`
       : `<div class="edit-avatar-fallback">${initials(p.displayName || 'User')}</div>`}
           <div class="edit-avatar-badge" aria-hidden="true">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
               <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path>
               <circle cx="12" cy="13" r="4"></circle>
             </svg>
           </div>
         </div>
+        <div class="edit-avatar-compact-copy">
+          <strong>${esc(p.displayName || 'Student')}</strong>
+          <div class="edit-avatar-compact-btns">
+            <button type="button" class="btn-outline btn-xs" id="edit-avatar-change-btn" onclick="$('#edit-photo')?.click()">Change Photo</button>
+            <button type="button" class="btn-ghost btn-xs" id="edit-avatar-remove-btn" style="${resolvedEditPhoto ? '' : 'display:none;'}color:var(--red,#ef4444)">Remove</button>
+          </div>
+        </div>
         <input type="file" accept="image/jpeg,image/png,image/webp,image/gif,image/*" id="edit-photo" style="display:none">
-        <div style="display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap">
-          <button type="button" class="btn-ghost edit-avatar-btn" id="edit-avatar-change-btn" onclick="$('#edit-photo')?.click()">Change Photo</button>
-          <button type="button" class="btn-ghost edit-avatar-btn" id="edit-avatar-remove-btn" style="${resolvePublicPhotoUrl(p.photoURL) ? '' : 'display:none;'}color:var(--red,#ef4444)">Remove Photo</button>
+      </div>
+
+      <!-- Clean 3-Tab Bar -->
+      <div class="edit-tabs-bar" role="tablist">
+        <button type="button" class="edit-tab-btn ${initialTab === 'profile' ? 'active' : ''}" data-etab="profile" onclick="switchEditProfileTab('profile')">Profile</button>
+        <button type="button" class="edit-tab-btn ${initialTab === 'academics' ? 'active' : ''}" data-etab="academics" onclick="switchEditProfileTab('academics')">Academics</button>
+        <button type="button" class="edit-tab-btn ${initialTab === 'privacy' ? 'active' : ''}" data-etab="privacy" onclick="switchEditProfileTab('privacy')">Privacy</button>
+      </div>
+
+      <!-- TAB 1: Essential Profile Info -->
+      <div class="edit-tab-pane ${initialTab === 'profile' ? 'active' : ''}" data-epane="profile">
+        <div class="edit-profile-card">
+          <div class="form-group">
+            <label for="edit-name">Display Name</label>
+            <input type="text" id="edit-name" value="${esc(p.displayName || '')}" placeholder="Your display name">
+          </div>
+
+          <div class="form-group">
+            <label for="edit-bio">Bio</label>
+            <textarea id="edit-bio" rows="2" placeholder="A short line about you…">${esc(p.bio || '')}</textarea>
+          </div>
+
+          <div class="form-group">
+            <label for="edit-address">Residence / Campus</label>
+            <input type="text" id="edit-address" value="${esc(p.address || '')}" placeholder="e.g. Patria Res, Mahikeng Campus">
+          </div>
+
+          <div class="form-group">
+            <label for="edit-gender">Gender</label>
+            <input type="text" id="edit-gender" value="${esc(p.gender || '')}" placeholder="Optional">
+            <div class="edit-gender-chips">
+              <button type="button" class="edit-chip-sm" onclick="$('#edit-gender').value='Female'">Female</button>
+              <button type="button" class="edit-chip-sm" onclick="$('#edit-gender').value='Male'">Male</button>
+              <button type="button" class="edit-chip-sm" onclick="$('#edit-gender').value='Prefer not to say'">Prefer not to say</button>
+            </div>
+          </div>
+
+          <div class="edit-gps-compact-row">
+            <div>
+              <strong style="font-size:12.5px;display:block">Campus Radar GPS</strong>
+              <span id="gps-location-status" style="font-size:11.5px;color:var(--text-secondary)">${esc(gpsStatus)}</span>
+            </div>
+            <button type="button" class="btn-outline btn-xs" onclick="saveCurrentGpsLocation()">📍 Update GPS</button>
+          </div>
         </div>
       </div>
 
-      <!-- 2. Academic & Degree Programme -->
-      <div class="edit-profile-card">
-        <div class="edit-card-header">
-          <div class="edit-card-title">
-            <span class="edit-card-icon">🎓</span>
-            <span>Degree & Academic Programme</span>
+      <!-- TAB 2: Academics & Modules -->
+      <div class="edit-tab-pane ${initialTab === 'academics' ? 'active' : ''}" data-epane="academics">
+        <div class="edit-profile-card">
+          <div class="form-group signup-field-wrap">
+            <label for="edit-major">Degree / Programme</label>
+            <input type="text" id="edit-major" value="${esc(currentMajor)}" placeholder="Search degree (e.g. BSc Computer Science)" autocomplete="off">
+            <div class="signup-autocomplete-dropdown" id="edit-major-dropdown" style="display:none"></div>
+          </div>
+
+          <div class="form-group">
+            <label for="edit-year">Year of Study</label>
+            <select id="edit-year">
+              <option value="Year 1" ${(!currentYear || currentYear === 'Year 1' || currentYear === '1st Year') ? 'selected' : ''}>Year 1 (1st Year)</option>
+              <option value="Year 2" ${(currentYear === 'Year 2' || currentYear === '2nd Year') ? 'selected' : ''}>Year 2 (2nd Year)</option>
+              <option value="Year 3" ${(currentYear === 'Year 3' || currentYear === '3rd Year') ? 'selected' : ''}>Year 3 (3rd Year)</option>
+              <option value="Year 4" ${(currentYear === 'Year 4' || currentYear === '4th Year' || /honour/i.test(currentYear)) ? 'selected' : ''}>Year 4 / Honours</option>
+              <option value="Postgraduate" ${(/master|phd|postgrad/i.test(currentYear)) ? 'selected' : ''}>Postgraduate / Masters</option>
+            </select>
           </div>
         </div>
-        <p class="edit-card-hint">Choose your NWU degree/programme and year of study to unlock automated module suggestions and campus study cohorts.</p>
 
-        <div class="form-group signup-field-wrap">
-          <label for="edit-major">Degree / Programme / Course</label>
-          <input type="text" id="edit-major" value="${esc(currentMajor)}" placeholder="Search degree (e.g. BSc in Computer Science, BCom...)" autocomplete="off">
-          <div class="signup-autocomplete-dropdown" id="edit-major-dropdown" style="display:none"></div>
-        </div>
-
-        <div class="form-group">
-          <label for="edit-year">Year of Study</label>
-          <select id="edit-year">
-            <option value="Year 1" ${(!currentYear || currentYear === 'Year 1' || currentYear === '1st Year') ? 'selected' : ''}>Year 1 (1st Year)</option>
-            <option value="Year 2" ${(currentYear === 'Year 2' || currentYear === '2nd Year') ? 'selected' : ''}>Year 2 (2nd Year)</option>
-            <option value="Year 3" ${(currentYear === 'Year 3' || currentYear === '3rd Year') ? 'selected' : ''}>Year 3 (3rd Year)</option>
-            <option value="Year 4" ${(currentYear === 'Year 4' || currentYear === '4th Year' || /honour/i.test(currentYear)) ? 'selected' : ''}>Year 4 / Honours</option>
-            <option value="Postgraduate" ${(/master|phd|postgrad/i.test(currentYear)) ? 'selected' : ''}>Postgraduate / Masters</option>
-          </select>
+        <div class="edit-profile-card">
+          <div class="edit-card-header">
+            <div class="edit-card-title"><span>Enrolled Modules</span></div>
+            <span class="edit-modules-count" id="edit-modules-counter">${currentModules.length} enrolled</span>
+          </div>
+          <div class="edit-mod-bubbles-tray" id="edit-mod-bubbles-wrap"></div>
+          <div class="edit-mod-input-row">
+            <input type="text" id="edit-mod-input" placeholder="Add module code (e.g. CMPG121)" autocomplete="off" autocapitalize="characters" maxlength="12">
+            <button type="button" class="btn-primary" id="edit-mod-add-btn">+ Add</button>
+          </div>
+          <div class="edit-mod-suggestions-header" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <span id="edit-mod-suggestions-title"></span>
+            <div style="display:flex;align-items:center;gap:4px">
+              <button type="button" class="edit-chip-sm ${currentSemesterFilter === 2 ? 'active' : ''}" id="edit-sem-2-btn" data-sem="2">Sem 2</button>
+              <button type="button" class="edit-chip-sm ${currentSemesterFilter === 1 ? 'active' : ''}" id="edit-sem-1-btn" data-sem="1">Sem 1</button>
+              <button type="button" class="edit-chip-sm ${currentSemesterFilter === 'all' ? 'active' : ''}" id="edit-sem-all-btn" data-sem="all">All</button>
+              <button type="button" class="signup-mod-add-all-btn" id="edit-mod-add-all-btn" style="display:none">+ Add All</button>
+            </div>
+          </div>
+          <div class="edit-mod-pills-wrap" id="edit-mod-pills-wrap"></div>
         </div>
       </div>
 
-      <!-- 3. Academic Modules Section (Bubbly Tag Chips & Instant Add) -->
-      <div class="edit-profile-card">
-        <div class="edit-card-header">
-          <div class="edit-card-title">
-            <span class="edit-card-icon">📚</span>
-            <span>Enrolled Modules</span>
+      <!-- TAB 3: Privacy & Verification -->
+      <div class="edit-tab-pane ${initialTab === 'privacy' ? 'active' : ''}" data-epane="privacy">
+        <div class="edit-profile-card">
+          <label class="edit-toggle-row">
+            <div class="edit-toggle-info">
+              <div class="edit-toggle-title">Share location on campus radar</div>
+              <div class="edit-toggle-desc">Show on student map &amp; nearby matching.</div>
+            </div>
+            <input type="checkbox" id="edit-location-sharing" class="edit-toggle-checkbox" ${isLocationSharingEnabled(p) ? 'checked' : ''}>
+          </label>
+
+          <label class="edit-toggle-row">
+            <div class="edit-toggle-info">
+              <div class="edit-toggle-title">Auto-fill into study groups</div>
+              <div class="edit-toggle-desc">Allow hosts to add you to module squads.</div>
+            </div>
+            <input type="checkbox" id="edit-autofill" class="edit-toggle-checkbox" ${p.allowAutoFill !== false ? 'checked' : ''}>
+          </label>
+
+          <label class="edit-toggle-row">
+            <div class="edit-toggle-info">
+              <div class="edit-toggle-title">Allow anonymous whispers</div>
+              <div class="edit-toggle-desc">Turn off for friends-only chats.</div>
+            </div>
+            <input type="checkbox" id="edit-anon-dm" class="edit-toggle-checkbox" ${allowAnonymousDMsFor(p) ? 'checked' : ''}>
+          </label>
+
+          <div class="form-group" style="margin-top:10px">
+            <label for="edit-anon-custom">Anonymous Alias</label>
+            <input type="text" id="edit-anon-custom" maxlength="32" value="${esc(currentAnonIdentity)}" placeholder="e.g. Campus Ghost #A23">
           </div>
-          <span class="edit-modules-count" id="edit-modules-counter">${currentModules.length} enrolled</span>
-        </div>
-        <p class="edit-card-hint">Modules link you with classmates, study sessions, and your personal timetable. Tap &times; to remove modules.</p>
 
-        <!-- Active Module Bubbles -->
-        <div class="edit-mod-bubbles-tray" id="edit-mod-bubbles-wrap"></div>
-
-        <!-- Add Module Input Row -->
-        <div class="edit-mod-input-row">
-          <input type="text" id="edit-mod-input" placeholder="Enter module code (e.g. CMPG121, MTHS111)" autocomplete="off" autocapitalize="characters" maxlength="12">
-          <button type="button" class="btn-primary" id="edit-mod-add-btn">+ Add</button>
-        </div>
-
-        <!-- Filter Options / Course Curriculum Suggestions -->
-        <div class="edit-mod-suggestions-header" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-          <span id="edit-mod-suggestions-title"></span>
-          <div style="display:flex;align-items:center;gap:4px">
-            <button type="button" class="edit-chip-sm ${currentSemesterFilter === 2 ? 'active' : ''}" id="edit-sem-2-btn" data-sem="2">Sem 2</button>
-            <button type="button" class="edit-chip-sm ${currentSemesterFilter === 1 ? 'active' : ''}" id="edit-sem-1-btn" data-sem="1">Sem 1</button>
-            <button type="button" class="edit-chip-sm ${currentSemesterFilter === 'all' ? 'active' : ''}" id="edit-sem-all-btn" data-sem="all">All</button>
-            <button type="button" class="signup-mod-add-all-btn" id="edit-mod-add-all-btn" style="display:none">+ Add All</button>
-          </div>
-        </div>
-        <div class="edit-mod-pills-wrap" id="edit-mod-pills-wrap"></div>
-      </div>
-
-      <!-- 4. Personal Information Card -->
-      <div class="edit-profile-card">
-        <div class="edit-card-header">
-          <div class="edit-card-title">
-            <span class="edit-card-icon">👤</span>
-            <span>Personal Info</span>
-          </div>
-        </div>
-
-        <div class="form-group">
-          <label for="edit-name">Display Name</label>
-          <input type="text" id="edit-name" value="${esc(p.displayName || '')}" placeholder="Your display name">
-        </div>
-
-        <div class="form-group">
-          <label for="edit-bio">Bio</label>
-          <textarea id="edit-bio" rows="2" placeholder="Tell campus a little about yourself...">${esc(p.bio || '')}</textarea>
-        </div>
-
-        <div class="form-group">
-          <label for="edit-gender">Gender</label>
-          <input type="text" id="edit-gender" value="${esc(p.gender || '')}" placeholder="e.g. Female, Male, Non-binary, Prefer not to say">
-          <div class="edit-gender-chips">
-            <button type="button" class="edit-chip-sm" onclick="$('#edit-gender').value='Female'">Female</button>
-            <button type="button" class="edit-chip-sm" onclick="$('#edit-gender').value='Male'">Male</button>
-            <button type="button" class="edit-chip-sm" onclick="$('#edit-gender').value='Non-binary'">Non-binary</button>
-            <button type="button" class="edit-chip-sm" onclick="$('#edit-gender').value='Prefer not to say'">Prefer not to say</button>
+          <div class="form-group">
+            <label for="edit-anon-identity-theme">Quick Persona Theme</label>
+            <select id="edit-anon-identity-theme">
+              <option value="__custom">Keep typed alias</option>
+              ${ANON_PERSONA_THEMES.map(theme => `<option value="${esc(theme)}">${esc(theme)}</option>`).join('')}
+            </select>
           </div>
         </div>
 
-        <div class="form-group">
-          <label for="edit-address">Location / Residence</label>
-          <input type="text" id="edit-address" value="${esc(p.address || '')}" placeholder="e.g. Patria Res, Frikkie du Preez, Potch Campus">
-        </div>
-
-        <div class="form-group edit-gps-box">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-            <span style="font-size:12px;font-weight:600;color:var(--text-primary)">Radar GPS Position</span>
-            <button type="button" class="btn-outline btn-sm" onclick="saveCurrentGpsLocation()">📍 Use Current GPS</button>
-          </div>
-          <p id="gps-location-status" style="color:var(--text-secondary);font-size:12px;margin-top:6px">${esc(gpsStatus)}</p>
-          <p style="color:var(--text-tertiary);font-size:11px;margin-top:4px">Your GPS coordinates are saved once for campus radar and distance. You are never continuously tracked.</p>
-        </div>
-      </div>
-
-      <!-- 5. Privacy & Anonymous Chat Card -->
-      <div class="edit-profile-card">
-        <div class="edit-card-header">
-          <div class="edit-card-title">
-            <span class="edit-card-icon">🔒</span>
-            <span>Privacy & Anonymous Chat</span>
-          </div>
-        </div>
-
-        <label class="edit-toggle-row">
-          <div class="edit-toggle-info">
-            <div class="edit-toggle-title">Share location on campus radar</div>
-            <div class="edit-toggle-desc">If disabled, you cannot be seen on the map by other students, and student radar pins will be hidden (campus places and events remain visible).</div>
-          </div>
-          <input type="checkbox" id="edit-location-sharing" class="edit-toggle-checkbox" ${isLocationSharingEnabled(p) ? 'checked' : ''}>
-        </label>
-
-        <label class="edit-toggle-row">
-          <div class="edit-toggle-info">
-            <div class="edit-toggle-title">Auto-fill into study groups</div>
-            <div class="edit-toggle-desc">Allow group hosts to automatically add you to groups for your enrolled modules.</div>
-          </div>
-          <input type="checkbox" id="edit-autofill" class="edit-toggle-checkbox" ${p.allowAutoFill !== false ? 'checked' : ''}>
-        </label>
-
-        <label class="edit-toggle-row">
-          <div class="edit-toggle-info">
-            <div class="edit-toggle-title">Allow anonymous messages</div>
-            <div class="edit-toggle-desc">If disabled, only added friends can start chat conversations with you.</div>
-          </div>
-          <input type="checkbox" id="edit-anon-dm" class="edit-toggle-checkbox" ${allowAnonymousDMsFor(p) ? 'checked' : ''}>
-        </label>
-
-        <div class="form-group" style="margin-top:12px">
-          <label for="edit-anon-custom">Anonymous Identity</label>
-          <input type="text" id="edit-anon-custom" maxlength="32" value="${esc(currentAnonIdentity)}" placeholder="e.g. Campus Ghost #A23">
-        </div>
-
-        <div class="form-group">
-          <label for="edit-anon-identity-theme">Quick Persona Theme</label>
-          <select id="edit-anon-identity-theme">
-            <option value="__custom">Keep typed identity</option>
-            ${ANON_PERSONA_THEMES.map(theme => `<option value="${esc(theme)}">${esc(theme)}</option>`).join('')}
-          </select>
-          <p style="color:var(--text-tertiary);font-size:11px;margin-top:4px">Pick a fun campus persona theme or customize your own alias above.</p>
-        </div>
-      </div>
-
-      <!-- 6. NWU Student Email Verification -->
-      <div class="edit-profile-card">
-        <div class="edit-card-header">
-          <div class="edit-card-title">
-            <span class="edit-card-icon">🛡️</span>
-            <span>NWU Student Verification</span>
-          </div>
-        </div>
-        <div style="font-size:13px;color:var(--text-secondary);margin-bottom:12px;line-height:1.5">
-          <div><strong>Student Email:</strong> ${esc(state.user?.email || p.email || '')}</div>
-          <div style="margin-top:4px">
-            <strong>Email Status:</strong>
-            ${state.user?.emailVerified
+        <div class="edit-profile-card" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+          <div style="font-size:12.5px;color:var(--text-secondary)">
+            <strong style="color:var(--text-primary);display:block">${esc(state.user?.email || p.email || '')}</strong>
+            ${isVerifiedNow
       ? '<span style="color:#10b981;font-weight:600">✓ Verified NWU Student</span>'
-      : '<span style="color:#f59e0b;font-weight:600">⚠️ Unverified</span>'}
+      : '<span style="color:#f59e0b;font-weight:600">⚠️ Unverified Student Email</span>'}
           </div>
-        </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button type="button" class="btn-outline btn-sm" id="edit-resend-verify-btn">
-            ✉️ Resend Verification Email
-          </button>
+          ${!isVerifiedNow ? `<button type="button" class="btn-outline btn-xs" id="edit-resend-verify-btn">✉️ Resend Link</button>` : ''}
         </div>
       </div>
 
-      <!-- 7. Actions Bar -->
+      <!-- Sticky Save Bar -->
       <div class="edit-profile-actions">
-        <button type="button" class="btn-secondary btn-full" onclick="closeModal();openFriendsList('${state.user?.uid || ''}','${esc(p.displayName || '')}')" style="margin-bottom:8px">View Friends</button>
-        <button class="btn-primary btn-full edit-save-btn" id="edit-save">Save Profile Changes</button>
+        <button class="btn-primary btn-full edit-save-btn" id="edit-save">Save Changes</button>
       </div>
     </div>
   `);
@@ -22789,7 +23489,7 @@ function editProfile() {
     }
   });
 
-  // Save handler
+  // Optimistic Instant Save Handler (UI updates in <50ms; Azure upload + Firestore sync run smoothly in background!)
   $('#edit-save').onclick = async () => {
     const name = $('#edit-name').value.trim();
     const bio = $('#edit-bio').value.trim();
@@ -22799,13 +23499,6 @@ function editProfile() {
     const major = ($('#edit-major')?.value || currentMajor || '').trim();
     const year = $('#edit-year')?.value || currentYear || 'Year 1';
     if (!name) return toast('Name required');
-
-    const saveBtn = $('#edit-save');
-    if (saveBtn) {
-      saveBtn.disabled = true;
-      saveBtn.innerHTML = '<span class="inline-spinner" style="width:16px;height:16px;margin-right:8px"></span> Saving...';
-    }
-    toast('Saving profile...');
 
     const allowAutoFill = $('#edit-autofill')?.checked !== false;
     const allowAnonymousMessages = $('#edit-anon-dm')?.checked !== false;
@@ -22823,92 +23516,142 @@ function editProfile() {
       updates.geoSource = 'disabled';
     }
 
-    try {
-      if (isNwuDemoActive()) {
-        if (newPhotoFile) {
-          try { updates.photoURL = URL.createObjectURL(newPhotoFile); } catch (_) { }
-        } else if (removePhotoRequested) {
-          updates.photoURL = '';
-        }
-        Object.assign(state.profile, updates);
-        setupHeader();
-        closeModal();
-        toast('Profile updated (Guest Preview)!');
-        openProfile(state.user.uid);
+    if (isNwuDemoActive()) {
+      if (newPhotoFile) {
+        try { updates.photoURL = URL.createObjectURL(newPhotoFile); } catch (_) { }
+      } else if (removePhotoRequested) {
+        updates.photoURL = '';
+      }
+      Object.assign(state.profile, updates);
+      setupHeader();
+      closeModal();
+      toast('Profile updated (Guest Preview)!');
+      openProfile(state.user.uid);
+      return;
+    }
+
+    if (!navigator.onLine || window.UNIBO_OFFLINE_SDK_FALLBACK) {
+      toast('You are offline — reconnect to save profile changes.');
+      return;
+    }
+
+    const uid = state.user.uid;
+    const prevSnapshot = { ...state.profile };
+    const prevPhotoUrl = String(state.profile?.photoURL || '').trim();
+    const prevBlobName = String(state.profile?.avatarBlobName || '').trim() || extractAzureProfileBlobName(prevPhotoUrl);
+    const pickedFile = newPhotoFile;
+    const wantsRemove = removePhotoRequested && !pickedFile;
+
+    // Compress locally first (~40ms) so invalid images are caught before closing modal
+    let compressedDataUrl = '';
+    if (pickedFile) {
+      const saveBtn = $('#edit-save');
+      if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = 'Preparing photo…'; }
+      try {
+        compressedDataUrl = await compressProfilePictureDataUrl(pickedFile, 360, 0.84);
+      } catch (imgErr) {
+        if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = 'Save Changes'; }
+        toast(imgErr?.message || 'Could not process selected photo.');
         return;
       }
-      const prevPhotoUrl = String(state.profile?.photoURL || '').trim();
-      const prevBlobName = String(state.profile?.avatarBlobName || '').trim() || extractAzureProfileBlobName(prevPhotoUrl);
-      let photoChanged = false;
-      if (newPhotoFile) {
-        const uploaded = await uploadProfilePictureToAzure(newPhotoFile, prevBlobName, prevPhotoUrl);
-        updates.photoURL = uploaded.photoURL;
-        updates.avatarBlobName = uploaded.blobName || '';
-        updates.avatarStorageProvider = 'azure-blob';
-        updates.avatarRef = '';
-        updates.avatarFileId = '';
-        photoChanged = true;
-        // Clean up legacy R2 profile object if replacing an old R2 avatar
-        if (prevPhotoUrl && prevPhotoUrl.startsWith(R2_BASE) && prevPhotoUrl.includes(`/${state.user.uid}/profile/`)) {
-          deleteFromR2(prevPhotoUrl).catch(() => { });
-        }
-      } else if (removePhotoRequested) {
-        if (prevBlobName) {
-          await deleteProfilePictureFromAzure(prevBlobName, prevPhotoUrl).catch(() => { });
-        } else if (prevPhotoUrl && prevPhotoUrl.startsWith(R2_BASE) && prevPhotoUrl.includes(`/${state.user.uid}/profile/`)) {
-          await deleteFromR2(prevPhotoUrl).catch(() => { });
-        }
-        updates.photoURL = '';
-        updates.avatarBlobName = '';
-        updates.avatarStorageProvider = '';
-        updates.avatarRef = '';
-        updates.avatarFileId = '';
-        photoChanged = true;
-      }
-      await db.collection('users').doc(state.user.uid).update(updates);
-      Object.assign(state.profile, updates);
-      cacheAcademicProfile(state.profile);
-      updateCachedUserRecord(state.user.uid, { ...state.profile, ...updates });
-      shadowSyncUserProfile(state.user.uid, { ...state.profile, ...updates });
-      if (photoChanged) {
-        syncProfilePhotoAcrossApp(state.user.uid, updates.photoURL || '').catch(() => { });
-      }
-      if (identityChanged) syncAnonIdentityInConversations(anonIdentity).catch(() => { });
-      if (name !== state.user.displayName || photoChanged) {
-        const authProfileUpdate = {};
-        if (name !== state.user.displayName) authProfileUpdate.displayName = name;
-        if (photoChanged) authProfileUpdate.photoURL = updates.photoURL || '';
-        await state.user.updateProfile(authProfileUpdate).catch(() => { });
-      }
-      if (tempPreviewObjectUrl) {
-        try { URL.revokeObjectURL(tempPreviewObjectUrl); } catch (_) { }
-        tempPreviewObjectUrl = null;
-      }
-      setupHeader();
-      if (state.page === 'chat') { loadDMList().catch(() => { }); }
-      else if (photoChanged && state.page === 'feed') {
-        if (typeof renderFeedPosts === 'function') {
-          try { renderFeedPosts(); } catch (_) { }
-        }
-      }
-      closeModal();
-      toast(removePhotoRequested && !newPhotoFile ? 'Profile photo removed!' : 'Profile updated!');
-      openProfile(state.user.uid);
-    } catch (e) {
-      if (saveBtn) {
-        saveBtn.disabled = false;
-        saveBtn.textContent = 'Save Profile Changes';
-      }
-      const errMsg = String(e?.message || '');
-      if (errMsg.includes('missing-azure-storage-config')) {
-        toast('Profile photo storage is still initializing. Please try again shortly.');
-      } else if (errMsg.includes('invalid-image') || errMsg.includes('too-large') || errMsg.includes('valid image') || errMsg.includes('max 10 MB')) {
-        toast(errMsg.replace(/^[^:]+:\s*/, ''));
-      } else {
-        toast('Failed to save profile — please try again.');
-      }
-      console.error('editProfile save failed:', e);
     }
+
+    // 1. Apply ALL changes optimistically right now (< 50ms) — feels instant!
+    const optimisticPatch = { ...updates };
+    if (compressedDataUrl) optimisticPatch.photoURL = compressedDataUrl;
+    else if (wantsRemove) optimisticPatch.photoURL = '';
+
+    Object.assign(state.profile, optimisticPatch);
+    cacheAcademicProfile(state.profile);
+    saveOfflineProfileSnapshot(state.user, state.profile);
+    updateCachedUserRecord(uid, { ...state.profile });
+    if (compressedDataUrl || wantsRemove) {
+      applyOptimisticOwnAvatar(optimisticPatch.photoURL || '');
+    } else {
+      setupHeader();
+    }
+    if (tempPreviewObjectUrl) {
+      try { URL.revokeObjectURL(tempPreviewObjectUrl); } catch (_) { }
+      tempPreviewObjectUrl = null;
+    }
+
+    closeModal();
+    openProfile(uid);
+    if (compressedDataUrl) {
+      setAvatarUploadingVisualState(true);
+      toast('Profile updated! Syncing photo…');
+    } else {
+      toast(wantsRemove ? 'Profile photo removed!' : 'Profile updated!');
+    }
+
+    // 2. Persist Azure Blob upload/delete + Firestore + Auth in background
+    (async () => {
+      try {
+        const finalUpdates = { ...updates };
+        let photoChanged = false;
+        if (compressedDataUrl) {
+          const uploaded = await uploadProfilePictureToAzure(compressedDataUrl, prevBlobName, prevPhotoUrl);
+          finalUpdates.photoURL = uploaded.photoURL;
+          finalUpdates.avatarBlobName = uploaded.blobName || '';
+          finalUpdates.avatarStorageProvider = 'azure-blob';
+          finalUpdates.avatarRef = '';
+          finalUpdates.avatarFileId = '';
+          photoChanged = true;
+          if (prevPhotoUrl && prevPhotoUrl.startsWith(R2_BASE) && prevPhotoUrl.includes(`/${uid}/profile/`)) {
+            deleteFromR2(prevPhotoUrl).catch(() => { });
+          }
+        } else if (wantsRemove) {
+          if (prevBlobName) {
+            await deleteProfilePictureFromAzure(prevBlobName, prevPhotoUrl).catch(() => { });
+          } else if (prevPhotoUrl && prevPhotoUrl.startsWith(R2_BASE) && prevPhotoUrl.includes(`/${uid}/profile/`)) {
+            await deleteFromR2(prevPhotoUrl).catch(() => { });
+          }
+          if (prevPhotoUrl) evictAvatarFromCache(prevPhotoUrl).catch(() => { });
+          finalUpdates.photoURL = '';
+          finalUpdates.avatarBlobName = '';
+          finalUpdates.avatarStorageProvider = '';
+          finalUpdates.avatarRef = '';
+          finalUpdates.avatarFileId = '';
+          photoChanged = true;
+        }
+
+        await db.collection('users').doc(uid).update(finalUpdates);
+        Object.assign(state.profile, finalUpdates);
+        cacheAcademicProfile(state.profile);
+        saveOfflineProfileSnapshot(state.user, state.profile);
+        updateCachedUserRecord(uid, { ...state.profile });
+        shadowSyncUserProfile(uid, { ...state.profile });
+        if (photoChanged) {
+          applyOptimisticOwnAvatar(finalUpdates.photoURL || '');
+          syncProfilePhotoAcrossApp(uid, finalUpdates.photoURL || '').catch(() => { });
+        }
+        if (identityChanged) syncAnonIdentityInConversations(anonIdentity).catch(() => { });
+        if (name !== state.user.displayName || photoChanged) {
+          const authProfileUpdate = {};
+          if (name !== state.user.displayName) authProfileUpdate.displayName = name;
+          if (photoChanged) authProfileUpdate.photoURL = finalUpdates.photoURL || '';
+          state.user.updateProfile?.(authProfileUpdate).catch(() => { });
+        }
+        if (state.page === 'chat') loadDMList().catch(() => { });
+        if (compressedDataUrl) toast('Profile photo synced ✓');
+      } catch (e) {
+        console.error('Background editProfile sync failed:', e);
+        // Roll back cleanly so UI stays consistent with cloud state
+        Object.assign(state.profile, prevSnapshot);
+        saveOfflineProfileSnapshot(state.user, state.profile);
+        updateCachedUserRecord(uid, { ...state.profile });
+        applyOptimisticOwnAvatar(prevSnapshot.photoURL || '');
+        if ($('#prof-back')?.dataset?.uid === uid) openProfile(uid);
+        const errMsg = String(e?.message || '');
+        if (errMsg.includes('invalid-image') || errMsg.includes('too-large')) {
+          toast(errMsg.replace(/^[^:]+:\s*/, ''));
+        } else {
+          toast('Could not save changes to cloud — reverted. Please retry.');
+        }
+      } finally {
+        if (compressedDataUrl) setAvatarUploadingVisualState(false);
+      }
+    })();
   };
 }
 
@@ -23004,6 +23747,9 @@ function stopVoiceAndSend(ctx = '') {
 }
 
 async function doLogout() {
+  clearOfflineSessionCache();
+  _bootedFromOfflineCache = false;
+  _realtimeListenersStarted = false;
   if (state.user?.uid && _nativePushToken) await removePushTokenForUser(state.user.uid, _nativePushToken).catch(() => { });
   auth.signOut().then(() => window.location.reload());
 }
@@ -24650,16 +25396,29 @@ document.addEventListener('DOMContentLoaded', () => {
   const isWeb = !isNativeApp();
   document.documentElement.classList.toggle('is-web', isWeb);
   document.documentElement.classList.toggle('is-native', !isWeb);
+  hydrateAvatarCacheFromStorage().catch(() => { });
   initPwaExperience();
   initTheme();
+  // Boot straight into cached app shell in <150ms if user was signed in (works even 100% offline!)
+  const bootedInstantly = tryInstantCachedBoot();
   initAuth();
   initNativeShell().catch(() => { });
   setupPullToRefresh();
   window.addEventListener('hashchange', checkLandlordPortalHash);
   setTimeout(checkLandlordPortalHash, 600);
+  window.addEventListener('online', () => {
+    updateOfflineStatusBanner();
+    startLiveSessionServices();
+    toast('Back online ✓');
+  });
+  window.addEventListener('offline', () => {
+    updateOfflineStatusBanner();
+  });
 
-  showBootStatus('Starting Unibo…');
-  ensureBootFallback();
+  if (!bootedInstantly) {
+    showBootStatus('Starting Unibo…');
+    ensureBootFallback();
+  }
   ensureChatPlusMenu($('#chat-plus-menu'), 'dm');
   ensureChatPlusMenu($('#gchat-plus-menu'), 'group');
   $('#chat-msgs')?.addEventListener('pointerdown', closeChatPlusMenus, true);
@@ -26149,6 +26908,8 @@ document.addEventListener('DOMContentLoaded', () => {
     toggleLocationSharing,
     openLandlordPortal, copyLandlordUploadLink, handleLandlordFilesSelected, deleteLandlordExistingPhoto, deleteLandlordPendingPhoto,
     filterLandlordResOptions, selectLandlordResidence, submitLandlordPhotos, checkLandlordPortalHash,
-    openCampus360Viewer, openGeoBuildingDetail, setExplorePlacesBlock, filterExplorePlaces
+    openCampus360Viewer, openGeoBuildingDetail, setExplorePlacesBlock, filterExplorePlaces,
+    openOwnProfilePhotoSheet, triggerQuickAvatarPick, quickRemoveProfilePhotoOptimistic,
+    openOfflineBuildingsQuickModal, switchEditProfileTab
   });
 });
