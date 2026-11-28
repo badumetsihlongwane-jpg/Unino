@@ -828,9 +828,15 @@ async function dispatchNotificationGateway(targetId, data = {}, options = {}) {
               : notifType === 'group' ? 'group'
                 : 'app');
   const from = data.from && typeof data.from === 'object' ? data.from : {};
-  const rawFromPhoto = resolvePublicPhotoUrl(from.photo || '');
-  // Never include base64 data: URIs or long URLs in FCM push payloads (FCM strictly enforces a 4096-byte message limit)
-  const safePushPhoto = (/^https?:\/\//i.test(rawFromPhoto) && !/^data:/i.test(rawFromPhoto) && rawFromPhoto.length <= 360)
+  const isAnonSender = from.uid === 'anonymous' || String(from.name || '').toLowerCase() === 'anonymous';
+  const fallbackSelfPhoto = (!isAnonSender && from.uid && from.uid === state.user?.uid)
+    ? (state.profile?._persistedPhotoURL || state.profile?.photoURL || state.user?.photoURL || '')
+    : '';
+  const rawFromPhoto = isAnonSender
+    ? ''
+    : (resolvePublicPhotoUrl(from.photo || '') || resolvePublicPhotoUrl(fallbackSelfPhoto));
+  // Never include base64 data:/blob: URIs or overly long URLs in FCM push payloads (FCM enforces a 4096-byte message limit)
+  const safePushPhoto = (/^https?:\/\//i.test(rawFromPhoto) && !/^(?:data|blob):/i.test(rawFromPhoto) && rawFromPhoto.length <= 512)
     ? rawFromPhoto
     : '';
   const clampPushStr = (val, max = 80) => {
@@ -845,7 +851,7 @@ async function dispatchNotificationGateway(targetId, data = {}, options = {}) {
     if (v) safeNotifPayload[k] = v;
   });
   const rawMediaUrl = String(notifPayload.mediaUrl || '').trim();
-  if (/^https?:\/\//i.test(rawMediaUrl) && !/^data:/i.test(rawMediaUrl) && rawMediaUrl.length <= 380) {
+  if (/^https?:\/\//i.test(rawMediaUrl) && !/^(?:data|blob):/i.test(rawMediaUrl) && rawMediaUrl.length <= 512) {
     safeNotifPayload.mediaUrl = rawMediaUrl;
   }
   const bridgePayload = {
@@ -3648,7 +3654,15 @@ function isCacheableRemoteAvatar(url) {
   );
 }
 
+// Returns a canonical remote public HTTPS URL (NEVER a local blob:/data: URI) — safe for push payloads, Firestore & sharing.
 function resolvePublicPhotoUrl(raw) {
+  const remote = normalizeAvatarRemoteUrl(raw);
+  if (!remote || /^(?:blob|data):/i.test(remote)) return '';
+  return remote;
+}
+
+// Returns an instant 0ms cached ObjectURL for in-page <img> rendering (or remote/preview URI fallback).
+function resolveDisplayPhotoUrl(raw) {
   const remote = normalizeAvatarRemoteUrl(raw);
   if (!remote) return '';
   if (remote.startsWith('blob:') || remote.startsWith('data:')) return remote;
@@ -3770,7 +3784,7 @@ function warmAvatarCache(urls = []) {
 function avatar(name, photo, cls = 'avatar-sm') {
   const bg = colorFor(name);
   const remote = normalizeAvatarRemoteUrl(photo);
-  const resolved = resolvePublicPhotoUrl(photo);
+  const resolved = resolveDisplayPhotoUrl(photo);
   if (resolved) {
     if (remote && isCacheableRemoteAvatar(remote) && !_avatarObjectUrlMap.has(remote)) {
       warmAvatarCache([remote]);
@@ -4742,9 +4756,19 @@ let _feedVideoLazyObserver = null;
 
 function ensureVideoSource(vid) {
   if (!vid) return;
-  if (vid.dataset.srcLoaded === '1' && vid.src) return;
-  const src = vid.dataset.src || vid.closest('.unino-player')?.dataset.videoSrc;
+  const root = vid.closest('.unino-player');
+  if (vid.dataset.srcLoaded === '1' && vid.src) {
+    if (vid.readyState >= 1 && root) {
+      root.classList.add('ready');
+      root.classList.remove('is-loading');
+      vid.style.visibility = 'visible';
+      root.querySelector('.up-loader')?.classList.remove('active');
+    }
+    return;
+  }
+  const src = vid.dataset.src || root?.dataset.videoSrc;
   if (!src) return;
+  vid.preload = 'metadata';
   vid.dataset.srcLoaded = '1';
   vid.src = src;
   vid.load();
@@ -4755,6 +4779,7 @@ function unloadVideoSource(vid) {
   if (!vid.paused) return;
   vid.pause();
   vid.removeAttribute('src');
+  vid.preload = 'none';
   vid.load();
   vid.dataset.srcLoaded = '0';
 }
@@ -4766,6 +4791,15 @@ function setupFeedVideoLazyLoading() {
   }
   const players = document.querySelectorAll('.unino-player[data-video-src]');
   if (!players.length) return;
+  const vh = window.innerHeight || 800;
+  players.forEach(player => {
+    const vid = player.querySelector('video');
+    if (!vid) return;
+    const rect = player.getBoundingClientRect();
+    if (rect.top < vh + 500 && rect.bottom > -500) {
+      ensureVideoSource(vid);
+    }
+  });
   _feedVideoLazyObserver = new IntersectionObserver((entries) => {
     entries.forEach(entry => {
       const player = entry.target;
@@ -4776,12 +4810,12 @@ function setupFeedVideoLazyLoading() {
       } else {
         const rect = entry.boundingClientRect;
         const dist = Math.min(Math.abs(rect.top), Math.abs(rect.bottom - window.innerHeight));
-        if (dist > 900 && vid.paused) {
+        if (dist > 2400 && vid.paused) {
           unloadVideoSource(vid);
         }
       }
     });
-  }, { rootMargin: '350px 0px' });
+  }, { rootMargin: '500px 0px' });
   players.forEach(p => _feedVideoLazyObserver.observe(p));
 }
 
@@ -5022,11 +5056,18 @@ function initPlayer(id) {
   vid.addEventListener('loadedmetadata', () => {
     durTime.textContent = fmt(vid.duration);
     applyVideoDimensions();
+    markReady();
   });
-  vid.addEventListener('loadeddata', markReady, { once: true });
+  vid.addEventListener('loadeddata', markReady);
   vid.addEventListener('ended', () => { root.classList.remove('playing'); root.classList.add('show-controls'); clearTimeout(controlsTimer); });
   vid.addEventListener('waiting', () => loader.classList.add('active'));
   vid.addEventListener('canplay', markReady);
+  vid.addEventListener('error', () => {
+    root.classList.remove('is-loading');
+    root.classList.add('show-controls');
+    loader.classList.remove('active');
+    vid.dataset.srcLoaded = '0';
+  });
 
   // Controls hover/touch
   root.addEventListener('mousemove', showControls);
@@ -5209,7 +5250,7 @@ function showScreen(id) {
   }
 }
 
-function unsub() { state.unsubs.forEach(fn => fn()); state.unsubs = []; }
+function unsub() { state.unsubs.forEach(fn => fn()); state.unsubs = []; _feedLiveListenerActive = false; }
 
 function cacheCurrentPageView(page) {
   const content = document.getElementById('content');
@@ -5279,15 +5320,22 @@ function ensureBootFallback() {
   if (_bootFallbackTimer) clearTimeout(_bootFallbackTimer);
   const revealSplashQuickTools = () => {
     const quick = document.getElementById('splash-offline-quick');
-    if (quick) quick.style.display = 'flex';
+    // Only show offline quick tools on splash if the user has a logged-in cached session
+    if (quick && (state.user || readOfflineProfileSnapshot())) {
+      quick.style.display = 'flex';
+    }
   };
   if (!navigator.onLine || window.UNIBO_OFFLINE_SDK_FALLBACK) {
     revealSplashQuickTools();
   }
   _bootFallbackTimer = setTimeout(() => {
     if (_bootReady) return;
-    showBootStatus(navigator.onLine ? 'Still connecting… or open campus tools right away:' : 'Offline mode · Open 360° Tour or Buildings anytime:');
-    revealSplashQuickTools();
+    if (state.user || readOfflineProfileSnapshot()) {
+      showBootStatus(navigator.onLine ? 'Still connecting… or open your campus tools:' : 'Offline mode · Timetable, 360° Tour & Buildings ready:');
+      revealSplashQuickTools();
+    } else {
+      showBootStatus(navigator.onLine ? 'Still connecting to Unibo…' : 'You appear to be offline. Reconnect to sign in.');
+    }
   }, 1800);
 }
 
@@ -5360,8 +5408,13 @@ function clearOfflineSessionCache() {
   try {
     localStorage.removeItem(OFFLINE_SESSION_KEY);
     localStorage.removeItem(OFFLINE_FEED_KEY);
+    localStorage.removeItem(CURATED_TIMETABLE_KEY);
   } catch (_) { }
 }
+
+const OFFLINE_FEED_SCHEMA_VERSION = 2;
+let _showingCachedFeed = false;
+let _feedLiveListenerActive = false;
 
 function saveCachedFeedSnapshot(posts = []) {
   if (!Array.isArray(posts) || !posts.length || state.user?.isDemo) return;
@@ -5370,27 +5423,33 @@ function saveCachedFeedSnapshot(posts = []) {
       id: p.id,
       authorId: p.authorId || '',
       authorName: p.authorName || 'Student',
-      authorPhoto: p.authorPhoto || null,
+      authorPhoto: resolvePublicPhotoUrl(p.authorPhoto || '') || null,
       authorUni: p.authorUni || '',
+      campus: p.campus || '',
       content: p.content || '',
       imageURL: p.imageURL || null,
       imageURLs: Array.isArray(p.imageURLs) ? p.imageURLs.slice(0, 4) : [],
+      videoURL: p.videoURL || null,
       mediaType: p.mediaType || null,
+      poll: p.poll || null,
+      repostOf: p.repostOf || null,
+      locationPing: p.locationPing || null,
       isAnonymous: !!p.isAnonymous,
       visibility: p.visibility || 'public',
       moduleTags: Array.isArray(p.moduleTags) ? p.moduleTags.slice(0, 6) : [],
       likes: Array.isArray(p.likes) ? p.likes.slice(0, 40) : [],
+      reactions: p.reactions || null,
       commentsCount: p.commentsCount || 0,
       createdAt: p.createdAt?.seconds ? { seconds: p.createdAt.seconds } : (p.createdAt || null)
     }));
-    localStorage.setItem(OFFLINE_FEED_KEY, JSON.stringify({ v: 1, savedAt: Date.now(), posts: compact }));
+    localStorage.setItem(OFFLINE_FEED_KEY, JSON.stringify({ v: OFFLINE_FEED_SCHEMA_VERSION, savedAt: Date.now(), posts: compact }));
   } catch (_) { }
 }
 
 function readCachedFeedSnapshot() {
   try {
     const parsed = JSON.parse(localStorage.getItem(OFFLINE_FEED_KEY) || 'null');
-    if (parsed && parsed.v === 1 && Array.isArray(parsed.posts)) return parsed.posts;
+    if (parsed && parsed.v === OFFLINE_FEED_SCHEMA_VERSION && Array.isArray(parsed.posts)) return parsed.posts;
   } catch (_) { }
   return [];
 }
@@ -5398,27 +5457,37 @@ function readCachedFeedSnapshot() {
 function updateOfflineStatusBanner() {
   const existing = document.getElementById('offline-status-banner');
   const isOffline = !navigator.onLine || !!window.UNIBO_OFFLINE_SDK_FALLBACK;
-  if (!isOffline) {
+  // Only show offline tools banner when the user is logged in
+  if (!isOffline || !state.user) {
     if (existing) existing.remove();
     return;
   }
-  if (existing) return;
+  const sched = getStudentScheduleSnapshot();
+  const nextSummary = sched?.nextSlot
+    ? `Next: ${esc(sched.nextSlot.module)} ${esc(sched.nextSlot.start)}`
+    : 'Timetable, 360° Tour & Buildings ready';
+  const html = `
+    <div class="offline-status-copy">
+      <span class="offline-dot"></span>
+      <span><strong>Offline</strong> · ${nextSummary}</span>
+    </div>
+    <div class="offline-status-actions">
+      <button type="button" class="offline-quick-chip" onclick="openTimetableModal(state.user?.uid)">📅 Timetable</button>
+      <button type="button" class="offline-quick-chip" onclick="openCampus360Viewer()">🌐 360° Tour</button>
+      <button type="button" class="offline-quick-chip" onclick="openOfflineBuildingsQuickModal()">🏛️ Buildings</button>
+    </div>
+  `;
+  if (existing) {
+    existing.innerHTML = html;
+    return;
+  }
   const appEl = document.getElementById('app');
   const hdr = document.getElementById('hdr');
   if (!appEl || !hdr) return;
   const bar = document.createElement('div');
   bar.id = 'offline-status-banner';
   bar.className = 'offline-status-banner';
-  bar.innerHTML = `
-    <div class="offline-status-copy">
-      <span class="offline-dot"></span>
-      <span><strong>Offline</strong> · 360° Tour, Buildings &amp; cached data ready</span>
-    </div>
-    <div class="offline-status-actions">
-      <button type="button" class="offline-quick-chip" onclick="openCampus360Viewer()">360° Tour</button>
-      <button type="button" class="offline-quick-chip" onclick="openOfflineBuildingsQuickModal()">Buildings</button>
-    </div>
-  `;
+  bar.innerHTML = html;
   hdr.insertAdjacentElement('afterend', bar);
 }
 
@@ -5822,18 +5891,80 @@ if (typeof window !== 'undefined') {
 }
 
 // ══════════════════════════════════════════════════
-//  NWU TIMETABLE & WEEKLY LECTURE SCHEDULE
+//  NWU TIMETABLE & WEEKLY LECTURE SCHEDULE (Curated Per-User Offline Cache)
 // ══════════════════════════════════════════════════
+const CURATED_TIMETABLE_KEY = 'unibo_curated_timetable_v1';
 let _nwuWeeklyTimetable = null;
 let _loadingWeeklyTimetablePromise = null;
 
-async function loadWeeklyTimetable() {
+function getCuratedUserTimetableCache(profile = state.profile) {
+  const uid = state.user?.uid || profile?.id || '';
+  if (!uid) return null;
+  try {
+    const parsed = JSON.parse(localStorage.getItem(CURATED_TIMETABLE_KEY) || 'null');
+    if (!parsed || parsed.v !== 1 || parsed.uid !== uid || !parsed.entries || typeof parsed.entries !== 'object') {
+      return null;
+    }
+    const enrolled = normalizeModules(profile?.modules || []);
+    const cachedMods = new Set(Array.isArray(parsed.modules) ? parsed.modules : []);
+    // Ensure every currently enrolled module is represented in the curated cache
+    const allCovered = enrolled.every(m => cachedMods.has(m));
+    if (!allCovered) return null;
+    return parsed.entries;
+  } catch (_) {
+    return null;
+  }
+}
+
+function saveCuratedUserTimetable(profile = state.profile, fullTimetable = _nwuWeeklyTimetable) {
+  const uid = state.user?.uid || profile?.id || '';
+  if (!uid || !fullTimetable || typeof fullTimetable !== 'object' || !Object.keys(fullTimetable).length) return null;
+  const enrolled = normalizeModules(profile?.modules || []);
+  const customMods = (getStoredTimetableCustomizations(profile).customSlots || [])
+    .map(cs => String(cs.module || '').trim().toUpperCase())
+    .filter(Boolean);
+  const keys = Array.from(new Set([...enrolled, ...customMods]));
+  const entries = {};
+  keys.forEach(mod => {
+    if (Array.isArray(fullTimetable[mod])) entries[mod] = fullTimetable[mod];
+  });
+  try {
+    localStorage.setItem(CURATED_TIMETABLE_KEY, JSON.stringify({
+      v: 1,
+      uid,
+      savedAt: Date.now(),
+      modules: keys,
+      entries
+    }));
+  } catch (_) { }
+  return entries;
+}
+
+function getInstantUserTimetable(profile = state.profile) {
   if (_nwuWeeklyTimetable && Object.keys(_nwuWeeklyTimetable).length) return _nwuWeeklyTimetable;
+  const curated = getCuratedUserTimetableCache(profile);
+  if (curated) return curated;
+  return null;
+}
+
+async function loadWeeklyTimetable({ curatedOnly = false } = {}) {
+  if (_nwuWeeklyTimetable && Object.keys(_nwuWeeklyTimetable).length) return _nwuWeeklyTimetable;
+  if (curatedOnly) {
+    const curated = getCuratedUserTimetableCache(state.profile);
+    if (curated) {
+      // Warm full timetable in background for module search without blocking UI
+      if (!_loadingWeeklyTimetablePromise) {
+        setTimeout(() => { loadWeeklyTimetable({ curatedOnly: false }).catch(() => { }); }, 800);
+      }
+      return curated;
+    }
+  }
   if (_loadingWeeklyTimetablePromise) return _loadingWeeklyTimetablePromise;
   try {
     const cached = JSON.parse(localStorage.getItem('unino-weekly-timetable') || 'null');
     if (cached && typeof cached === 'object' && Object.keys(cached).length) {
       _nwuWeeklyTimetable = cached;
+      if (state.profile) saveCuratedUserTimetable(state.profile, _nwuWeeklyTimetable);
       return _nwuWeeklyTimetable;
     }
   } catch (error) {
@@ -5851,6 +5982,7 @@ async function loadWeeklyTimetable() {
         const res = await fetch(p);
         if (res.ok) {
           _nwuWeeklyTimetable = await res.json();
+          if (state.profile) saveCuratedUserTimetable(state.profile, _nwuWeeklyTimetable);
           try {
             localStorage.setItem('unino-weekly-timetable', JSON.stringify(_nwuWeeklyTimetable));
           } catch (error) {
@@ -5860,9 +5992,11 @@ async function loadWeeklyTimetable() {
         }
       } catch (_) { }
     }
-    _nwuWeeklyTimetable = {};
+    _nwuWeeklyTimetable = getCuratedUserTimetableCache(state.profile) || {};
     return _nwuWeeklyTimetable;
-  })();
+  })().finally(() => {
+    _loadingWeeklyTimetablePromise = null;
+  });
   return _loadingWeeklyTimetablePromise;
 }
 
@@ -6884,7 +7018,7 @@ function initAuth() {
           renderUnverifiedPreviewBanner();
           updateOfflineStatusBanner();
           startLiveSessionServices();
-          if (state.page === 'feed' && !state.unsubs.length) {
+          if (state.page === 'feed' && !_feedLiveListenerActive) {
             renderFeed();
           }
         }
@@ -6931,7 +7065,7 @@ function initAuth() {
       _nativeDmNotificationPrimed = false;
       _nativeGeneralNotificationPrimed = false;
       _nativeGeneralNotifIds.clear();
-      state.user = null; state.profile = null; unsub(); showScreen('auth-screen'); markBootReady('Welcome back');
+      state.user = null; state.profile = null; unsub(); updateOfflineStatusBanner(); showScreen('auth-screen'); markBootReady('Welcome back');
     }
   });
 
@@ -7435,13 +7569,15 @@ function uiIcon(name, size = 15) {
 let _scheduleSnapshotWarming = false;
 function getStudentScheduleSnapshot() {
   const mods = normalizeModules(state.profile?.modules || []);
-  if (!_nwuWeeklyTimetable || !Object.keys(_nwuWeeklyTimetable).length) {
+  const timetableSource = getInstantUserTimetable(state.profile);
+  if (!timetableSource || (!Object.keys(timetableSource).length && mods.length)) {
     if (!_scheduleSnapshotWarming && typeof loadWeeklyTimetable === 'function') {
       _scheduleSnapshotWarming = true;
-      loadWeeklyTimetable().then(() => {
+      loadWeeklyTimetable({ curatedOnly: true }).then(() => {
         _scheduleSnapshotWarming = false;
         renderCampusPulseSidebar();
         updateFeedScheduleDockLabel();
+        updateOfflineStatusBanner();
       }).catch(() => { _scheduleSnapshotWarming = false; });
     }
     return {
@@ -7467,7 +7603,7 @@ function getStudentScheduleSnapshot() {
 
   let daySlots = [];
   try {
-    const res = getEffectiveUserSlots(state.profile, _nwuWeeklyTimetable, targetDay, 'ALL', '');
+    const res = getEffectiveUserSlots(state.profile, timetableSource, targetDay, 'ALL', '');
     daySlots = res.activeSlots || [];
   } catch (_) { daySlots = []; }
 
@@ -7679,7 +7815,7 @@ function setupHeader() {
   const el = $('#hdr-avatar');
   if (!el || !state.profile) return;
   const p = state.profile;
-  const hdrPhoto = resolvePublicPhotoUrl(p.photoURL);
+  const hdrPhoto = resolveDisplayPhotoUrl(p.photoURL);
   if (hdrPhoto) { el.innerHTML = `<img src="${hdrPhoto}" alt="" onerror="this.remove();this.parentElement.style.background='${colorFor(p.displayName)}';this.parentElement.insertAdjacentText('afterbegin','${initials(p.displayName)}')"><span class="header-presence-dot ${state.status === 'online' ? 'is-online' : ''}"></span>`; el.style.background = 'transparent'; }
   else { el.innerHTML = `${initials(p.displayName)}<span class="header-presence-dot ${state.status === 'online' ? 'is-online' : ''}"></span>`; el.style.background = colorFor(p.displayName); }
   el.classList.add('has-presence');
@@ -7739,7 +7875,7 @@ function openHeaderProfileMenu() {
   const locEnabled = isLocationSharingEnabled(state.profile);
   const anonEnabled = allowAnonymousDMsFor(state.profile);
   const isDemo = isNwuDemoActive();
-  const menuPhoto = resolvePublicPhotoUrl(state.profile.photoURL);
+  const menuPhoto = resolveDisplayPhotoUrl(state.profile.photoURL);
   menu.innerHTML = `
     <div class="header-profile-summary">
       <div class="header-profile-menu-avatar">${menuPhoto ? `<img src="${menuPhoto}" alt="" onerror="this.remove();this.parentElement.insertAdjacentText('afterbegin','${initials(state.profile.displayName)}')">` : initials(state.profile.displayName)}<span class="header-presence-dot ${isOnline ? 'is-online' : ''}"></span></div>
@@ -8511,6 +8647,9 @@ function cacheAcademicProfile(profile = state.profile) {
   } catch (error) {
     console.warn('Could not save offline academic profile:', error);
   }
+  if (_nwuWeeklyTimetable && Object.keys(_nwuWeeklyTimetable).length) {
+    saveCuratedUserTimetable(profile, _nwuWeeklyTimetable);
+  }
 }
 
 function readCachedAcademicProfile(uid = state.user?.uid) {
@@ -9070,17 +9209,33 @@ function renderFeed() {
   // While booting from cached offline session (before Firebase auth resolves) or offline,
   // avoid firing an unauthenticated Firestore listener; show cached posts or offline campus tools immediately.
   if (state.user?.isCachedOfflineStub || !navigator.onLine || window.UNIBO_OFFLINE_SDK_FALLBACK) {
+    _showingCachedFeed = true;
+    _feedLiveListenerActive = false;
     if (Array.isArray(state.posts) && state.posts.length) {
       renderFeedResults(state.posts);
     } else if (!navigator.onLine || window.UNIBO_OFFLINE_SDK_FALLBACK) {
       const feedHost = document.getElementById('feed-posts');
       if (feedHost) {
+        const offlineSched = getStudentScheduleSnapshot();
+        const todayPreviewHtml = offlineSched.todaySlots.length
+          ? `<div class="offline-tt-preview">
+              <div class="offline-tt-preview-head"><strong>${esc(offlineSched.dayLabel)} · Your Curated Classes</strong><span>${offlineSched.todaySlots.length} session${offlineSched.todaySlots.length === 1 ? '' : 's'}</span></div>
+              ${offlineSched.todaySlots.slice(0, 4).map(slot => `
+                <button type="button" class="offline-tt-row" onclick="openTimetableModal(state.user?.uid, '${escJs(slot.module)}')">
+                  <strong>${esc(slot.start)} – ${esc(slot.end)}</strong>
+                  <span>${esc(slot.module)}</span>
+                  <small>${esc(slot.venue || 'Venue TBA')}</small>
+                </button>`).join('')}
+            </div>`
+          : '';
         feedHost.innerHTML = `
-          <div class="empty-state" style="padding:28px 16px">
+          <div class="empty-state" style="padding:24px 16px">
             <h3>You're offline</h3>
-            <p style="margin-bottom:14px">360° Campus Tour, Block A Buildings, Residences &amp; your Timetable still work offline.</p>
-            <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
-              <button type="button" class="btn-primary btn-sm" onclick="openCampus360Viewer()">🌐 360° Tour</button>
+            <p style="margin-bottom:14px">Your curated Timetable, 360° Campus Tour, Block A Buildings &amp; Residences are ready offline.</p>
+            ${todayPreviewHtml}
+            <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-top:12px">
+              <button type="button" class="btn-primary btn-sm" onclick="openTimetableModal(state.user?.uid)">📅 My Timetable</button>
+              <button type="button" class="btn-outline btn-sm" onclick="openCampus360Viewer()">🌐 360° Tour</button>
               <button type="button" class="btn-outline btn-sm" onclick="openOfflineBuildingsQuickModal()">🏛️ Block A Buildings</button>
               <button type="button" class="btn-outline btn-sm" onclick="openResidencesView()">🏠 Residences</button>
             </div>
@@ -9090,6 +9245,7 @@ function renderFeed() {
     return;
   }
 
+  _feedLiveListenerActive = true;
   // Real-time posts
   const u = db.collection('posts').orderBy('createdAt', 'desc').limit(80)
     .onSnapshot(async snap => {
@@ -9143,9 +9299,11 @@ function renderFeed() {
 
       const prevIds = previousPosts.map(post => post.id).join(',');
       const nextIds = scored.map(post => post.id).join(',');
-      // ── Diff-based update: only re-render fully when post list changes ──
-      const idsUnchanged = prevIds === nextIds;
-      const onlyModifications = snap.docChanges().every(ch => ch.type === 'modified');
+      // ── Diff-based update: only re-render fully when post list changes (always re-render when replacing cached snapshot!) ──
+      const wasCachedFeed = _showingCachedFeed;
+      _showingCachedFeed = false;
+      const idsUnchanged = !wasCachedFeed && prevIds === nextIds;
+      const onlyModifications = !wasCachedFeed && snap.docChanges().every(ch => ch.type === 'modified');
 
       state.posts = scored;
       saveCachedFeedSnapshot(scored);
@@ -13371,24 +13529,68 @@ const CAMPUS_360_SCENES = [
   { id: 'north_eastern_high', name: 'High Campus', previewFile: 'north_eastern_high_preview.webp', hdFile: 'north_eastern_high_hd.webp', lat: -25.82500, lng: 25.61220, alt: 55, defaultYaw: 0, defaultPitch: -18 }
 ];
 
+const DEFAULT_CAMPUS_360_SCENES = {"north_east_aerial":{"pins":{"A12":{"subtitle":"Block A · NWU Mahikeng","lng":25.61025366991801,"yaw":108,"lat":-25.824366049028857,"hidden":false,"pitch":-7.8,"label":"A12"},"B7":{"hidden":true},"A9":{"label":"A9","lat":-25.825401549209296,"yaw":72.6,"lng":25.610114663837628,"pitch":-11.5,"hidden":false,"subtitle":"Block A · NWU Mahikeng"},"B2":{"hidden":true},"custom_bossmike":{"lat":-25.8253,"yaw":44.2,"pitch":-34.6,"lng":25.6114,"label":"BossMike","subtitle":"NWU Mahikeng Landmark","hidden":false},"D2-Courts":{"hidden":true},"A5":{"hidden":false,"subtitle":"Central Academic & Library Core · Block A","pitch":-7,"lat":-25.82676035877144,"yaw":14,"lng":25.60989676293747,"label":"A5"},"E4":{"hidden":true},"C2":{"hidden":true},"A10":{"subtitle":"Block A · NWU Mahikeng","lng":25.61012533006787,"pitch":-12.9,"yaw":43.7,"lat":-25.825913731360888,"hidden":false,"label":"A10"},"B3":{"hidden":true},"E5":{"hidden":true},"A2":{"hidden":true},"custom_a18":{"pitch":-7,"label":"A18","subtitle":"NWU Mahikeng Landmark","hidden":false,"lng":25.6114,"yaw":147.2,"lat":-25.8253},"B4":{"hidden":true},"A8":{"lng":25.61087387910094,"label":"A8","subtitle":"Block A · NWU Mahikeng","yaw":105.9,"lat":-25.825390000321498,"hidden":false,"pitch":-16.9},"A11":{"hidden":true},"E3":{"hidden":true},"C3":{"hidden":true},"A4":{"subtitle":"Block A · NWU Mahikeng","pitch":-5.5,"hidden":false,"lng":25.609403729634046,"label":"A4","lat":-25.824338895140105,"yaw":86.2},"E6":{"pitch":-9.3,"subtitle":"East Residences & Precinct · Block E","label":"E6","lat":-25.827058362408323,"yaw":293.3,"hidden":false,"lng":25.611910669809586},"E1":{"hidden":true},"B1":{"hidden":true},"E2":{"hidden":true},"A7":{"lng":25.610853141327624,"lat":-25.826440636861165,"yaw":1.1,"subtitle":"Block A · NWU Mahikeng","hidden":false,"pitch":-19.2,"label":"A7"},"custom_a17":{"label":"A17","subtitle":"NWU Mahikeng Landmark","lat":-25.8253,"yaw":157.6,"lng":25.6114,"pitch":-12.9,"hidden":false},"D3":{"hidden":true},"A3":{"hidden":false,"pitch":-5.8,"lng":25.608886468380412,"lat":-25.82584584149864,"yaw":43,"label":"A3","subtitle":"Block A · NWU Mahikeng"},"B6":{"hidden":true},"A14":{"pitch":-8.7,"hidden":false,"label":"A14","subtitle":"Block A · NWU Mahikeng","lng":25.610755383985115,"yaw":335.2,"lat":-25.827420181126435},"B5":{"hidden":true},"C1":{"hidden":true},"D1-Pool":{"hidden":true},"A1":{"hidden":true},"A6":{"pitch":-2.9,"subtitle":"Central Academic & Library Core · Block A","hidden":false,"lng":25.60944072589728,"label":"A6","yaw":356.2,"lat":-25.827861416370386}},"showAutoGeo":true,"northOffset":0},"north_west_aerial":{"showAutoGeo":true,"northOffset":0,"pins":{"A1":{"lng":25.608638497432242,"yaw":96.8,"lat":-25.827081262849706,"label":"A1","hidden":false,"pitch":-3.9,"subtitle":"Administration & Main Core · Block A"},"C1":{"hidden":true},"B5":{"hidden":true},"A12":{"label":"A12","subtitle":"Block A · NWU Mahikeng","pitch":-6.6,"lng":25.61025366991801,"yaw":221.7,"lat":-25.824366049028857,"hidden":false},"A6":{"hidden":true},"A7":{"lat":-25.826440636861165,"yaw":6.7,"lng":25.610853141327624,"pitch":-18.6,"label":"A7","hidden":false,"subtitle":"Block A · NWU Mahikeng"},"E2":{"hidden":true},"B1":{"hidden":true},"E1":{"hidden":true},"E6":{"hidden":true},"A3":{"pitch":-9.5,"subtitle":"Block A · NWU Mahikeng","hidden":false,"label":"A3","lng":25.608886468380412,"yaw":127.8,"lat":-25.82584584149864},"B6":{"hidden":true},"D3":{"hidden":true},"custom_bossmike":{"subtitle":"NWU Mahikeng Landmark","label":"BossMike","pitch":-30.6,"hidden":false,"lat":-25.8254,"yaw":300,"lng":25.6066},"C3":{"hidden":true},"E3":{"hidden":true},"A8":{"pitch":-15.4,"lng":25.61087387910094,"label":"A8","yaw":251.6,"lat":-25.825390000321498,"hidden":false,"subtitle":"Block A · NWU Mahikeng"},"A4":{"subtitle":"Block A · NWU Mahikeng","hidden":false,"label":"A4","yaw":193.6,"lat":-25.824338895140105,"pitch":-5.9,"lng":25.609403729634046},"A2":{"lng":25.608234366222852,"yaw":115.6,"lat":-25.826546852907324,"label":"A2","subtitle":"Block A · NWU Mahikeng","hidden":false,"pitch":-5.4},"E5":{"hidden":true},"B4":{"hidden":true},"A10":{"hidden":false,"subtitle":"Block A · NWU Mahikeng","pitch":-47.6,"lng":25.61012533006787,"label":"A10","yaw":141.2,"lat":-25.825913731360888},"custom_a18":{"label":"A18","lng":25.6066,"pitch":-4.2,"hidden":false,"lat":-25.8254,"yaw":255.7,"subtitle":"NWU Mahikeng Landmark"},"D2-Courts":{"hidden":true},"C2":{"hidden":true},"B3":{"hidden":true},"B2":{"hidden":true},"E4":{"hidden":true},"A5":{"yaw":76.6,"lat":-25.82676035877144,"lng":25.60989676293747,"pitch":-7.4,"subtitle":"Central Academic & Library Core · Block A","label":"A5","hidden":false},"A11":{"hidden":true},"custom_a17":{"subtitle":"NWU Mahikeng Landmark","pitch":-8,"hidden":false,"lng":25.6066,"label":"A17","lat":-25.8254,"yaw":273.6},"A9":{"pitch":-21.8,"hidden":false,"subtitle":"Block A · NWU Mahikeng","lng":25.610114663837628,"label":"A9","lat":-25.825401549209296,"yaw":195.2},"B7":{"hidden":true},"D1-Pool":{"hidden":true},"A14":{"hidden":false,"pitch":-9.6,"subtitle":"Block A · NWU Mahikeng","yaw":37.2,"lat":-25.827420181126435,"lng":25.610755383985115,"label":"A14"}}},"main_gate":{"northOffset":0,"showAutoGeo":true,"pins":{"C1":{"hidden":true},"B5":{"hidden":true},"A1":{"yaw":14.7,"lat":-25.827081262849706,"hidden":false,"lng":25.608638497432242,"label":"A1","subtitle":"Administration & Main Core · Block A","pitch":2.7},"A6":{"hidden":true},"B1":{"hidden":true},"E1":{"hidden":true},"E6":{"hidden":true},"A7":{"hidden":true},"E2":{"hidden":true},"A11":{"hidden":true},"B6":{"hidden":true},"A3":{"hidden":true},"D3":{"hidden":true},"E3":{"hidden":true},"A8":{"hidden":true},"C3":{"hidden":true},"A4":{"hidden":true},"E5":{"hidden":true},"A2":{"hidden":true},"A14":{"hidden":true},"B4":{"hidden":true},"C2":{"hidden":true},"A12":{"hidden":true},"B3":{"hidden":true},"B2":{"hidden":true},"A5":{"hidden":true},"E4":{"hidden":true},"B7":{"hidden":true},"A9":{"hidden":true},"D1-Pool":{"hidden":true},"D2-Courts":{"hidden":true},"A10":{"hidden":true}}},"library_aerial":{"pins":{"custom_bossmike":{"pitch":-11.4,"hidden":false,"label":"BossMike","lng":25.61005,"subtitle":"NWU Mahikeng Landmark","lat":-25.82665,"yaw":291.2},"C1":{"hidden":true},"B5":{"hidden":true},"A1":{"hidden":true},"A12":{"hidden":false,"subtitle":"Block A · NWU Mahikeng","pitch":-1.3,"lng":25.61025366991801,"yaw":218.1,"lat":-25.824366049028857,"label":"A12"},"A6":{"hidden":true},"B1":{"hidden":true},"E1":{"hidden":true},"E6":{"hidden":true},"A7":{"lng":25.610853141327624,"yaw":346.7,"lat":-25.826440636861165,"pitch":-11.3,"label":"A7","subtitle":"Block A · NWU Mahikeng","hidden":false},"E2":{"hidden":true},"A3":{"subtitle":"Block A · NWU Mahikeng","label":"A3","pitch":-4.6,"hidden":false,"lng":25.608886468380412,"lat":-25.82584584149864,"yaw":127.5},"B6":{"hidden":true},"D3":{"hidden":true},"E3":{"hidden":true},"A8":{"pitch":-4.3,"label":"A8","lng":25.61087387910094,"yaw":246.7,"lat":-25.825390000321498,"subtitle":"Block A · NWU Mahikeng","hidden":false},"C3":{"hidden":true},"A4":{"subtitle":"Block A · NWU Mahikeng","yaw":190.6,"lat":-25.824338895140105,"lng":25.609403729634046,"pitch":0,"hidden":false,"label":"A4"},"D1-Pool":{"hidden":true},"E5":{"hidden":true},"A2":{"hidden":true},"A10":{"subtitle":"Block A · NWU Mahikeng","pitch":-19,"label":"A10","lat":-25.825913731360888,"yaw":157.5,"lng":25.61012533006787,"hidden":false},"B4":{"hidden":true},"C2":{"hidden":true},"B3":{"hidden":true},"B2":{"hidden":true},"A11":{"hidden":true},"E4":{"hidden":true},"A5":{"lng":25.60989676293747,"label":"A5","yaw":70.6,"lat":-25.82676035877144,"pitch":0.4,"subtitle":"Central Academic & Library Core · Block A","hidden":false},"B7":{"hidden":true},"A9":{"subtitle":"Block A · NWU Mahikeng","lng":25.610114663837628,"hidden":false,"pitch":-7.2,"lat":-25.825401549209296,"yaw":193.1,"label":"A9"},"A14":{"hidden":true},"D2-Courts":{"hidden":true}},"showAutoGeo":true,"northOffset":0},"north_eastern_overview":{"pins":{"custom_a18":{"hidden":false,"yaw":41.1,"lat":-25.8261,"lng":25.613,"subtitle":"NWU Mahikeng Landmark","pitch":-49.9,"label":"A18"},"custom_bossmike":{"label":"BossMike","pitch":-23.4,"subtitle":"NWU Mahikeng Landmark","yaw":5.8,"lat":-25.8261,"lng":25.613,"hidden":false},"B2":{"hidden":true},"A5":{"subtitle":"Central Academic & Library Core · Block A","pitch":-14.1,"hidden":false,"label":"A5","yaw":7.6,"lat":-25.82676035877144,"lng":25.60989676293747},"E4":{"hidden":true},"A14":{"hidden":false,"yaw":351.7,"subtitle":"Block A · NWU Mahikeng","lat":-25.827420181126435,"lng":25.610755383985115,"label":"A14","pitch":-14.8},"C2":{"hidden":true},"D2-Courts":{"hidden":true},"B3":{"hidden":true},"D1-Pool":{"hidden":true},"custom_a17":{"hidden":false,"pitch":-39.8,"yaw":8.7,"lat":-25.8261,"lng":25.613,"subtitle":"NWU Mahikeng Landmark","label":"A17"},"B7":{"hidden":true},"A9":{"pitch":-20.8,"label":"A9","lng":25.610114663837628,"yaw":21.1,"lat":-25.825401549209296,"subtitle":"Block A · NWU Mahikeng","hidden":false},"B1":{"hidden":true},"A7":{"subtitle":"Block A · NWU Mahikeng","hidden":false,"pitch":-18.4,"lng":25.610853141327624,"lat":-25.826440636861165,"yaw":357.3,"label":"A7"},"A3":{"subtitle":"Block A · NWU Mahikeng","label":"A3","yaw":23.6,"lat":-25.82584584149864,"lng":25.608886468380412,"hidden":false,"pitch":-16.1},"B6":{"hidden":true},"D3":{"hidden":true},"C1":{"hidden":true},"A10":{"lng":25.61012533006787,"label":"A10","yaw":13.7,"lat":-25.825913731360888,"hidden":false,"pitch":-19.1,"subtitle":"Block A · NWU Mahikeng"},"B5":{"hidden":true},"A1":{"lat":-25.827081262849706,"yaw":13.4,"pitch":-11.4,"lng":25.608638497432242,"label":"A1","hidden":false,"subtitle":"Administration & Main Core · Block A"},"A6":{"pitch":-11.3,"lat":-25.827861416370386,"yaw":2.2,"label":"A6","subtitle":"Central Academic & Library Core · Block A","lng":25.60944072589728,"hidden":false},"A12":{"lng":25.61025366991801,"yaw":45,"lat":-25.824366049028857,"hidden":false,"pitch":-26.1,"label":"A12","subtitle":"Block A · NWU Mahikeng"},"A2":{"hidden":true},"B4":{"hidden":true},"A8":{"lat":-25.825390000321498,"yaw":19.8,"pitch":-29.3,"lng":25.61087387910094,"label":"A8","hidden":false,"subtitle":"Block A · NWU Mahikeng"},"C3":{"hidden":true},"A4":{"hidden":false,"pitch":-19,"lng":25.609403729634046,"yaw":49.6,"lat":-25.824338895140105,"subtitle":"Block A · NWU Mahikeng","label":"A4"}},"showAutoGeo":true,"northOffset":269}};
+
 let _campus360ConfigCache = null;
 
-async function loadCampus360Config(force = false) {
-  if (_campus360ConfigCache && !force) return _campus360ConfigCache;
+function mergeCampus360Scenes(baseScenes = {}, overlayScenes = {}) {
+  const out = {};
+  const keys = new Set([
+    ...Object.keys(baseScenes && typeof baseScenes === 'object' ? baseScenes : {}),
+    ...Object.keys(overlayScenes && typeof overlayScenes === 'object' ? overlayScenes : {})
+  ]);
+  keys.forEach(sid => {
+    const base = baseScenes?.[sid] && typeof baseScenes[sid] === 'object' ? baseScenes[sid] : null;
+    const ov = overlayScenes?.[sid] && typeof overlayScenes[sid] === 'object' ? overlayScenes[sid] : null;
+    const basePins = (base?.pins && typeof base.pins === 'object') ? base.pins : {};
+    const ovPins = (ov?.pins && typeof ov.pins === 'object') ? ov.pins : {};
+    const hasOvPins = Object.keys(ovPins).length > 0;
+    const mergedPins = hasOvPins ? { ...basePins, ...ovPins } : { ...basePins };
+    out[sid] = {
+      northOffset: Number.isFinite(Number(ov?.northOffset))
+        ? Number(ov.northOffset)
+        : (Number.isFinite(Number(base?.northOffset)) ? Number(base.northOffset) : 0),
+      showAutoGeo: typeof ov?.showAutoGeo === 'boolean'
+        ? ov.showAutoGeo
+        : (typeof base?.showAutoGeo === 'boolean' ? base.showAutoGeo : true),
+      pins: mergedPins
+    };
+  });
+  return out;
+}
+
+function getBaselineCampus360Config() {
   let localCfg = {};
   try {
     localCfg = JSON.parse(localStorage.getItem('unibo_campus360_config') || '{}') || {};
   } catch (_) { localCfg = {}; }
+  const merged = mergeCampus360Scenes(
+    DEFAULT_CAMPUS_360_SCENES,
+    _campus360ConfigCache?.scenes || localCfg.scenes || {}
+  );
+  return { scenes: merged, updatedAt: _campus360ConfigCache?.updatedAt || localCfg.updatedAt || null };
+}
+
+async function loadCampus360Config(force = false) {
+  if (_campus360ConfigCache && Object.keys(_campus360ConfigCache.scenes || {}).length && !force) {
+    return _campus360ConfigCache;
+  }
+  const baseline = getBaselineCampus360Config();
   try {
-    const doc = await db.collection('stats').doc('campus360_config').get();
-    if (doc.exists) {
-      const data = doc.data() || {};
-      _campus360ConfigCache = { scenes: data.scenes || {}, updatedAt: data.updatedAt || null };
-      try { localStorage.setItem('unibo_campus360_config', JSON.stringify(_campus360ConfigCache)); } catch (_) { }
-      return _campus360ConfigCache;
+    if (navigator.onLine && !window.UNIBO_OFFLINE_SDK_FALLBACK && typeof db !== 'undefined' && db?.collection) {
+      const doc = await db.collection('stats').doc('campus360_config').get();
+      if (doc.exists) {
+        const data = doc.data() || {};
+        if (data.scenes && typeof data.scenes === 'object' && Object.keys(data.scenes).length) {
+          const mergedScenes = mergeCampus360Scenes(DEFAULT_CAMPUS_360_SCENES, data.scenes);
+          _campus360ConfigCache = { scenes: mergedScenes, updatedAt: data.updatedAt || null };
+          try { localStorage.setItem('unibo_campus360_config', JSON.stringify(_campus360ConfigCache)); } catch (_) { }
+          return _campus360ConfigCache;
+        }
+      }
     }
   } catch (_) { }
-  _campus360ConfigCache = { scenes: localCfg.scenes || {} };
+  _campus360ConfigCache = baseline;
   return _campus360ConfigCache;
 }
 
@@ -13592,10 +13794,9 @@ function screenTo360YawPitch(normX, normY, camYawDeg, camPitchDeg, fovDeg, width
 async function openCampus360Viewer(encodedFocus = '', options = {}) {
   const focusName = decodeURIComponent(String(encodedFocus || '')).trim();
   const places = _cachedExploreGeoPlaces.length ? _cachedExploreGeoPlaces : await getMahikengGeoPlaces();
-  // Instant local config so the 360° panorama loads immediately without blocking on Firestore
-  let localCfg = {};
-  try { localCfg = JSON.parse(localStorage.getItem('unibo_campus360_config') || '{}') || {}; } catch (_) { localCfg = {}; }
-  const cfg = _campus360ConfigCache || { scenes: localCfg.scenes || {} };
+  // Synchronous calibrated baseline (embedded verified pins + local cache) so labels are accurate on frame 1
+  // in every browser, even when offline or when Tracking Prevention blocks localStorage.
+  const cfg = getBaselineCampus360Config();
   if (!cfg.scenes || typeof cfg.scenes !== 'object') cfg.scenes = {};
 
   let activeSceneId = options.sceneId && CAMPUS_360_SCENES.some(s => s.id === options.sceneId)
@@ -13943,6 +14144,10 @@ async function openCampus360Viewer(encodedFocus = '', options = {}) {
         setHdBadge('hd');
       }
       renderFrame();
+      // Re-render on next animation frame after modal layout settles so aspect ratio & pin projection match pixel-for-pixel
+      requestAnimationFrame(() => {
+        if (document.body.contains(stage)) renderFrame();
+      });
     };
 
     const loadImageFromUrls = (urls, idx = 0, onOk, onFail) => {
@@ -14122,15 +14327,24 @@ async function openCampus360Viewer(encodedFocus = '', options = {}) {
   document.getElementById('campus-360-zoom-in')?.addEventListener('click', () => applyZoomFov(fov - 10));
   document.getElementById('campus-360-zoom-out')?.addEventListener('click', () => applyZoomFov(fov + 10));
 
-  // Keep canvas crisp on phone rotation / window resize (auto-detaches when modal closes)
+  // Keep canvas & 3D pins pixel-locked on modal open animation, phone rotation, or browser resize
+  let stageResizeObserver = null;
   const onViewportResize = () => {
     if (!document.body.contains(stage)) {
       window.removeEventListener('resize', onViewportResize);
+      if (stageResizeObserver) {
+        try { stageResizeObserver.disconnect(); } catch (_) { }
+        stageResizeObserver = null;
+      }
       return;
     }
     renderFrame();
   };
   window.addEventListener('resize', onViewportResize);
+  if (typeof ResizeObserver !== 'undefined') {
+    stageResizeObserver = new ResizeObserver(() => onViewportResize());
+    stageResizeObserver.observe(stage);
+  }
 
   // Wire Admin Controller UI
   const adminToggle = document.getElementById('campus-360-admin-toggle');
@@ -14255,10 +14469,10 @@ async function openCampus360Viewer(encodedFocus = '', options = {}) {
   }
 
   loadScene(activeSceneId, focusName);
-  // Sync latest Firestore admin pins in background without delaying image load
+  // Sync latest Firestore admin pins in background without overriding calibrated baseline with empty data
   loadCampus360Config(true).then(remote => {
-    if (remote?.scenes && document.getElementById('campus-360-stage')) {
-      cfg.scenes = { ...(cfg.scenes || {}), ...(remote.scenes || {}) };
+    if (remote?.scenes && Object.keys(remote.scenes).length && document.getElementById('campus-360-stage')) {
+      cfg.scenes = mergeCampus360Scenes(cfg.scenes || {}, remote.scenes);
       syncAdminControls();
       renderFrame();
       renderFooter();
@@ -14821,11 +15035,11 @@ function destroyRadarMapInstance() {
 
 function createMapLibreMarkerHTML(kind = 'user', options = {}) {
   if (kind === 'me') {
-    const mePhoto = resolvePublicPhotoUrl(state.profile.photoURL);
+    const mePhoto = resolveDisplayPhotoUrl(state.profile.photoURL);
     return `<div class="map-user-pin map-me-pin">${mePhoto ? `<img src="${mePhoto}">` : `<span>${initials(state.profile.displayName)}</span>`}</div>`;
   }
   if (kind === 'user') {
-    const uPhoto = resolvePublicPhotoUrl(options.photoURL);
+    const uPhoto = resolveDisplayPhotoUrl(options.photoURL);
     return `<div class="map-user-pin ${options.cls || ''}">${uPhoto ? `<img src="${uPhoto}">` : `<span>${initials(options.label || 'User')}</span>`}</div>`;
   }
   if (kind === 'cluster') return `<div class="map-user-cluster">${Number(options.count || 0)}</div>`;
@@ -15063,7 +15277,7 @@ function renderRadarDots(users, radius, type) {
     const x = Math.cos(angle) * radius;
     const y = Math.sin(angle) * radius;
     const bg = colorFor(u.displayName);
-    const dotPhoto = resolvePublicPhotoUrl(u.photoURL);
+    const dotPhoto = resolveDisplayPhotoUrl(u.photoURL);
     return `<div class="radar-dot ${type}" style="transform:translate(${x}px,${y}px);background:${bg}" onclick="showUserPreview('${u.id}')" title="${esc(u.displayName)}">
       ${dotPhoto ? `<img src="${dotPhoto}" alt="">` : initials(u.displayName)}
     </div>`;
@@ -16555,7 +16769,7 @@ function initLeafletMap(eventsByLoc) {
     } catch (_) { }
   });
 
-  const myMapPhoto = resolvePublicPhotoUrl(state.profile.photoURL);
+  const myMapPhoto = resolveDisplayPhotoUrl(state.profile.photoURL);
   const myIcon = L.divIcon({
     className: 'leaflet-user-pin',
     html: `<div class="map-user-pin map-me-pin">${myMapPhoto ? `<img src="${myMapPhoto}">` : `<span>${initials(state.profile.displayName)}</span>`}</div>`,
@@ -16585,7 +16799,7 @@ function initLeafletMap(eventsByLoc) {
   allExploreUsers.forEach(u => {
     const coords = getUserCoords(u);
     if (!coords) return;
-    const uMapPhoto = resolvePublicPhotoUrl(u.photoURL);
+    const uMapPhoto = resolveDisplayPhotoUrl(u.photoURL);
     const userIcon = L.divIcon({
       className: 'leaflet-user-pin',
       html: `<div class="map-user-pin">${uMapPhoto ? `<img src="${uMapPhoto}">` : `<span>${initials(u.displayName)}</span>`}</div>`,
@@ -19535,16 +19749,33 @@ async function openTimetableModal(uid = state.user?.uid, initialModule = '') {
     return;
   }
   const targetUser = state.profile || {};
-  let timetableUploads = [];
-  try {
-    timetableUploads = await loadTimetableData();
-  } catch (error) {
-    console.error('Could not load published timetables:', error);
-  }
-  const examRows = flattenExamRows(timetableUploads);
-
   const enrolledModules = normalizeModules(targetUser.modules || []);
-  const allTimetable = await loadWeeklyTimetable();
+
+  // Instant 0ms curated user timetable + cached exam rows (never block opening modal on Firestore!)
+  let timetableUploads = getCachedTimetableUploads(targetUser);
+  let examRows = flattenExamRows(timetableUploads);
+  let allTimetable = getInstantUserTimetable(targetUser) || await loadWeeklyTimetable({ curatedOnly: true });
+  let fullTimetableLoaded = !!(_nwuWeeklyTimetable && Object.keys(_nwuWeeklyTimetable).length);
+  if (enrolledModules.length && !fullTimetableLoaded && enrolledModules.some(m => !allTimetable[m])) {
+    allTimetable = await loadWeeklyTimetable({ curatedOnly: false });
+    fullTimetableLoaded = !!(_nwuWeeklyTimetable && Object.keys(_nwuWeeklyTimetable).length);
+  }
+  if (fullTimetableLoaded && state.profile) {
+    saveCuratedUserTimetable(state.profile, _nwuWeeklyTimetable);
+  }
+
+  // Refresh published exam timetables in the background without blocking schedule display
+  if (navigator.onLine && !window.UNIBO_OFFLINE_SDK_FALLBACK && !state.user?.isCachedOfflineStub) {
+    loadTimetableData().then(freshUploads => {
+      if (!Array.isArray(freshUploads)) return;
+      timetableUploads = freshUploads;
+      examRows = flattenExamRows(freshUploads);
+      const examBtn = document.getElementById('tt-view-exams-btn');
+      if (examBtn) {
+        examBtn.innerHTML = `${uiIcon('calendar', 12)} Exams${examRows.length ? ` (${examRows.length})` : ''}`;
+      }
+    }).catch(() => { });
+  }
 
   const currentWeekDays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
   const todayIndex = new Date().getDay();
@@ -20425,6 +20656,25 @@ async function openTimetableModal(uid = state.user?.uid, initialModule = '') {
     const searchInput = modal.querySelector('#tt-search-input');
     searchInput?.addEventListener('input', e => {
       currentSearchQuery = e.target.value;
+      if (currentSearchQuery.trim() && !fullTimetableLoaded) {
+        loadWeeklyTimetable({ curatedOnly: false }).then(full => {
+          if (full && Object.keys(full).length) {
+            allTimetable = full;
+            fullTimetableLoaded = true;
+            if (document.getElementById('tt-search-input')) {
+              const prevVal = currentSearchQuery;
+              modal.innerHTML = buildModalHtml();
+              wireEvents();
+              const refreshed = modal.querySelector('#tt-search-input');
+              if (refreshed) {
+                refreshed.value = prevVal;
+                refreshed.focus();
+                refreshed.setSelectionRange(prevVal.length, prevVal.length);
+              }
+            }
+          }
+        }).catch(() => { });
+      }
       modal.innerHTML = buildModalHtml();
       wireEvents();
       const newInp = modal.querySelector('#tt-search-input');
@@ -20802,11 +21052,16 @@ function loadNotifications() {
                   ? `closeNotifDropdown();openProfile('${n.from.uid}');markNotifRead('${n.id}')`
                   : `closeNotifDropdown();markNotifRead('${n.id}')`;
       const from = n.from || { name: isTimetable ? 'Class Reminder' : (n.title || 'Unibo'), photo: null };
-      const fromName = isTimetable ? (n.from?.name || 'Class Reminder') : (from.name || n.title || 'Unibo');
+      const isAnonNotif = from.uid === 'anonymous' || String(from.name || '').toLowerCase() === 'anonymous';
+      const resolvedNotifSender = (!isTimetable && !isAnonNotif && from.uid)
+        ? getResolvedUserIdentity(from.uid, from.name || n.title || 'Unibo', from.photo || null)
+        : null;
+      const fromName = isTimetable ? (n.from?.name || 'Class Reminder') : (resolvedNotifSender?.name || from.name || n.title || 'Unibo');
+      const fromPhoto = isTimetable || isAnonNotif ? null : (resolvedNotifSender?.photo || from.photo || null);
       const bodyText = n.text || n.body || '';
       const avatarHtml = isTimetable
         ? `<div class="avatar-sm" style="display:flex;align-items:center;justify-content:center;background:var(--brand-tint-soft);color:var(--brand-tint)">${uiIcon('clock', 16)}</div>`
-        : avatar(fromName, from.photo, 'avatar-sm');
+        : (isAnonNotif ? `<div class="avatar-sm anon-avatar">👻</div>` : avatar(fromName, fromPhoto, 'avatar-sm'));
       return `
        <div class="notif-item ${n.read ? '' : 'unread'}" data-nid="${n.id}" onclick="${clickAction}">
          <div class="notif-avatar-wrap">
@@ -20857,11 +21112,15 @@ async function markAllBellNotifsRead() {
 async function addNotification(targetId, type, text, payload, { anonymous = false, docId = null, fromOverride = null } = {}) {
   if (targetId === state.user.uid) return;
   try {
+    const ownPublicPhoto = resolvePublicPhotoUrl(state.profile?._persistedPhotoURL || state.profile?.photoURL || state.user?.photoURL || '') || null;
     const from = fromOverride || {
       uid: anonymous ? 'anonymous' : state.user.uid,
       name: anonymous ? 'Anonymous' : state.profile.displayName,
-      photo: anonymous ? null : (state.profile.photoURL || null)
+      photo: anonymous ? null : ownPublicPhoto
     };
+    if (from && !anonymous && from.photo && /^(?:blob|data):/i.test(String(from.photo))) {
+      from.photo = (from.uid === state.user.uid ? ownPublicPhoto : null);
+    }
     const data = {
       type, text, payload, read: false, createdAt: FieldVal.serverTimestamp(),
       from
@@ -22074,7 +22333,7 @@ function applyOptimisticOwnAvatar(displayUrl = '') {
   const profBackUid = $('#prof-back')?.dataset?.uid;
   const profAv = document.querySelector('#prof-body .profile-avatar-large');
   if (profBackUid === uid && profAv) {
-    const clean = resolvePublicPhotoUrl(displayUrl);
+    const clean = resolveDisplayPhotoUrl(displayUrl);
     const name = state.profile.displayName || 'You';
     profAv.innerHTML = clean
       ? `<img src="${clean}" alt="" onerror="this.remove();this.parentElement.textContent='${initials(name)}'">`
@@ -22089,7 +22348,7 @@ function openOwnProfilePhotoSheet() {
     return;
   }
   const p = state.profile;
-  const resolved = resolvePublicPhotoUrl(p.photoURL);
+  const resolved = resolveDisplayPhotoUrl(p.photoURL);
   const name = p.displayName || 'You';
   openModal(`
     <div class="modal-header">
@@ -22164,6 +22423,7 @@ async function quickUpdateProfilePhotoOptimistic(file) {
   }
 
   // 1. Instant optimistic UI update (~40ms) — user never waits on Azure cold start!
+  state.profile._persistedPhotoURL = resolvePublicPhotoUrl(prevPhotoUrl);
   closeModal();
   applyOptimisticOwnAvatar(compressedDataUrl);
   setAvatarUploadingVisualState(true);
@@ -22182,6 +22442,7 @@ async function quickUpdateProfilePhotoOptimistic(file) {
       };
       await db.collection('users').doc(uid).update(updates);
       Object.assign(state.profile, updates);
+      state.profile._persistedPhotoURL = uploaded.photoURL;
       saveOfflineProfileSnapshot(state.user, state.profile);
       updateCachedUserRecord(uid, { ...state.profile, ...updates });
       shadowSyncUserProfile(uid, { ...state.profile, ...updates });
@@ -22281,7 +22542,7 @@ async function openProfile(uid) {
     const modules = user.modules || [];
     const myModulesSet = new Set(normalizeModules(state.profile?.modules || []));
     const showFriendCount = user.showFriendsCount !== false && isMe;
-    const resolvedProfilePhoto = resolvePublicPhotoUrl(user.photoURL);
+    const resolvedProfilePhoto = resolveDisplayPhotoUrl(user.photoURL);
     const avatarClickAttr = isMe
       ? `onclick="openOwnProfilePhotoSheet()"`
       : (resolvedProfilePhoto ? `onclick="viewImage('${escJs(resolvedProfilePhoto)}')"` : '');
@@ -22985,7 +23246,7 @@ function editProfile(initialTab = 'profile') {
   const gpsStatus = getUserCoords(p)
     ? `Saved (${Number(p.geoLat).toFixed(4)}, ${Number(p.geoLng).toFixed(4)})`
     : 'Not set';
-  const resolvedEditPhoto = resolvePublicPhotoUrl(p.photoURL);
+  const resolvedEditPhoto = resolveDisplayPhotoUrl(p.photoURL);
   const isVerifiedNow = !!(state.user?.emailVerified || p.manualVerified || _isAdmin);
 
   loadCoursesCatalogue().then(() => {
