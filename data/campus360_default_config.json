@@ -1,0 +1,838 @@
+{
+  "scenes": {
+    "north_east_aerial": {
+      "pins": {
+        "A12": {
+          "subtitle": "Block A · NWU Mahikeng",
+          "lng": 25.61025366991801,
+          "yaw": 108,
+          "lat": -25.824366049028857,
+          "hidden": false,
+          "pitch": -7.8,
+          "label": "A12"
+        },
+        "B7": {
+          "hidden": true
+        },
+        "A9": {
+          "label": "A9",
+          "lat": -25.825401549209296,
+          "yaw": 72.6,
+          "lng": 25.610114663837628,
+          "pitch": -11.5,
+          "hidden": false,
+          "subtitle": "Block A · NWU Mahikeng"
+        },
+        "B2": {
+          "hidden": true
+        },
+        "custom_bossmike": {
+          "lat": -25.8253,
+          "yaw": 44.2,
+          "pitch": -34.6,
+          "lng": 25.6114,
+          "label": "BossMike",
+          "subtitle": "NWU Mahikeng Landmark",
+          "hidden": false
+        },
+        "D2-Courts": {
+          "hidden": true
+        },
+        "A5": {
+          "hidden": false,
+          "subtitle": "Central Academic & Library Core · Block A",
+          "pitch": -7,
+          "lat": -25.82676035877144,
+          "yaw": 14,
+          "lng": 25.60989676293747,
+          "label": "A5"
+        },
+        "E4": {
+          "hidden": true
+        },
+        "C2": {
+          "hidden": true
+        },
+        "A10": {
+          "subtitle": "Block A · NWU Mahikeng",
+          "lng": 25.61012533006787,
+          "pitch": -12.9,
+          "yaw": 43.7,
+          "lat": -25.825913731360888,
+          "hidden": false,
+          "label": "A10"
+        },
+        "B3": {
+          "hidden": true
+        },
+        "E5": {
+          "hidden": true
+        },
+        "A2": {
+          "hidden": true
+        },
+        "custom_a18": {
+          "pitch": -7,
+          "label": "A18",
+          "subtitle": "NWU Mahikeng Landmark",
+          "hidden": false,
+          "lng": 25.6114,
+          "yaw": 147.2,
+          "lat": -25.8253
+        },
+        "B4": {
+          "hidden": true
+        },
+        "A8": {
+          "lng": 25.61087387910094,
+          "label": "A8",
+          "subtitle": "Block A · NWU Mahikeng",
+          "yaw": 105.9,
+          "lat": -25.825390000321498,
+          "hidden": false,
+          "pitch": -16.9
+        },
+        "A11": {
+          "hidden": true
+        },
+        "E3": {
+          "hidden": true
+        },
+        "C3": {
+          "hidden": true
+        },
+        "A4": {
+          "subtitle": "Block A · NWU Mahikeng",
+          "pitch": -5.5,
+          "hidden": false,
+          "lng": 25.609403729634046,
+          "label": "A4",
+          "lat": -25.824338895140105,
+          "yaw": 86.2
+        },
+        "E6": {
+          "pitch": -9.3,
+          "subtitle": "East Residences & Precinct · Block E",
+          "label": "E6",
+          "lat": -25.827058362408323,
+          "yaw": 293.3,
+          "hidden": false,
+          "lng": 25.611910669809586
+        },
+        "E1": {
+          "hidden": true
+        },
+        "B1": {
+          "hidden": true
+        },
+        "E2": {
+          "hidden": true
+        },
+        "A7": {
+          "lng": 25.610853141327624,
+          "lat": -25.826440636861165,
+          "yaw": 1.1,
+          "subtitle": "Block A · NWU Mahikeng",
+          "hidden": false,
+          "pitch": -19.2,
+          "label": "A7"
+        },
+        "custom_a17": {
+          "label": "A17",
+          "subtitle": "NWU Mahikeng Landmark",
+          "lat": -25.8253,
+          "yaw": 157.6,
+          "lng": 25.6114,
+          "pitch": -12.9,
+          "hidden": false
+        },
+        "D3": {
+          "hidden": true
+        },
+        "A3": {
+          "hidden": false,
+          "pitch": -5.8,
+          "lng": 25.608886468380412,
+          "lat": -25.82584584149864,
+          "yaw": 43,
+          "label": "A3",
+          "subtitle": "Block A · NWU Mahikeng"
+        },
+        "B6": {
+          "hidden": true
+        },
+        "A14": {
+          "pitch": -8.7,
+          "hidden": false,
+          "label": "A14",
+          "subtitle": "Block A · NWU Mahikeng",
+          "lng": 25.610755383985115,
+          "yaw": 335.2,
+          "lat": -25.827420181126435
+        },
+        "B5": {
+          "hidden": true
+        },
+        "C1": {
+          "hidden": true
+        },
+        "D1-Pool": {
+          "hidden": true
+        },
+        "A1": {
+          "hidden": true
+        },
+        "A6": {
+          "pitch": -2.9,
+          "subtitle": "Central Academic & Library Core · Block A",
+          "hidden": false,
+          "lng": 25.60944072589728,
+          "label": "A6",
+          "yaw": 356.2,
+          "lat": -25.827861416370386
+        }
+      },
+      "showAutoGeo": true,
+      "northOffset": 0
+    },
+    "north_west_aerial": {
+      "showAutoGeo": true,
+      "northOffset": 0,
+      "pins": {
+        "A1": {
+          "lng": 25.608638497432242,
+          "yaw": 96.8,
+          "lat": -25.827081262849706,
+          "label": "A1",
+          "hidden": false,
+          "pitch": -3.9,
+          "subtitle": "Administration & Main Core · Block A"
+        },
+        "C1": {
+          "hidden": true
+        },
+        "B5": {
+          "hidden": true
+        },
+        "A12": {
+          "label": "A12",
+          "subtitle": "Block A · NWU Mahikeng",
+          "pitch": -6.6,
+          "lng": 25.61025366991801,
+          "yaw": 221.7,
+          "lat": -25.824366049028857,
+          "hidden": false
+        },
+        "A6": {
+          "hidden": true
+        },
+        "A7": {
+          "lat": -25.826440636861165,
+          "yaw": 6.7,
+          "lng": 25.610853141327624,
+          "pitch": -18.6,
+          "label": "A7",
+          "hidden": false,
+          "subtitle": "Block A · NWU Mahikeng"
+        },
+        "E2": {
+          "hidden": true
+        },
+        "B1": {
+          "hidden": true
+        },
+        "E1": {
+          "hidden": true
+        },
+        "E6": {
+          "hidden": true
+        },
+        "A3": {
+          "pitch": -9.5,
+          "subtitle": "Block A · NWU Mahikeng",
+          "hidden": false,
+          "label": "A3",
+          "lng": 25.608886468380412,
+          "yaw": 127.8,
+          "lat": -25.82584584149864
+        },
+        "B6": {
+          "hidden": true
+        },
+        "D3": {
+          "hidden": true
+        },
+        "custom_bossmike": {
+          "subtitle": "NWU Mahikeng Landmark",
+          "label": "BossMike",
+          "pitch": -30.6,
+          "hidden": false,
+          "lat": -25.8254,
+          "yaw": 300,
+          "lng": 25.6066
+        },
+        "C3": {
+          "hidden": true
+        },
+        "E3": {
+          "hidden": true
+        },
+        "A8": {
+          "pitch": -15.4,
+          "lng": 25.61087387910094,
+          "label": "A8",
+          "yaw": 251.6,
+          "lat": -25.825390000321498,
+          "hidden": false,
+          "subtitle": "Block A · NWU Mahikeng"
+        },
+        "A4": {
+          "subtitle": "Block A · NWU Mahikeng",
+          "hidden": false,
+          "label": "A4",
+          "yaw": 193.6,
+          "lat": -25.824338895140105,
+          "pitch": -5.9,
+          "lng": 25.609403729634046
+        },
+        "A2": {
+          "lng": 25.608234366222852,
+          "yaw": 115.6,
+          "lat": -25.826546852907324,
+          "label": "A2",
+          "subtitle": "Block A · NWU Mahikeng",
+          "hidden": false,
+          "pitch": -5.4
+        },
+        "E5": {
+          "hidden": true
+        },
+        "B4": {
+          "hidden": true
+        },
+        "A10": {
+          "hidden": false,
+          "subtitle": "Block A · NWU Mahikeng",
+          "pitch": -47.6,
+          "lng": 25.61012533006787,
+          "label": "A10",
+          "yaw": 141.2,
+          "lat": -25.825913731360888
+        },
+        "custom_a18": {
+          "label": "A18",
+          "lng": 25.6066,
+          "pitch": -4.2,
+          "hidden": false,
+          "lat": -25.8254,
+          "yaw": 255.7,
+          "subtitle": "NWU Mahikeng Landmark"
+        },
+        "D2-Courts": {
+          "hidden": true
+        },
+        "C2": {
+          "hidden": true
+        },
+        "B3": {
+          "hidden": true
+        },
+        "B2": {
+          "hidden": true
+        },
+        "E4": {
+          "hidden": true
+        },
+        "A5": {
+          "yaw": 76.6,
+          "lat": -25.82676035877144,
+          "lng": 25.60989676293747,
+          "pitch": -7.4,
+          "subtitle": "Central Academic & Library Core · Block A",
+          "label": "A5",
+          "hidden": false
+        },
+        "A11": {
+          "hidden": true
+        },
+        "custom_a17": {
+          "subtitle": "NWU Mahikeng Landmark",
+          "pitch": -8,
+          "hidden": false,
+          "lng": 25.6066,
+          "label": "A17",
+          "lat": -25.8254,
+          "yaw": 273.6
+        },
+        "A9": {
+          "pitch": -21.8,
+          "hidden": false,
+          "subtitle": "Block A · NWU Mahikeng",
+          "lng": 25.610114663837628,
+          "label": "A9",
+          "lat": -25.825401549209296,
+          "yaw": 195.2
+        },
+        "B7": {
+          "hidden": true
+        },
+        "D1-Pool": {
+          "hidden": true
+        },
+        "A14": {
+          "hidden": false,
+          "pitch": -9.6,
+          "subtitle": "Block A · NWU Mahikeng",
+          "yaw": 37.2,
+          "lat": -25.827420181126435,
+          "lng": 25.610755383985115,
+          "label": "A14"
+        }
+      }
+    },
+    "main_gate": {
+      "northOffset": 0,
+      "showAutoGeo": true,
+      "pins": {
+        "C1": {
+          "hidden": true
+        },
+        "B5": {
+          "hidden": true
+        },
+        "A1": {
+          "yaw": 14.7,
+          "lat": -25.827081262849706,
+          "hidden": false,
+          "lng": 25.608638497432242,
+          "label": "A1",
+          "subtitle": "Administration & Main Core · Block A",
+          "pitch": 2.7
+        },
+        "A6": {
+          "hidden": true
+        },
+        "B1": {
+          "hidden": true
+        },
+        "E1": {
+          "hidden": true
+        },
+        "E6": {
+          "hidden": true
+        },
+        "A7": {
+          "hidden": true
+        },
+        "E2": {
+          "hidden": true
+        },
+        "A11": {
+          "hidden": true
+        },
+        "B6": {
+          "hidden": true
+        },
+        "A3": {
+          "hidden": true
+        },
+        "D3": {
+          "hidden": true
+        },
+        "E3": {
+          "hidden": true
+        },
+        "A8": {
+          "hidden": true
+        },
+        "C3": {
+          "hidden": true
+        },
+        "A4": {
+          "hidden": true
+        },
+        "E5": {
+          "hidden": true
+        },
+        "A2": {
+          "hidden": true
+        },
+        "A14": {
+          "hidden": true
+        },
+        "B4": {
+          "hidden": true
+        },
+        "C2": {
+          "hidden": true
+        },
+        "A12": {
+          "hidden": true
+        },
+        "B3": {
+          "hidden": true
+        },
+        "B2": {
+          "hidden": true
+        },
+        "A5": {
+          "hidden": true
+        },
+        "E4": {
+          "hidden": true
+        },
+        "B7": {
+          "hidden": true
+        },
+        "A9": {
+          "hidden": true
+        },
+        "D1-Pool": {
+          "hidden": true
+        },
+        "D2-Courts": {
+          "hidden": true
+        },
+        "A10": {
+          "hidden": true
+        }
+      }
+    },
+    "library_aerial": {
+      "pins": {
+        "custom_bossmike": {
+          "pitch": -11.4,
+          "hidden": false,
+          "label": "BossMike",
+          "lng": 25.61005,
+          "subtitle": "NWU Mahikeng Landmark",
+          "lat": -25.82665,
+          "yaw": 291.2
+        },
+        "C1": {
+          "hidden": true
+        },
+        "B5": {
+          "hidden": true
+        },
+        "A1": {
+          "hidden": true
+        },
+        "A12": {
+          "hidden": false,
+          "subtitle": "Block A · NWU Mahikeng",
+          "pitch": -1.3,
+          "lng": 25.61025366991801,
+          "yaw": 218.1,
+          "lat": -25.824366049028857,
+          "label": "A12"
+        },
+        "A6": {
+          "hidden": true
+        },
+        "B1": {
+          "hidden": true
+        },
+        "E1": {
+          "hidden": true
+        },
+        "E6": {
+          "hidden": true
+        },
+        "A7": {
+          "lng": 25.610853141327624,
+          "yaw": 346.7,
+          "lat": -25.826440636861165,
+          "pitch": -11.3,
+          "label": "A7",
+          "subtitle": "Block A · NWU Mahikeng",
+          "hidden": false
+        },
+        "E2": {
+          "hidden": true
+        },
+        "A3": {
+          "subtitle": "Block A · NWU Mahikeng",
+          "label": "A3",
+          "pitch": -4.6,
+          "hidden": false,
+          "lng": 25.608886468380412,
+          "lat": -25.82584584149864,
+          "yaw": 127.5
+        },
+        "B6": {
+          "hidden": true
+        },
+        "D3": {
+          "hidden": true
+        },
+        "E3": {
+          "hidden": true
+        },
+        "A8": {
+          "pitch": -4.3,
+          "label": "A8",
+          "lng": 25.61087387910094,
+          "yaw": 246.7,
+          "lat": -25.825390000321498,
+          "subtitle": "Block A · NWU Mahikeng",
+          "hidden": false
+        },
+        "C3": {
+          "hidden": true
+        },
+        "A4": {
+          "subtitle": "Block A · NWU Mahikeng",
+          "yaw": 190.6,
+          "lat": -25.824338895140105,
+          "lng": 25.609403729634046,
+          "pitch": 0,
+          "hidden": false,
+          "label": "A4"
+        },
+        "D1-Pool": {
+          "hidden": true
+        },
+        "E5": {
+          "hidden": true
+        },
+        "A2": {
+          "hidden": true
+        },
+        "A10": {
+          "subtitle": "Block A · NWU Mahikeng",
+          "pitch": -19,
+          "label": "A10",
+          "lat": -25.825913731360888,
+          "yaw": 157.5,
+          "lng": 25.61012533006787,
+          "hidden": false
+        },
+        "B4": {
+          "hidden": true
+        },
+        "C2": {
+          "hidden": true
+        },
+        "B3": {
+          "hidden": true
+        },
+        "B2": {
+          "hidden": true
+        },
+        "A11": {
+          "hidden": true
+        },
+        "E4": {
+          "hidden": true
+        },
+        "A5": {
+          "lng": 25.60989676293747,
+          "label": "A5",
+          "yaw": 70.6,
+          "lat": -25.82676035877144,
+          "pitch": 0.4,
+          "subtitle": "Central Academic & Library Core · Block A",
+          "hidden": false
+        },
+        "B7": {
+          "hidden": true
+        },
+        "A9": {
+          "subtitle": "Block A · NWU Mahikeng",
+          "lng": 25.610114663837628,
+          "hidden": false,
+          "pitch": -7.2,
+          "lat": -25.825401549209296,
+          "yaw": 193.1,
+          "label": "A9"
+        },
+        "A14": {
+          "hidden": true
+        },
+        "D2-Courts": {
+          "hidden": true
+        }
+      },
+      "showAutoGeo": true,
+      "northOffset": 0
+    },
+    "north_eastern_overview": {
+      "pins": {
+        "custom_a18": {
+          "hidden": false,
+          "yaw": 41.1,
+          "lat": -25.8261,
+          "lng": 25.613,
+          "subtitle": "NWU Mahikeng Landmark",
+          "pitch": -49.9,
+          "label": "A18"
+        },
+        "custom_bossmike": {
+          "label": "BossMike",
+          "pitch": -23.4,
+          "subtitle": "NWU Mahikeng Landmark",
+          "yaw": 5.8,
+          "lat": -25.8261,
+          "lng": 25.613,
+          "hidden": false
+        },
+        "B2": {
+          "hidden": true
+        },
+        "A5": {
+          "subtitle": "Central Academic & Library Core · Block A",
+          "pitch": -14.1,
+          "hidden": false,
+          "label": "A5",
+          "yaw": 7.6,
+          "lat": -25.82676035877144,
+          "lng": 25.60989676293747
+        },
+        "E4": {
+          "hidden": true
+        },
+        "A14": {
+          "hidden": false,
+          "yaw": 351.7,
+          "subtitle": "Block A · NWU Mahikeng",
+          "lat": -25.827420181126435,
+          "lng": 25.610755383985115,
+          "label": "A14",
+          "pitch": -14.8
+        },
+        "C2": {
+          "hidden": true
+        },
+        "D2-Courts": {
+          "hidden": true
+        },
+        "B3": {
+          "hidden": true
+        },
+        "D1-Pool": {
+          "hidden": true
+        },
+        "custom_a17": {
+          "hidden": false,
+          "pitch": -39.8,
+          "yaw": 8.7,
+          "lat": -25.8261,
+          "lng": 25.613,
+          "subtitle": "NWU Mahikeng Landmark",
+          "label": "A17"
+        },
+        "B7": {
+          "hidden": true
+        },
+        "A9": {
+          "pitch": -20.8,
+          "label": "A9",
+          "lng": 25.610114663837628,
+          "yaw": 21.1,
+          "lat": -25.825401549209296,
+          "subtitle": "Block A · NWU Mahikeng",
+          "hidden": false
+        },
+        "B1": {
+          "hidden": true
+        },
+        "A7": {
+          "subtitle": "Block A · NWU Mahikeng",
+          "hidden": false,
+          "pitch": -18.4,
+          "lng": 25.610853141327624,
+          "lat": -25.826440636861165,
+          "yaw": 357.3,
+          "label": "A7"
+        },
+        "A3": {
+          "subtitle": "Block A · NWU Mahikeng",
+          "label": "A3",
+          "yaw": 23.6,
+          "lat": -25.82584584149864,
+          "lng": 25.608886468380412,
+          "hidden": false,
+          "pitch": -16.1
+        },
+        "B6": {
+          "hidden": true
+        },
+        "D3": {
+          "hidden": true
+        },
+        "C1": {
+          "hidden": true
+        },
+        "A10": {
+          "lng": 25.61012533006787,
+          "label": "A10",
+          "yaw": 13.7,
+          "lat": -25.825913731360888,
+          "hidden": false,
+          "pitch": -19.1,
+          "subtitle": "Block A · NWU Mahikeng"
+        },
+        "B5": {
+          "hidden": true
+        },
+        "A1": {
+          "lat": -25.827081262849706,
+          "yaw": 13.4,
+          "pitch": -11.4,
+          "lng": 25.608638497432242,
+          "label": "A1",
+          "hidden": false,
+          "subtitle": "Administration & Main Core · Block A"
+        },
+        "A6": {
+          "pitch": -11.3,
+          "lat": -25.827861416370386,
+          "yaw": 2.2,
+          "label": "A6",
+          "subtitle": "Central Academic & Library Core · Block A",
+          "lng": 25.60944072589728,
+          "hidden": false
+        },
+        "A12": {
+          "lng": 25.61025366991801,
+          "yaw": 45,
+          "lat": -25.824366049028857,
+          "hidden": false,
+          "pitch": -26.1,
+          "label": "A12",
+          "subtitle": "Block A · NWU Mahikeng"
+        },
+        "A2": {
+          "hidden": true
+        },
+        "B4": {
+          "hidden": true
+        },
+        "A8": {
+          "lat": -25.825390000321498,
+          "yaw": 19.8,
+          "pitch": -29.3,
+          "lng": 25.61087387910094,
+          "label": "A8",
+          "hidden": false,
+          "subtitle": "Block A · NWU Mahikeng"
+        },
+        "C3": {
+          "hidden": true
+        },
+        "A4": {
+          "hidden": false,
+          "pitch": -19,
+          "lng": 25.609403729634046,
+          "yaw": 49.6,
+          "lat": -25.824338895140105,
+          "subtitle": "Block A · NWU Mahikeng",
+          "label": "A4"
+        }
+      },
+      "showAutoGeo": true,
+      "northOffset": 269
+    }
+  }
+}
