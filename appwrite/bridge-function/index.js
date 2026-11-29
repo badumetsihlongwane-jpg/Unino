@@ -10,7 +10,11 @@ import {
 } from 'node-appwrite';
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8' };
-const FUNCTION_VERSION = '2026-11-29-azure-media-v14';
+const FUNCTION_VERSION = '2026-11-29-azure-apk-360-v15';
+const GITHUB_APK_RELEASE_API = 'https://api.github.com/repos/badumetsihlongwane-jpg/Unino/releases/tags/latest';
+const GITHUB_APK_DIRECT_URL = 'https://github.com/badumetsihlongwane-jpg/Unino/releases/latest/download/Unibo.apk';
+const AZURE_APK_BLOB_NAME = 'releases/Unibo-latest.apk';
+let _apkMetaCache = { checkedAt: 0, assetUpdatedAt: '', azureAssetStamp: '', azureSize: 0 };
 const DEFAULT_PUSH_PROVIDER_ID = '69dd5e4600355126b5b0';
 const DEFAULT_AVATAR_BUCKET_ID = '6b06c81b00165508f719';
 const DEFAULT_BRIDGE_PUBLIC_URL = 'https://69dd474c000ed9db9d03.fra.appwrite.run';
@@ -768,9 +772,9 @@ function resolveAllowedMediaSpec(rawMime = '', fileName = '', folder = 'general'
   const fileExt = extMatch ? extMatch[1] : '';
 
   const MIME_TABLE = {
-    'image/jpeg': { mime: 'image/jpeg', ext: 'jpg', kind: 'image', maxBytes: 12 * 1024 * 1024 },
-    'image/jpg': { mime: 'image/jpeg', ext: 'jpg', kind: 'image', maxBytes: 12 * 1024 * 1024 },
-    'image/png': { mime: 'image/png', ext: 'png', kind: 'image', maxBytes: 12 * 1024 * 1024 },
+    'image/jpeg': { mime: 'image/jpeg', ext: 'jpg', kind: 'image', maxBytes: folder === 'tour360' ? 25 * 1024 * 1024 : 12 * 1024 * 1024 },
+    'image/jpg': { mime: 'image/jpeg', ext: 'jpg', kind: 'image', maxBytes: folder === 'tour360' ? 25 * 1024 * 1024 : 12 * 1024 * 1024 },
+    'image/png': { mime: 'image/png', ext: 'png', kind: 'image', maxBytes: folder === 'tour360' ? 25 * 1024 * 1024 : 12 * 1024 * 1024 },
     'image/webp': { mime: 'image/webp', ext: 'webp', kind: 'image', maxBytes: folder === 'tour360' ? 25 * 1024 * 1024 : 12 * 1024 * 1024 },
     'image/gif': { mime: 'image/gif', ext: 'gif', kind: 'image', maxBytes: 12 * 1024 * 1024 },
     'image/avif': { mime: 'image/avif', ext: 'avif', kind: 'image', maxBytes: 12 * 1024 * 1024 },
@@ -982,6 +986,135 @@ async function deleteAzureMediaBlob(cfg, auth, blobName = '', mediaUrl = '') {
   }
   const detail = await resp.text().catch(() => '');
   throw new Error(`azure-media-delete-${resp.status}: ${detail.slice(0, 140)}`);
+}
+
+async function ensureLatestApkInAzure(cfg, { forceCheck = false } = {}) {
+  const now = Date.now();
+  await ensureAzureContainer(cfg, cfg.mediaContainer);
+  const blobPath = `/${cfg.mediaContainer}/${AZURE_APK_BLOB_NAME}`;
+
+  // 1. Check existing Azure blob metadata (cached 2 min unless forceCheck)
+  let azureStamp = _apkMetaCache.azureAssetStamp || '';
+  let azureSize = _apkMetaCache.azureSize || 0;
+  let azureExists = azureSize > 0;
+  if (forceCheck || (now - _apkMetaCache.checkedAt) > 120000 || !azureExists) {
+    try {
+      const headResp = await fetch(`${cfg.blobHost}${blobPath}`, {
+        method: 'HEAD',
+        headers: signAzureSharedKey(cfg, 'HEAD', blobPath)
+      });
+      if (headResp.ok) {
+        azureExists = true;
+        azureStamp = String(headResp.headers.get('x-ms-meta-release-stamp') || headResp.headers.get('x-ms-meta-release-sha') || '').trim();
+        azureSize = Number(headResp.headers.get('content-length') || 0);
+      } else {
+        azureExists = false;
+        azureStamp = '';
+        azureSize = 0;
+      }
+    } catch (_) { }
+  }
+
+  // 2. Check official GitHub "latest" Release timestamp (hardcoded trusted repo URL only)
+  let ghStamp = _apkMetaCache.assetUpdatedAt || '';
+  let ghDownloadUrl = GITHUB_APK_DIRECT_URL;
+  if (forceCheck || (now - _apkMetaCache.checkedAt) > 120000 || !azureExists) {
+    try {
+      const relResp = await fetch(GITHUB_APK_RELEASE_API, {
+        headers: { 'User-Agent': 'unibo-appwrite-bridge', Accept: 'application/vnd.github+json' }
+      });
+      if (relResp.ok) {
+        const rel = await relResp.json().catch(() => null);
+        const asset = (rel?.assets || []).find(a => /unibo\.apk$/i.test(String(a?.name || ''))) || (rel?.assets || [])[0];
+        if (asset?.browser_download_url) {
+          ghStamp = String(asset.updated_at || asset.id || rel.published_at || '').trim();
+          ghDownloadUrl = String(asset.browser_download_url);
+        }
+      }
+    } catch (_) { }
+    _apkMetaCache.checkedAt = now;
+    _apkMetaCache.assetUpdatedAt = ghStamp;
+  }
+
+  // 3. Auto-sync the newest GitHub Release APK into Azure Blob Storage whenever Azure is missing or older
+  const needsSync = !azureExists || (ghStamp && azureStamp !== ghStamp);
+  let syncedNow = false;
+  if (needsSync) {
+    try {
+      const apkResp = await fetch(ghDownloadUrl, {
+        headers: { 'User-Agent': 'unibo-appwrite-bridge' },
+        redirect: 'follow'
+      });
+      if (apkResp.ok) {
+        const buf = Buffer.from(await apkResp.arrayBuffer());
+        // Verify APK ZIP magic header (PK\x03\x04) & reasonable size (> 500 KB, < 90 MB)
+        if (buf.length > 500 * 1024 && buf.length < 90 * 1024 * 1024 && buf[0] === 0x50 && buf[1] === 0x4B) {
+          const stampToSave = ghStamp || new Date().toISOString();
+          const putResp = await fetch(`${cfg.blobHost}${blobPath}`, {
+            method: 'PUT',
+            headers: signAzureSharedKey(cfg, 'PUT', blobPath, {
+              'x-ms-blob-type': 'BlockBlob',
+              'x-ms-blob-content-disposition': 'attachment; filename="Unibo.apk"',
+              'x-ms-blob-cache-control': 'public, max-age=300',
+              'x-ms-meta-release-stamp': stampToSave,
+              'x-ms-meta-synced-at': new Date().toISOString(),
+              'Content-Type': 'application/vnd.android.package-archive',
+              'Content-Length': String(buf.length)
+            }, buf.length),
+            body: buf
+          });
+          if (putResp.ok || putResp.status === 201) {
+            azureExists = true;
+            azureStamp = stampToSave;
+            azureSize = buf.length;
+            syncedNow = true;
+          }
+        }
+      }
+    } catch (_) { }
+  }
+
+  _apkMetaCache.azureAssetStamp = azureStamp;
+  _apkMetaCache.azureSize = azureSize;
+  const azureSasUrl = azureExists
+    ? generateAzureBlobSasUrl(cfg, cfg.mediaContainer, AZURE_APK_BLOB_NAME, { permissions: 'r', ttlSeconds: 3600 })
+    : '';
+  return {
+    ready: azureExists,
+    syncedNow,
+    container: cfg.mediaContainer,
+    blobName: AZURE_APK_BLOB_NAME,
+    sizeBytes: azureSize,
+    releaseStamp: azureStamp || ghStamp || '',
+    downloadUrl: azureSasUrl || ghDownloadUrl,
+    fallbackUrl: ghDownloadUrl,
+    provider: azureExists ? 'azure-blob' : 'github-release'
+  };
+}
+
+async function serveLatestApkDownload(req, res, { statusOnly = false } = {}) {
+  const cfg = getAzureBlobConfig();
+  const force = extractQueryParam(req, 'sync') === '1' || extractQueryParam(req, 'refresh') === '1';
+  if (!cfg.ready) {
+    if (statusOnly) return json(req, res, 200, { ok: true, provider: 'github-release', downloadUrl: GITHUB_APK_DIRECT_URL });
+    return res.send('', 302, { Location: GITHUB_APK_DIRECT_URL, 'Cache-Control': 'no-store', ...corsHeaders(req) });
+  }
+  try {
+    const info = await ensureLatestApkInAzure(cfg, { forceCheck: force });
+    if (statusOnly) {
+      return json(req, res, 200, { ok: true, ...info });
+    }
+    return res.send('', 302, {
+      Location: info.downloadUrl || GITHUB_APK_DIRECT_URL,
+      'Cache-Control': 'no-store',
+      ...corsHeaders(req)
+    });
+  } catch (e) {
+    if (statusOnly) {
+      return json(req, res, 200, { ok: false, provider: 'github-release', downloadUrl: GITHUB_APK_DIRECT_URL, detail: String(e?.message || e).slice(0, 140) });
+    }
+    return res.send('', 302, { Location: GITHUB_APK_DIRECT_URL, 'Cache-Control': 'no-store', ...corsHeaders(req) });
+  }
 }
 
 async function serveAzureTour360Proxy(req, res, fileName = '') {
@@ -1588,6 +1721,12 @@ export default async ({ req, res, log, error }) => {
       const fileName = decodeURIComponent(path.slice('/media/tour360/'.length));
       return await serveAzureTour360Proxy(req, res, fileName);
     }
+    if (path === '/download/apk' || path === '/download/apk/') {
+      return await serveLatestApkDownload(req, res, { statusOnly: false });
+    }
+    if (path === '/download/apk/status') {
+      return await serveLatestApkDownload(req, res, { statusOnly: true });
+    }
     const azureCfg = getAzureBlobConfig();
     return json(req, res, 200, {
       ok: true,
@@ -1602,7 +1741,8 @@ export default async ({ req, res, log, error }) => {
       routes: [
         '/push-sync', '/event-sync',
         '/profile-picture', '/delete-profile-picture', '/upload-avatar', '/avatar/:fileId',
-        '/media/upload-url', '/media/upload', '/media/delete', '/media/tour360/:file'
+        '/media/upload-url', '/media/upload', '/media/delete', '/media/tour360/:file',
+        '/download/apk', '/download/apk/status'
       ]
     });
   }
