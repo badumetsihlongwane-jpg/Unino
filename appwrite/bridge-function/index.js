@@ -10,7 +10,7 @@ import {
 } from 'node-appwrite';
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8' };
-const FUNCTION_VERSION = '2026-11-28-azure-media-v13';
+const FUNCTION_VERSION = '2026-11-29-azure-media-v14';
 const DEFAULT_PUSH_PROVIDER_ID = '69dd5e4600355126b5b0';
 const DEFAULT_AVATAR_BUCKET_ID = '6b06c81b00165508f719';
 const DEFAULT_BRIDGE_PUBLIC_URL = 'https://69dd474c000ed9db9d03.fra.appwrite.run';
@@ -717,8 +717,10 @@ async function ensureAzureProfileContainer(cfg) {
 }
 
 async function ensureAzureBlobServiceCorsForUploads(cfg) {
-  if (_azureMediaCorsEnsured) return true;
+  if (_azureMediaCorsEnsured) return { ready: true, cached: true };
   try {
+    // Official Azure Blob Storage Set Blob Service Properties XSD element order:
+    // AllowedOrigins -> AllowedMethods -> MaxAgeInSeconds -> ExposedHeaders -> AllowedHeaders
     const xmlBody = [
       '<?xml version="1.0" encoding="utf-8"?>',
       '<StorageServiceProperties>',
@@ -726,9 +728,9 @@ async function ensureAzureBlobServiceCorsForUploads(cfg) {
       '    <CorsRule>',
       '      <AllowedOrigins>*</AllowedOrigins>',
       '      <AllowedMethods>GET,HEAD,OPTIONS,PUT</AllowedMethods>',
-      '      <AllowedHeaders>*</AllowedHeaders>',
-      '      <ExposedHeaders>*</ExposedHeaders>',
       '      <MaxAgeInSeconds>86400</MaxAgeInSeconds>',
+      '      <ExposedHeaders>*</ExposedHeaders>',
+      '      <AllowedHeaders>*</AllowedHeaders>',
       '    </CorsRule>',
       '  </Cors>',
       '</StorageServiceProperties>'
@@ -745,10 +747,13 @@ async function ensureAzureBlobServiceCorsForUploads(cfg) {
     });
     if (resp.ok || resp.status === 202) {
       _azureMediaCorsEnsured = true;
-      return true;
+      return { ready: true, status: resp.status };
     }
-  } catch (_) { }
-  return false;
+    const detail = await resp.text().catch(() => '');
+    return { ready: false, status: resp.status, detail: detail.slice(0, 180) };
+  } catch (e) {
+    return { ready: false, detail: String(e?.message || e).slice(0, 140) };
+  }
 }
 
 function sanitizeMediaFolder(rawFolder = '') {
@@ -819,7 +824,7 @@ async function createAzureMediaUploadSas(auth, { folder = 'general', contentType
   }
 
   await ensureAzureContainer(cfg, cfg.mediaContainer);
-  await ensureAzureBlobServiceCorsForUploads(cfg);
+  const corsCheck = await ensureAzureBlobServiceCorsForUploads(cfg);
 
   let blobName = '';
   let mediaUrl = '';
@@ -852,6 +857,8 @@ async function createAzureMediaUploadSas(auth, { folder = 'general', contentType
     kind: spec.kind,
     uploadUrl,
     mediaUrl,
+    corsReady: !!corsCheck?.ready,
+    ...(corsCheck?.ready ? {} : { corsDetail: corsCheck?.detail || `status-${corsCheck?.status || 'unknown'}` }),
     expiresInSeconds: 900
   };
 }
