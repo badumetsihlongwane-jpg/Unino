@@ -5973,3 +5973,306 @@ body {
   line-height: 1.4;
   color: var(--text-primary);
 }
+
+/* ── Compact Create Post Location Tag Popover ── */
+.create-location-popover {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 8px);
+  width: min(286px, calc(100vw - 44px));
+  max-height: 215px;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-card, #FFFFFF);
+  border: 1px solid var(--border-strong, rgba(15, 23, 42, 0.14));
+  border-radius: 14px;
+  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.22);
+  z-index: 60;
+  overflow: hidden;
+  animation: feedPillDrop 0.15s ease-out;
+}
+.create-loc-pop-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-secondary);
+}
+.create-loc-search {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-card, #FFFFFF);
+  color: var(--text-primary);
+  font-size: 12px;
+  outline: none;
+}
+.create-loc-search:focus {
+  border-color: var(--brand-tint, #5B52E0);
+}
+.create-loc-gps-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(91, 82, 224, 0.32);
+  background: rgba(91, 82, 224, 0.11);
+  color: var(--brand-tint, #5B52E0);
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.create-loc-gps-btn:active {
+  transform: scale(0.96);
+}
+.create-loc-list {
+  overflow-y: auto;
+  max-height: 162px;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.create-loc-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+.create-loc-item:hover,
+.create-loc-item:active {
+  background: var(--bg-tertiary);
+}
+.create-loc-code {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(91, 82, 224, 0.12);
+  color: var(--brand-tint, #5B52E0);
+  font-size: 10.5px;
+  font-weight: 800;
+  flex-shrink: 0;
+}
+.create-loc-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.create-loc-empty {
+  padding: 14px 10px;
+  font-size: 12px;
+  color: var(--text-tertiary);
+  text-align: center;
+}
+.create-location-pill-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  padding: 4px 8px 4px 10px;
+  border-radius: 999px;
+  background: rgba(91, 82, 224, 0.12);
+  color: var(--brand-tint, #5B52E0);
+  border: 1px solid rgba(91, 82, 224, 0.28);
+  font-size: 12px;
+  font-weight: 700;
+  max-width: 100%;
+}
+.create-location-pill-wrap span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.create-loc-clear {
+  width: 18px;
+  height: 18px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(91, 82, 224, 0.18);
+  color: var(--brand-tint, #5B52E0);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.composer-tool-btn.is-active {
+  border-color: var(--brand-tint, #5B52E0) !important;
+  background: rgba(91, 82, 224, 0.11) !important;
+  color: var(--brand-tint, #5B52E0) !important;
+}
+
+/* ── Decluttered Edit-Profile-Inspired User Preview Popup ── */
+.user-preview-header {
+  padding: 12px 18px 10px !important;
+}
+.user-preview-modal {
+  padding: 14px 18px 22px !important;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.user-preview-hero {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  text-align: left;
+}
+.user-preview-avatar-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+.user-preview-avatar-badge {
+  position: absolute;
+  bottom: -2px;
+  right: -2px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--brand-tint, #5B52E0);
+  color: #FFFFFF;
+  border: 2px solid var(--bg-card, #FFFFFF);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.22);
+}
+.user-preview-identity {
+  min-width: 0;
+  flex: 1;
+}
+.user-preview-name {
+  font-size: 17px;
+  font-weight: 800;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  line-height: 1.25;
+}
+.user-preview-sub {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  margin-top: 2px;
+  line-height: 1.35;
+}
+.user-preview-actions-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.user-preview-actions-row > button {
+  flex: 1 1 auto;
+  min-height: 36px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.user-preview-tabs {
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  margin-bottom: 0 !important;
+}
+.user-preview-pane {
+  display: none;
+  flex-direction: column;
+  gap: 10px;
+  text-align: left;
+}
+.user-preview-pane.active {
+  display: flex;
+}
+.user-preview-bio {
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+  border-radius: 13px;
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text-primary);
+}
+.user-preview-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.user-preview-section-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-tertiary);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+.user-preview-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.user-preview-meta-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+.user-preview-tt-row {
+  padding: 9px 11px !important;
+}
+.user-preview-row-arrow {
+  margin-left: auto;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-tertiary);
+}
+.user-preview-empty {
+  font-size: 12.5px;
+  color: var(--text-tertiary);
+  padding: 10px 4px;
+  text-align: center;
+}
+.student-match-banner.is-compact {
+  margin: 0 !important;
+  padding: 9px 11px !important;
+}
+
+/* ── Header-Only Modal Sheet Drag Affordance ── */
+.modal-bar,
+.modal-header,
+.campus-360-head,
+.timetable-modal-header {
+  touch-action: none;
+  user-select: none;
+}
+.modal-bar {
+  cursor: grab;
+}
+.modal-bar:active {
+  cursor: grabbing;
+}
