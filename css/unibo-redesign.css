@@ -6276,3 +6276,94 @@ body {
 .modal-bar:active {
   cursor: grabbing;
 }
+
+/* ── Block Android & iOS Native Text Selection / Cut-Copy Callout in Chat & Interactive Chrome ── */
+.msg-row,
+.msg-bubble,
+.msg-bubble *,
+.msg-text,
+.msg-text-body,
+.convo-item,
+.convo-item *,
+.messages-tab-btn,
+.nav-btn,
+.icon-btn,
+.campus-360-stage,
+.campus-360-stage * {
+  -webkit-user-select: none !important;
+  user-select: none !important;
+  -webkit-touch-callout: none !important;
+  -webkit-tap-highlight-color: transparent;
+}
+.msg-bubble.message-long-pressing,
+.convo-item.convo-long-pressing {
+  transform: scale(0.975);
+  transition: transform 0.14s ease;
+}
+input,
+textarea,
+[contenteditable="true"] {
+  -webkit-user-select: text !important;
+  user-select: text !important;
+  -webkit-touch-callout: default !important;
+}
+
+/* ── iOS Safe-Area, Full-Screen PWA & Anti-Auto-Zoom Parity ── */
+@supports (padding-top: env(safe-area-inset-top)) {
+  #hdr,
+  .chat-hdr,
+  .prof-hdr {
+    padding-top: max(10px, env(safe-area-inset-top));
+  }
+  #bnav {
+    padding-bottom: max(8px, env(safe-area-inset-bottom));
+  }
+  .chat-input-bar,
+  .modal-sheet {
+    padding-bottom: max(10px, env(safe-area-inset-bottom));
+  }
+}
+@media (max-width: 768px) {
+  #chat-input,
+  #gchat-input,
+  #create-text,
+  #feed-search-input,
+  #radar-search,
+  #create-loc-search {
+    font-size: 16px !important;
+  }
+}
+html, body {
+  overscroll-behavior-y: contain;
+}
+.ios-notif-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 14px;
+  background: linear-gradient(135deg, rgba(91, 82, 224, 0.12), rgba(14, 165, 233, 0.09));
+  border-bottom: 1px solid rgba(91, 82, 224, 0.22);
+  font-size: 12px;
+  color: var(--text-primary);
+}
+.ios-notif-banner-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.ios-notif-banner-copy strong {
+  font-size: 12.5px;
+  font-weight: 750;
+}
+.ios-notif-banner-copy span {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.ios-notif-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
