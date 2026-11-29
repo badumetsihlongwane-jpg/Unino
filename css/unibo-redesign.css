@@ -5553,3 +5553,83 @@ body {
   opacity: 0.85;
   padding: 4px 2px;
 }
+
+/* ── Non-disruptive Feed "New Posts" Pill ── */
+.feed-new-posts-wrap {
+  position: sticky;
+  top: 10px;
+  z-index: 35;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+  height: 0;
+  overflow: visible;
+}
+.feed-new-posts-pill {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 16px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: var(--accent, #5B52E0);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 700;
+  box-shadow: 0 8px 22px rgba(91, 82, 224, 0.36);
+  cursor: pointer;
+  animation: feedPillDrop 0.22s ease-out;
+  transition: transform 0.14s ease, box-shadow 0.14s ease;
+}
+.feed-new-posts-pill:active {
+  transform: scale(0.95);
+}
+@keyframes feedPillDrop {
+  from { opacity: 0; transform: translateY(-10px) scale(0.95); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+/* ── Campus Map Building Labels, Aliases & Admin Controls ── */
+.building-map-badge.has-alias {
+  background: rgba(15, 23, 42, 0.92);
+  color: #fff;
+  border-color: rgba(139, 92, 246, 0.55);
+  font-weight: 700;
+  white-space: nowrap;
+}
+.campus-map-popup-aliases {
+  font-size: 11.5px;
+  color: var(--accent, #5B52E0);
+  margin: 2px 0 4px;
+  line-height: 1.35;
+}
+.campus-map-popup-note {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-bottom: 5px;
+  line-height: 1.35;
+}
+.map-popup-btn.admin-edit {
+  background: rgba(91, 82, 224, 0.12);
+  color: var(--accent, #5B52E0);
+  border: 1px solid rgba(91, 82, 224, 0.35);
+}
+.radar-quick-btn.is-admin-btn {
+  border-color: rgba(91, 82, 224, 0.45);
+  color: var(--accent, #5B52E0);
+  font-weight: 700;
+}
+
+/* ── Universal Avatar Preview Trigger & Modal Layering over Chats ── */
+.avatar-preview-trigger {
+  cursor: pointer;
+  transition: transform 0.12s ease, opacity 0.12s ease;
+}
+.avatar-preview-trigger:active {
+  transform: scale(0.94);
+  opacity: 0.88;
+}
+#modal-bg {
+  z-index: 10200;
+}
