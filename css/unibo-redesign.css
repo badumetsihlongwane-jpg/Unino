@@ -5633,3 +5633,343 @@ body {
 #modal-bg {
   z-index: 10200;
 }
+
+/* ── Map Building Popup Polish & Touch-Friendly Larger Close Button ── */
+.maplibregl-popup-content {
+  border-radius: 16px !important;
+  padding: 12px 14px !important;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.22) !important;
+  border: 1px solid var(--border, rgba(15, 23, 42, 0.08));
+  background: var(--bg-card, #fff) !important;
+  color: var(--text-primary, #111827) !important;
+}
+.maplibregl-popup-close-button {
+  width: 32px !important;
+  height: 32px !important;
+  top: 8px !important;
+  right: 8px !important;
+  border-radius: 50% !important;
+  background: var(--bg-tertiary, rgba(15, 23, 42, 0.07)) !important;
+  color: var(--text-primary, #111827) !important;
+  font-size: 20px !important;
+  line-height: 1 !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  padding: 0 !important;
+  transition: background 0.14s ease, transform 0.12s ease;
+}
+.maplibregl-popup-close-button:hover,
+.maplibregl-popup-close-button:active {
+  background: var(--border-strong, rgba(15, 23, 42, 0.14)) !important;
+  transform: scale(0.95);
+}
+.campus-map-popup.is-refined {
+  min-width: 210px;
+}
+.campus-map-popup-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-right: 34px;
+  margin-bottom: 8px;
+}
+.campus-map-popup-glyph {
+  width: 34px;
+  height: 34px;
+  border-radius: 11px;
+  background: rgba(91, 82, 224, 0.12);
+  color: var(--accent, #5B52E0);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.campus-map-popup-head-copy {
+  min-width: 0;
+}
+.campus-map-popup-alias-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 10px;
+}
+.campus-map-alias-chip {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(91, 82, 224, 0.1);
+  color: var(--accent, #5B52E0);
+}
+.campus-map-popup.is-refined .campus-map-popup-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+.campus-map-popup.is-refined .map-popup-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 7px 11px;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 700;
+  flex: 1;
+}
+
+/* ── Modern Chat "+" Attachment Pop-up ── */
+.chat-plus-menu {
+  grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+  gap: 8px !important;
+  padding: 10px !important;
+  border-radius: 18px !important;
+  background: var(--bg-card, #fff) !important;
+  border: 1px solid var(--border) !important;
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.18) !important;
+  min-width: 248px;
+}
+.chat-plus-option.modern {
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 5px !important;
+  padding: 10px 6px !important;
+  border-radius: 14px !important;
+  border: 1px solid transparent !important;
+  background: var(--bg-secondary) !important;
+  color: var(--text-primary) !important;
+  cursor: pointer;
+  transition: transform 0.12s ease, border-color 0.15s ease, background 0.15s ease;
+}
+.chat-plus-option.modern:hover,
+.chat-plus-option.modern:active {
+  transform: translateY(-1px);
+  border-color: var(--border-strong) !important;
+  background: var(--bg-tertiary) !important;
+}
+.chat-plus-option-icon {
+  width: 38px !important;
+  height: 38px !important;
+  border-radius: 12px !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+}
+.chat-plus-option-icon.is-indigo { background: rgba(91, 82, 224, 0.14); color: #5B52E0; }
+.chat-plus-option-icon.is-sky { background: rgba(14, 165, 233, 0.14); color: #0284C7; }
+.chat-plus-option-icon.is-emerald { background: rgba(16, 185, 129, 0.14); color: #059669; }
+.chat-plus-option-label {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+.chat-plus-option-sub {
+  font-size: 10px;
+  color: var(--text-tertiary);
+}
+
+/* ── Modern Action Sheet (Convo Long-Press & Message Options) ── */
+.convo-sheet-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.action-sheet-body {
+  padding: 12px 16px 20px !important;
+  display: grid;
+  gap: 12px;
+}
+.sheet-action-list {
+  display: grid;
+  gap: 7px;
+}
+.sheet-action-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.14s ease, transform 0.12s ease;
+}
+.sheet-action-row:active {
+  transform: scale(0.985);
+  background: var(--bg-tertiary);
+}
+.sheet-action-row.is-disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.sheet-action-row.is-danger {
+  border-color: rgba(239, 68, 68, 0.2);
+}
+.sheet-action-row.is-danger strong {
+  color: var(--red, #EF4444);
+}
+.sheet-action-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 11px;
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.sheet-action-icon.is-indigo { background: rgba(91, 82, 224, 0.14); color: #5B52E0; }
+.sheet-action-icon.is-sky { background: rgba(14, 165, 233, 0.14); color: #0284C7; }
+.sheet-action-icon.is-amber { background: rgba(245, 158, 11, 0.14); color: #D97706; }
+.sheet-action-icon.is-danger { background: rgba(239, 68, 68, 0.12); color: #EF4444; }
+.sheet-action-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.sheet-action-copy strong {
+  font-size: 13.5px;
+  font-weight: 700;
+}
+.sheet-action-copy small {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+.msg-edited-tag {
+  font-style: italic;
+  opacity: 0.78;
+  font-size: 10px;
+}
+
+/* ── Profile Interests & Smart 2027 Match Card ── */
+.student-match-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  text-align: left;
+  padding: 11px 13px;
+  margin: 10px 0 14px;
+  border-radius: 14px;
+  background: linear-gradient(135deg, rgba(91, 82, 224, 0.12), rgba(16, 185, 129, 0.08));
+  border: 1px solid rgba(91, 82, 224, 0.25);
+}
+.student-match-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 10px;
+  background: var(--accent, #5B52E0);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+.student-match-kicker {
+  font-size: 10.5px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--accent, #5B52E0);
+  margin-bottom: 3px;
+}
+.student-match-text {
+  font-size: 12.8px;
+  line-height: 1.42;
+  color: var(--text-primary);
+  font-weight: 500;
+}
+.profile-interests-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: center;
+  margin: 8px 0 10px;
+}
+.interest-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  border: 1px solid var(--border);
+}
+.interest-chip.is-shared {
+  background: rgba(91, 82, 224, 0.13);
+  color: var(--accent, #5B52E0);
+  border-color: rgba(91, 82, 224, 0.35);
+}
+.edit-interests-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 148px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.user-card-match-hint {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent, #5B52E0);
+  line-height: 1.3;
+  margin: 3px 0 2px;
+}
+
+/* ── Admin Launch Showcase Control Card & Sample Group Chat ── */
+.admin-showcase-card {
+  border: 1px solid rgba(91, 82, 224, 0.28) !important;
+  background: linear-gradient(135deg, rgba(91, 82, 224, 0.07), rgba(16, 185, 129, 0.05)) !important;
+}
+.admin-showcase-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.admin-showcase-pill {
+  font-size: 11px;
+  font-weight: 800;
+  padding: 4px 10px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.admin-showcase-pill.is-on {
+  background: rgba(16, 185, 129, 0.16);
+  color: #059669;
+}
+.admin-showcase-pill.is-off {
+  background: var(--bg-tertiary);
+  color: var(--text-tertiary);
+}
+.admin-showcase-meta {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.sc-sample-chat-box {
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+  border-radius: 13px;
+  padding: 10px 12px;
+  display: grid;
+  gap: 6px;
+}
+.sc-sample-msg {
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--text-primary);
+}
