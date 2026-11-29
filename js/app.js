@@ -1457,12 +1457,12 @@ function bindModalSheetDragClose() {
     const target = event.target;
     if (!(target instanceof Element)) return;
 
-    const fromHandle = !!target.closest('.modal-bar,.modal-handle,.modal-header');
+    // ONLY allow drag-to-dismiss when grabbing the top modal header/handle bar —
+    // never hijack vertical scrolling inside modal content or panning inside the 360° viewer!
+    const fromHandle = !!target.closest('.modal-bar,.modal-handle,.modal-header,.campus-360-head,.timetable-modal-header');
+    if (!fromHandle) return;
     const hitInteractive = !!target.closest('input,textarea,select,button,a,label,[role="button"],[contenteditable="true"]');
-    if (hitInteractive && !fromHandle) return;
-
-    const scroller = findScrollableParentWithin(target, sheet);
-    if (!fromHandle && scroller && scroller.scrollTop > 2) return;
+    if (hitInteractive) return;
 
     _modalSheetDrag = {
       startX: point.clientX,
@@ -3757,7 +3757,9 @@ function renderPostContextTags(post = {}) {
 let _pendingRadarPinnedPoint = null;
 
 function openPinnedPostOnRadar(postId) {
-  const post = (state.posts || []).find(p => p.id === postId);
+  const post = (state.posts || []).find(p => p.id === postId)
+    || getLocalPostById(postId)
+    || (window.UNIBO_LAUNCH_SHOWCASE?.getPosts?.() || []).find(p => p.id === postId);
   if (!post) return;
   const context = _userContextCache[post.authorId] || {};
   const ping = post.locationPing || {};
@@ -13272,10 +13274,10 @@ function openCreateModal(initialTab = 'post', presetData = {}) {
         <div id="create-preview-content" class="collage-preview-grid"></div>
         <button class="image-preview-remove" onclick="document.getElementById('create-preview').style.display='none';window._createPendingFiles=[]">&times;</button>
       </div>
-      <div class="create-post-actions-row create-composer-toolbar">
+      <div class="create-post-actions-row create-composer-toolbar" style="position:relative">
         <div class="create-post-actions-left">
           <label class="add-photo-btn composer-tool-btn" title="Add media" aria-label="Add media">${uiIcon('image', 16)}<input type="file" hidden accept="image/*,video/*" id="create-media-file" multiple></label>
-          <button type="button" class="btn-outline composer-tool-btn" id="create-pin-location" title="Add location">${uiIcon('pin', 15)} <span>Pin</span></button>
+          <button type="button" class="btn-outline composer-tool-btn" id="create-pin-location" title="Tag a campus location">${uiIcon('pin', 15)} <span>Location</span></button>
           <button type="button" class="btn-outline composer-tool-btn" id="create-poll-btn" title="Add poll">${uiIcon('poll', 15)} <span>Poll</span></button>
           <select id="create-visibility" class="composer-visibility" aria-label="Post visibility">
             <option value="public">Public</option>
@@ -13283,8 +13285,15 @@ function openCreateModal(initialTab = 'post', presetData = {}) {
           </select>
         </div>
         <button class="btn-primary composer-submit" id="create-submit">Post</button>
+        <div id="create-location-popover" class="create-location-popover" style="display:none">
+          <div class="create-loc-pop-head">
+            <input type="text" id="create-loc-search" class="create-loc-search" placeholder="Tag building (A6, Library, Block D…)" autocomplete="off">
+            <button type="button" class="create-loc-gps-btn" id="create-loc-use-gps" title="Use my current GPS">${uiIcon('locate', 13)} GPS</button>
+          </div>
+          <div id="create-loc-list" class="create-loc-list"></div>
+        </div>
       </div>
-      <div id="create-location-pill" style="display:none;margin-top:10px;font-size:12px;color:var(--text-secondary)"></div>
+      <div id="create-location-pill" class="create-location-pill-wrap" style="display:none"></div>
       <div id="create-poll-pill" class="create-poll-pill" style="display:none;margin-top:8px"></div>
       <div id="create-poll-editor" class="create-poll-editor" style="display:none;margin-top:12px">
         <div class="form-group"><label>Poll question</label><input type="text" id="post-poll-question" placeholder="Ask something"></div>
@@ -13382,15 +13391,22 @@ No</textarea></div>
 
     const refreshLocationUI = () => {
       const pill = $('#create-location-pill');
+      const pinBtn = $('#create-pin-location');
+      if (pinBtn) pinBtn.classList.toggle('is-active', !!locationPing.enabled);
       if (!pill) return;
       if (!locationPing.enabled) {
         pill.style.display = 'none';
-        pill.textContent = '';
+        pill.innerHTML = '';
         return;
       }
       const label = locationPing.label || 'Current location';
-      pill.style.display = 'block';
-      pill.textContent = `📍 ${label} · expires in 24h`;
+      pill.style.display = 'inline-flex';
+      pill.innerHTML = `${uiIcon('pin', 13)} <span>${esc(label)}</span><button type="button" class="create-loc-clear" id="create-loc-clear-btn" aria-label="Remove location">&times;</button>`;
+      $('#create-loc-clear-btn')?.addEventListener('click', e => {
+        e.stopPropagation();
+        locationPing = { enabled: false, label: '', code: '', lat: null, lng: null, expiresAt: null };
+        refreshLocationUI();
+      });
     };
 
     const refreshPollUI = () => {
@@ -13518,25 +13534,113 @@ No</textarea></div>
       });
       createTextInput.addEventListener('focus', () => { renderMentionSuggestions().catch(() => { }); });
     }
-    if ($('#create-pin-location')) $('#create-pin-location').onclick = () => {
+    const locPopover = $('#create-location-popover');
+    const locListEl = $('#create-loc-list');
+    const locSearchInp = $('#create-loc-search');
+    let _createLocPlaces = [];
+    const closeCreateLocPopover = () => {
+      if (locPopover) locPopover.style.display = 'none';
+    };
+    const renderCreateLocOptions = (queryRaw = '') => {
+      if (!locListEl) return;
+      const q = String(queryRaw || '').trim();
+      const sorted = [..._createLocPlaces].sort((a, b) => {
+        if (q) {
+          const sa = Math.max(scorePlaceQueryMatch(a.label, q), scorePlaceQueryMatch(a.searchText || '', q));
+          const sb = Math.max(scorePlaceQueryMatch(b.label, q), scorePlaceQueryMatch(b.searchText || '', q));
+          return sb - sa;
+        }
+        return (b.priority || 0) - (a.priority || 0);
+      });
+      const filtered = q
+        ? sorted.filter(p => Math.max(scorePlaceQueryMatch(p.label, q), scorePlaceQueryMatch(p.searchText || '', q)) > 0)
+        : sorted;
+      const items = filtered.slice(0, 12);
+      if (!items.length) {
+        locListEl.innerHTML = '<div class="create-loc-empty">No matching campus building</div>';
+        return;
+      }
+      locListEl.innerHTML = items.map(pt => `
+        <button type="button" class="create-loc-item" data-code="${esc(pt.code || '')}" data-label="${esc(pt.label)}" data-lat="${pt.lat}" data-lng="${pt.lng}">
+          <span class="create-loc-code">${esc(pt.code || 'PIN')}</span>
+          <span class="create-loc-name">${esc(pt.label)}</span>
+        </button>`).join('');
+      locListEl.querySelectorAll('.create-loc-item').forEach(btn => {
+        btn.onclick = e => {
+          e.stopPropagation();
+          const lat = Number(btn.dataset.lat);
+          const lng = Number(btn.dataset.lng);
+          const label = btn.dataset.label || 'Campus';
+          const code = btn.dataset.code || '';
+          locationPing = {
+            enabled: true,
+            code,
+            label,
+            lat,
+            lng,
+            source: 'campus-tag',
+            expiresAt: null
+          };
+          refreshLocationUI();
+          closeCreateLocPopover();
+        };
+      });
+    };
+    if ($('#create-pin-location')) $('#create-pin-location').onclick = async e => {
+      e.stopPropagation();
+      if (!locPopover) return;
+      const isOpen = locPopover.style.display === 'block';
+      if (isOpen) { closeCreateLocPopover(); return; }
+      locPopover.style.display = 'block';
+      if (!_createLocPlaces.length) {
+        const pts = await ensureCampusPlacePoints().catch(() => []);
+        _createLocPlaces = (pts || []).map(pt => {
+          const meta = getCampusBuildingMeta(pt.code || pt.label);
+          return { ...pt, code: pt.code || pt.label, label: meta.displayTitle || pt.label, searchText: meta.searchText || pt.label, priority: meta.priority || 50 };
+        });
+      }
+      if (locSearchInp) locSearchInp.value = '';
+      renderCreateLocOptions('');
+      locSearchInp?.focus();
+    };
+    if (locSearchInp) {
+      locSearchInp.oninput = () => renderCreateLocOptions(locSearchInp.value);
+    }
+    const createModalBody = $('#modal-inner .modal-body');
+    if (createModalBody) {
+      createModalBody.addEventListener('click', ev => {
+        if (!locPopover || locPopover.style.display === 'none') return;
+        if (ev.target.closest('#create-location-popover') || ev.target.closest('#create-pin-location')) return;
+        closeCreateLocPopover();
+      });
+    }
+    if ($('#create-loc-use-gps')) $('#create-loc-use-gps').onclick = e => {
+      e.stopPropagation();
+      closeCreateLocPopover();
       if (!navigator.geolocation) return toast('Location is not available on this device');
-      toast('Getting location...');
-      navigator.geolocation.getCurrentPosition(pos => {
+      toast('Getting location…');
+      navigator.geolocation.getCurrentPosition(async pos => {
         const lat = Number(pos.coords.latitude.toFixed(6));
         const lng = Number(pos.coords.longitude.toFixed(6));
-        const nearestCampus = (typeof CAMPUS_LOCATIONS !== 'undefined' ? CAMPUS_LOCATIONS : []).reduce((best, loc) => {
-          const dist = distanceKmBetween({ lat, lng }, { lat: loc.lat, lng: loc.lng });
-          return !best || dist < best.dist ? { loc, dist } : best;
+        const pts = _createLocPlaces.length ? _createLocPlaces : (await ensureCampusPlacePoints().catch(() => []));
+        const nearestGeo = (pts || []).reduce((best, pt) => {
+          const dist = distanceKmBetween({ lat, lng }, { lat: pt.lat, lng: pt.lng });
+          return !best || dist < best.dist ? { pt, dist } : best;
         }, null);
+        const label = (nearestGeo && nearestGeo.dist <= 0.25)
+          ? (nearestGeo.pt.label || nearestGeo.pt.code)
+          : 'Current GPS location';
         locationPing = {
           enabled: true,
-          label: nearestCampus?.loc?.name || `${lat}, ${lng}`,
+          code: (nearestGeo && nearestGeo.dist <= 0.25) ? (nearestGeo.pt.code || '') : '',
+          label,
           lat,
           lng,
+          source: 'gps',
           expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000)
         };
         refreshLocationUI();
-        toast('Pinned for 24h');
+        toast(`Tagged ${label}`);
       }, () => toast('Could not get location'), {
         enableHighAccuracy: true,
         timeout: 12000,
@@ -16165,6 +16269,21 @@ function renderStudentMatchCardHtml(match, { compact = false } = {}) {
     </div>`;
 }
 
+let _activeUserPreviewTab = 'overview';
+
+function switchUserPreviewTab(tab = 'overview') {
+  _activeUserPreviewTab = tab;
+  document.querySelectorAll('.user-preview-tab-btn').forEach(btn => {
+    const active = btn.dataset.uptab === tab;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
+  document.querySelectorAll('.user-preview-pane').forEach(pane => {
+    pane.classList.toggle('active', pane.dataset.uppane === tab);
+  });
+}
+window.switchUserPreviewTab = switchUserPreviewTab;
+
 async function showUserPreview(uid) {
   if (!uid || uid === 'anonymous') return;
   if (state.user?.uid && uid !== state.user.uid && !isCurrentUserVerified()) {
@@ -16181,7 +16300,10 @@ async function showUserPreview(uid) {
     ? state.profile
     : (showcaseProf ? { ...showcaseProf, id: uid } : (cachedFromList ? { ...(cachedFromCtx || {}), ...cachedFromList, id: uid } : (cachedFromCtx ? { ...cachedFromCtx, id: uid } : null)));
 
-  const renderPreviewModal = (user) => {
+  // Start fresh on Overview whenever opening a preview; keep active tab during silent background refresh
+  _activeUserPreviewTab = 'overview';
+
+  const renderPreviewModal = (user, preserveTab = false) => {
     if (!user) return;
     const isFriend = (state.profile?.friends || []).includes(uid);
     const isPending = (state.profile?.sentRequests || []).includes(uid);
@@ -16193,11 +16315,12 @@ async function showUserPreview(uid) {
     const myCoords = getUserCoords(state.profile);
     const theirCoords = getUserCoords(user);
     const distanceText = !isMe && myCoords && theirCoords ? formatDistanceText(distanceKmBetween(myCoords, theirCoords)) : '';
-    const statusMap = { online: '🟢 Online', study: '📚 Studying' };
-    const detailChips = [
-      statusMap[user.status] || '',
-      user.year ? `🎓 ${esc(user.year)}` : '',
-      distanceText ? `🧭 ${esc(distanceText)}` : ''
+    const statusLabel = user.status === 'online' ? 'Online' : (user.status === 'study' ? 'Studying' : '');
+    const subParts = [user.major || user.course || 'NWU Student', user.year || ''].filter(Boolean);
+    const metaParts = [
+      statusLabel ? (user.status === 'online' ? `🟢 ${statusLabel}` : `📚 ${statusLabel}`) : '',
+      user.university || '',
+      distanceText ? `🧭 ${distanceText}` : ''
     ].filter(Boolean);
     const resolvedPhoto = resolveDisplayPhotoUrl(user.photoURL);
     const inSameDmChat = !!_activeChatConvoId && window._activeChatPartner?.uid === uid && document.getElementById('chat-view')?.classList.contains('active');
@@ -16205,48 +16328,88 @@ async function showUserPreview(uid) {
       ? `onclick="closeModal();openOwnProfilePhotoSheet()" title="View or change your profile picture"`
       : (resolvedPhoto ? `onclick="viewImage('${escJs(resolvedPhoto)}')" title="Tap to view full photo"` : '');
 
+    const hasModulesTab = isMe || modules.length > 0;
+    const activeTab = (preserveTab && hasModulesTab && _activeUserPreviewTab === 'modules') ? 'modules' : 'overview';
+    _activeUserPreviewTab = activeTab;
+
+    const overviewHtml = `
+      ${matchInfo ? renderStudentMatchCardHtml(matchInfo, { compact: true }) : ''}
+      ${user.bio ? `<div class="user-preview-bio">${esc(user.bio)}</div>` : ''}
+      ${interests.length ? `
+        <div class="user-preview-section">
+          <div class="user-preview-section-label">Interests</div>
+          <div class="user-preview-chips">
+            ${interests.slice(0, 10).map(item => `<span class="interest-chip ${!isMe && myInterestSet.has(item.toLowerCase()) ? 'is-shared' : ''}">${esc(item)}</span>`).join('')}
+          </div>
+        </div>
+      ` : ''}
+      ${!matchInfo && !user.bio && !interests.length ? `<div class="user-preview-empty">${isMe ? 'Add a short bio or interests in Edit Profile so classmates can connect.' : 'No bio or interests added yet.'}</div>` : ''}
+      ${metaParts.length ? `<div class="user-preview-meta-strip">${metaParts.map(p => `<span>${esc(p)}</span>`).join('')}</div>` : ''}
+    `;
+
+    const modulesHtml = `
+      ${isMe ? `
+        <button type="button" class="sheet-action-row user-preview-tt-row" onclick="closeModal();openTimetableModal('${uid}')">
+          <span class="sheet-action-icon is-indigo">${uiIcon('calendar', 17)}</span>
+          <span class="sheet-action-copy">
+            <strong>My Timetable</strong>
+            <small>View your curated weekly classes &amp; campus rooms</small>
+          </span>
+          <span class="user-preview-row-arrow">→</span>
+        </button>
+      ` : ''}
+      ${modules.length ? `
+        <div class="user-preview-section">
+          <div class="user-preview-section-label">${isMe ? 'Tap a module to open its schedule' : `Enrolled Modules (${modules.length})`}</div>
+          <div class="user-preview-chips">
+            ${modules.slice(0, 14).map(m => isMe
+              ? `<button type="button" class="module-chip clickable" onclick="closeModal();openTimetableModal('${uid}','${escJs(m)}')" title="View timetable for ${esc(m)}">${esc(m)}</button>`
+              : `<button type="button" class="module-chip clickable" onclick="closeModal();openModuleFeed('${escJs(m)}')" title="View discussions for ${esc(m)}">${esc(m)}</button>`
+            ).join('')}
+            ${modules.length > 14 ? `<span class="module-chip" style="opacity:0.65">+${modules.length - 14} more</span>` : ''}
+          </div>
+        </div>
+      ` : `<div class="user-preview-empty">${isMe ? 'No modules added yet. Add yours in Edit Profile → Academics.' : 'No modules listed yet.'}</div>`}
+    `;
+
     openModal(`
-      <div class="modal-header" style="border-bottom:none;padding:16px 20px 0;display:flex;align-items:center;justify-content:space-between" data-preview-uid="${esc(uid)}">
-        <span style="font-size:12px;font-weight:700;color:var(--text-tertiary);text-transform:uppercase;letter-spacing:0.6px">${isMe ? 'Your Profile Preview' : 'Student Preview'}</span>
+      <div class="modal-header user-preview-header" data-preview-uid="${esc(uid)}">
+        <h2>${isMe ? 'Your Profile' : 'Student Profile'}</h2>
         <button class="icon-btn" onclick="closeModal()" aria-label="Close">&times;</button>
       </div>
-      <div class="modal-body" style="text-align:center;padding:10px 22px 24px">
-        <div style="margin-bottom:12px;cursor:${(isMe || resolvedPhoto) ? 'pointer' : 'default'};display:inline-block;position:relative" ${avatarClickAction}>
-          ${avatar(user.displayName || 'Student', user.photoURL, 'avatar-xl')}
-          ${(isMe || resolvedPhoto) ? `<span style="position:absolute;bottom:0;right:0;background:var(--primary);color:#fff;border-radius:50%;width:22px;height:22px;display:flex;align-items:center;justify-content:center;font-size:10px;border:2px solid var(--bg-card);box-shadow:0 2px 4px rgba(0,0,0,0.25)" title="${isMe ? 'Edit photo' : 'View photo'}">${isMe ? '✎' : '🔍'}</span>` : ''}
-        </div>
-        <div style="font-size:19px;font-weight:700;margin-bottom:4px;display:flex;align-items:center;justify-content:center;gap:6px">${esc(user.displayName || 'Student')}${verifiedBadge(uid)}</div>
-        <div style="font-size:13px;color:var(--text-secondary);margin-bottom:6px">${esc(user.major || user.course || 'NWU Student')}${user.university ? ' · ' + esc(user.university) : ''}${user.gender ? ' · ' + esc(user.gender) : ''}</div>
-        ${detailChips.length ? `<div style="display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin:8px 0 12px">${detailChips.map(label => `<span style="display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-radius:999px;background:var(--bg-tertiary);font-size:12px;color:var(--text-secondary)">${label}</span>`).join('')}</div>` : ''}
-        ${matchInfo ? renderStudentMatchCardHtml(matchInfo) : ''}
-        ${user.bio ? `<div style="background:var(--bg-tertiary);border-radius:14px;padding:12px 14px;margin-bottom:14px;text-align:left"><p style="font-size:13px;color:var(--text-primary);line-height:1.45;margin:0">${esc(user.bio)}</p></div>` : ''}
-        ${interests.length ? `
-          <div style="text-align:left;margin-bottom:14px">
-            <div style="font-size:11px;font-weight:700;color:var(--text-tertiary);text-transform:uppercase;letter-spacing:0.5px;margin-bottom:8px">Interests</div>
-            <div style="display:flex;flex-wrap:wrap;gap:6px">
-              ${interests.slice(0, 10).map(item => `<span class="interest-chip ${!isMe && myInterestSet.has(item.toLowerCase()) ? 'is-shared' : ''}">${esc(item)}</span>`).join('')}
-            </div>
+      <div class="modal-body user-preview-modal">
+        <div class="user-preview-hero">
+          <div class="user-preview-avatar-wrap" style="cursor:${(isMe || resolvedPhoto) ? 'pointer' : 'default'}" ${avatarClickAction}>
+            ${avatar(user.displayName || 'Student', user.photoURL, 'avatar-lg')}
+            ${(isMe || resolvedPhoto) ? `<span class="user-preview-avatar-badge" title="${isMe ? 'Edit photo' : 'View photo'}">${isMe ? uiIcon('edit', 11) : uiIcon('search', 11)}</span>` : ''}
           </div>
-        ` : ''}
-        ${modules.length ? `
-          <div style="text-align:left;margin-bottom:16px">
-            <div style="font-size:11px;font-weight:700;color:var(--text-tertiary);text-transform:uppercase;letter-spacing:0.5px;margin-bottom:8px">Enrolled Modules (${modules.length})</div>
-            <div style="display:flex;flex-wrap:wrap;gap:6px">
-              ${modules.slice(0, 12).map(m => isMe
-      ? `<span class="module-chip clickable" onclick="closeModal();openTimetableModal('${uid}','${escJs(m)}')" title="View timetable for ${esc(m)}">📖 ${esc(m)}</span>`
-      : `<span class="module-chip clickable" onclick="closeModal();openModuleFeed('${escJs(m)}')" title="View discussions for ${esc(m)}">📖 ${esc(m)}</span>`
-    ).join('')}
-              ${modules.length > 12 ? `<span class="module-chip" style="opacity:0.6">+${modules.length - 12} more</span>` : ''}
-            </div>
+          <div class="user-preview-identity">
+            <div class="user-preview-name">${esc(user.displayName || 'Student')}${verifiedBadge(uid)}</div>
+            <div class="user-preview-sub">${esc(subParts.join(' · '))}</div>
           </div>
-        ` : ''}
-        <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-top:12px">
-          ${isMe ? '' : (!inSameDmChat && isFriend ? `<button class="btn-primary" onclick="closeModal();startChat('${uid}','${escJs(user.displayName || 'Student')}','${escJs(user.photoURL || '')}')">Message</button>` : '')}
-          ${isMe ? '' : (!inSameDmChat && !isFriend && allowsAnon ? `<button class="btn-outline anon-msg-btn" onclick="closeModal();startAnonChat('${uid}','${escJs(user.displayName || 'Student')}','${escJs(user.photoURL || '')}', true)" style="display:inline-flex;align-items:center;gap:6px"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 10h.01"/><path d="M15 10h.01"/><path d="M12 2a8 8 0 0 0-8 8v12l3-3 2.5 2.5L12 19l2.5 2.5L17 19l3 3V10a8 8 0 0 0-8-8z"/></svg> Anonymous</button>` : '')}
-          ${isMe ? '' : (!isFriend && !isPending ? `<button class="btn-outline" onclick="closeModal();sendFriendRequest('${uid}','${escJs(user.displayName || 'Student')}','${escJs(user.photoURL || '')}')">Add Friend</button>` : (!isFriend && isPending ? `<button class="btn-outline" disabled style="opacity:0.65">Request Sent</button>` : ''))}
-          ${isMe ? `<button class="btn-outline" onclick="closeModal();openTimetableModal('${uid}')" style="display:inline-flex;align-items:center;gap:6px"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg> Timetable</button>` : ''}
-          <button class="btn-secondary" onclick="closeModal();openProfile('${uid}')">View Full Profile &amp; Posts →</button>
         </div>
+
+        <div class="user-preview-actions-row">
+          ${isMe
+            ? `<button type="button" class="btn-primary btn-sm" onclick="closeModal();openEditProfile()">Edit Profile</button>
+               <button type="button" class="btn-outline btn-sm" onclick="closeModal();openProfile('${uid}')">Full Profile →</button>`
+            : `${!inSameDmChat && isFriend ? `<button type="button" class="btn-primary btn-sm" onclick="closeModal();startChat('${uid}','${escJs(user.displayName || 'Student')}','${escJs(user.photoURL || '')}')">Message</button>` : ''}
+               ${!inSameDmChat && !isFriend && allowsAnon ? `<button type="button" class="btn-outline btn-sm anon-msg-btn" onclick="closeModal();startAnonChat('${uid}','${escJs(user.displayName || 'Student')}','${escJs(user.photoURL || '')}', true)">${uiIcon('ghost', 13)} Whisper</button>` : ''}
+               ${!isFriend && !isPending ? `<button type="button" class="btn-outline btn-sm" onclick="closeModal();sendFriendRequest('${uid}','${escJs(user.displayName || 'Student')}','${escJs(user.photoURL || '')}')">Add Friend</button>` : (!isFriend && isPending ? `<button type="button" class="btn-outline btn-sm" disabled style="opacity:0.65">Requested</button>` : '')}
+               <button type="button" class="btn-secondary btn-sm" onclick="closeModal();openProfile('${uid}')">Profile →</button>`
+          }
+        </div>
+
+        ${hasModulesTab ? `
+          <div class="edit-tabs-bar user-preview-tabs" role="tablist">
+            <button type="button" class="edit-tab-btn user-preview-tab-btn ${activeTab === 'overview' ? 'active' : ''}" data-uptab="overview" role="tab" aria-selected="${activeTab === 'overview'}" onclick="switchUserPreviewTab('overview')">Overview</button>
+            <button type="button" class="edit-tab-btn user-preview-tab-btn ${activeTab === 'modules' ? 'active' : ''}" data-uptab="modules" role="tab" aria-selected="${activeTab === 'modules'}" onclick="switchUserPreviewTab('modules')">${isMe ? (modules.length ? `Schedule (${modules.length})` : 'Schedule') : `Modules (${modules.length})`}</button>
+          </div>
+          <div class="user-preview-pane ${activeTab === 'overview' ? 'active' : ''}" data-uppane="overview">${overviewHtml}</div>
+          <div class="user-preview-pane ${activeTab === 'modules' ? 'active' : ''}" data-uppane="modules">${modulesHtml}</div>
+        ` : `
+          <div class="user-preview-pane active" data-uppane="overview">${overviewHtml}</div>
+        `}
       </div>
     `);
   };
@@ -16254,13 +16417,13 @@ async function showUserPreview(uid) {
   try {
     // 0ms instant open from cache!
     if (cachedUser) {
-      renderPreviewModal(cachedUser);
+      renderPreviewModal(cachedUser, false);
     }
     if (isMe || showcaseProf || !navigator.onLine || window.UNIBO_OFFLINE_SDK_FALLBACK) {
       if (!cachedUser) toast('User profile unavailable offline');
       return;
     }
-    // Fetch fresh profile doc (silently refreshes if already painted from cache)
+    // Fetch fresh profile doc (silently refreshes if already painted from cache, preserving active tab)
     const doc = await db.collection('users').doc(uid).get();
     if (!doc.exists) {
       if (!cachedUser) toast('User not found');
@@ -16271,7 +16434,7 @@ async function showUserPreview(uid) {
     const modalOpenForSameUid = $('#modal-bg')?.style.display === 'flex'
       && !!document.querySelector(`[data-preview-uid="${uid}"]`);
     if (!cachedUser || modalOpenForSameUid) {
-      renderPreviewModal(freshUser);
+      renderPreviewModal(freshUser, !!cachedUser);
     }
   } catch (e) {
     if (!cachedUser) toast('Could not load user');
@@ -20674,40 +20837,117 @@ async function ensureFriendDMConversation(otherUid, otherName, otherPhoto) {
 }
 
 // ─── Timetable & Lecture Schedule Viewer ─────────
-function locateTimetableVenue(venueStr = '') {
-  closeModal();
-  if (!venueStr) return;
-  const clean = String(venueStr).toUpperCase().trim();
-  let matchedLocation = null;
+function extractCampusBuildingCodeFromVenue(venueStr = '', availableCodes = []) {
+  const raw = String(venueStr || '').trim();
+  if (!raw || /^(TBA|ONLINE|VIRTUAL|NONE|N\/A)$/i.test(raw)) return '';
+  const codeMap = new Map();
+  (availableCodes || []).forEach(c => {
+    const clean = String(c || '').trim();
+    if (clean) codeMap.set(clean.toUpperCase(), clean);
+  });
+  const resolveCode = (cand) => {
+    const u = String(cand || '').trim().toUpperCase();
+    if (!u) return '';
+    if (codeMap.size) return codeMap.get(u) || '';
+    return u;
+  };
 
-  if (typeof CAMPUS_LOCATIONS !== 'undefined' && Array.isArray(CAMPUS_LOCATIONS) && CAMPUS_LOCATIONS.length) {
-    if (clean.includes('A2') || clean.includes('CS') || clean.includes('COMP')) {
-      matchedLocation = CAMPUS_LOCATIONS.find(l => l.id === 'cs-building' || l.id === 'lab-block');
-    } else if (clean.includes('A5') || clean.includes('HALL') || clean.includes('GREAT')) {
-      matchedLocation = CAMPUS_LOCATIONS.find(l => l.id === 'main-hall' || l.id === 'amphitheatre');
-    } else if (clean.includes('LIB')) {
-      matchedLocation = CAMPUS_LOCATIONS.find(l => l.id === 'library');
-    } else if (clean.includes('LAB')) {
-      matchedLocation = CAMPUS_LOCATIONS.find(l => l.id === 'lab-block');
-    } else if (clean.includes('ADM')) {
-      matchedLocation = CAMPUS_LOCATIONS.find(l => l.id === 'admin');
-    } else if (clean.includes('SPORT') || clean.includes('GYM')) {
-      matchedLocation = CAMPUS_LOCATIONS.find(l => l.id === 'sports-complex');
-    } else {
-      matchedLocation = CAMPUS_LOCATIONS[0];
+  // Strip campus prefix like "MC-" or "MC " (e.g., MC-A5_109 -> A5_109, MC-A2F_101 -> A2F_101)
+  const stripped = raw.toUpperCase().replace(/^(?:MC|MAHIKENG|MAFIKENG)[-_:\s]+/, '').trim();
+
+  // 1. Exact code match (e.g., "A6", "A14", "D1-Pool")
+  const exact = resolveCode(stripped);
+  if (exact) return exact;
+
+  // 2. Delimited building prefix with optional wing letter (e.g. "A5_109", "A14_G23", "A2F_101", "A6-105", "Block A3 102")
+  const delimMatch = stripped.match(/^(?:BLOCK\s*|BLDG\s*|BUILDING\s*)?([A-E]\d{1,2})([A-Z])?(?:[-_/\s,.]|$)/);
+  if (delimMatch) {
+    const hit = resolveCode(delimMatch[1]);
+    if (hit) return hit;
+  }
+
+  // 3. Concatenated building + room number (e.g. "A6105" -> A6, "A14105" -> A14, "A11G05" -> A11, "A1105" -> A1, "A6G01" -> A6)
+  const twoDigitRoom = stripped.match(/^(A1[0-4])(?:[A-Z]?\d{3}[A-Z]?|G\d{1,2}[A-Z]?|[A-Z]\d{1,2}[A-Z]?)$/);
+  if (twoDigitRoom) {
+    const hit = resolveCode(twoDigitRoom[1]);
+    if (hit) return hit;
+  }
+  const oneDigitRoom = stripped.match(/^([A-E]\d)(?:[A-Z]?\d{2,3}[A-Z]?|G\d{1,2}[A-Z]?|[A-Z]\d{1,2}[A-Z]?)$/);
+  if (oneDigitRoom) {
+    const hit = resolveCode(oneDigitRoom[1]);
+    if (hit) return hit;
+  }
+
+  // 4. Match building friendly name / aliases (e.g., "Great Hall", "Exam Hall", "Library", "Teaching Centre")
+  const normRaw = normalizePlaceKey(raw);
+  if (normRaw && typeof getCampusBuildingMeta === 'function') {
+    const candidates = availableCodes.length ? availableCodes : Object.keys(DEFAULT_CAMPUS_BUILDING_META || {});
+    for (const c of candidates) {
+      const meta = getCampusBuildingMeta(c);
+      if (meta.name && normRaw.includes(normalizePlaceKey(meta.name))) return c;
+      if ((meta.aliases || []).some(a => normRaw.includes(normalizePlaceKey(a)))) return c;
     }
   }
 
-  showScreen('app');
-  navigate('explore');
-  if (matchedLocation) {
-    setTimeout(() => {
-      openLocationDetail(matchedLocation.id);
-      toast(`Locating ${venueStr} (${matchedLocation.name})`);
-    }, 450);
-  } else {
-    toast(`Viewing campus radar for ${venueStr}`);
+  // 5. Fallback: any embedded building token (A14..E6) present in GeoJSON
+  const tokens = stripped.match(/\b([A-E]\d{1,2})[A-Z]?(?:[-_/\s]|$)/g) || [];
+  for (const tok of tokens) {
+    const m = tok.match(/([A-E]\d{1,2})/);
+    if (m) {
+      const hit = resolveCode(m[1]);
+      if (hit) return hit;
+    }
   }
+  // Last-resort prefix match (e.g. "A6105B" -> "A6")
+  const looseTwo = stripped.match(/^(A1[0-4])/);
+  if (looseTwo) {
+    const hit = resolveCode(looseTwo[1]);
+    if (hit) return hit;
+  }
+  const looseOne = stripped.match(/^([A-E]\d)/);
+  if (looseOne) {
+    const hit = resolveCode(looseOne[1]);
+    if (hit) return hit;
+  }
+  return '';
+}
+
+async function locateTimetableVenue(venueStr = '') {
+  closeModal();
+  const rawVenue = String(venueStr || '').trim();
+  if (!rawVenue || /^TBA$/i.test(rawVenue)) {
+    toast('Venue not announced yet');
+    return;
+  }
+
+  const points = await ensureCampusPlacePoints().catch(() => []);
+  const availableCodes = (points || []).map(p => p.code || p.label).filter(Boolean);
+  const buildingCode = extractCampusBuildingCodeFromVenue(rawVenue, availableCodes);
+  const matchedPt = buildingCode
+    ? (points || []).find(p => String(p.code || p.label || '').toUpperCase() === buildingCode.toUpperCase())
+    : null;
+
+  if (!matchedPt || !Number.isFinite(matchedPt.lat) || !Number.isFinite(matchedPt.lng)) {
+    toast(`Building for "${rawVenue}" isn't mapped yet`);
+    return;
+  }
+
+  const meta = getCampusBuildingMeta(matchedPt.code || buildingCode);
+  const baseLabel = meta.displayTitle || matchedPt.label || buildingCode;
+  const routeLabel = rawVenue.toUpperCase() === String(buildingCode).toUpperCase()
+    ? baseLabel
+    : `${baseLabel} (${rawVenue})`;
+
+  _pendingRadarPinnedPoint = { lat: matchedPt.lat, lng: matchedPt.lng, label: routeLabel };
+  setPendingMapRoute({ lat: matchedPt.lat, lng: matchedPt.lng }, { label: routeLabel, targetId: buildingCode, source: 'timetable' });
+  exploreView = 'radar';
+  showScreen('app');
+  if (state.page !== 'explore') {
+    navigate('explore');
+  } else {
+    renderExploreView();
+  }
+  toast(`Routing to ${routeLabel}`);
 }
 
 let _lastLectureNotifiedKey = {};
@@ -22521,7 +22761,10 @@ async function viewPost(pid, options = {}) {
       </div>
     `);
 
-    let post = (state.posts || []).find(item => item.id === postId) || null;
+    let post = (state.posts || []).find(item => item.id === postId)
+      || getLocalPostById(postId)
+      || (window.UNIBO_LAUNCH_SHOWCASE?.getPosts?.() || []).find(item => item.id === postId)
+      || null;
     if (!post) {
       const doc = await db.collection('posts').doc(postId).get();
       if (!doc.exists) {
@@ -29002,6 +29245,6 @@ document.addEventListener('DOMContentLoaded', () => {
     filterLandlordResOptions, selectLandlordResidence, submitLandlordPhotos, checkLandlordPortalHash,
     openCampus360Viewer, openGeoBuildingDetail, setExplorePlacesBlock, filterExplorePlaces,
     openOwnProfilePhotoSheet, triggerQuickAvatarPick, quickRemoveProfilePhotoOptimistic,
-    openOfflineBuildingsQuickModal, switchEditProfileTab
+    openOfflineBuildingsQuickModal, switchEditProfileTab, switchUserPreviewTab, extractCampusBuildingCodeFromVenue
   });
 });
