@@ -4678,11 +4678,27 @@ function inferExtFromMime(mime = '', fallback = 'bin') {
   return map[m] || fallback;
 }
 
+function getAppwriteBridgeBaseUrl() {
+  return String(window.UNINO_APPWRITE_BRIDGE_BASE_URL || 'https://69dd474c000ed9db9d03.fra.appwrite.run').replace(/\/+$/, '');
+}
+
+async function waitForLiveAuthUser(maxWaitMs = 3500) {
+  if (auth?.currentUser) return auth.currentUser;
+  const started = Date.now();
+  while (Date.now() - started < maxWaitMs) {
+    await new Promise(r => setTimeout(r, 120));
+    if (auth?.currentUser) return auth.currentUser;
+  }
+  return auth?.currentUser || null;
+}
+
 /**
  * Upload any media file (voice notes, photos, videos, stories, chat, events, listings, residences, 360° HD)
  * to Azure Blob Storage (`app-media` container) via the authenticated Appwrite Bridge Function.
- * Uses direct 15-minute write-SAS PUT for fast zero-overhead uploads up to 100MB, with an automatic
- * server-side proxy fallback for files <= 4MB (e.g. voice notes & images).
+ * - For files <= 2.5MB (voice notes, chat images, compressed feed photos, comments), uses a single
+ *   CORS-free authenticated proxy upload (`/media/upload`) for instant reliability on Web & Android WebView.
+ * - For larger files up to 100MB (videos, large GIFs, HD 360°), uses short-lived write-SAS direct PUT
+ *   to Azure Blob Storage (`/media/upload-url`), with automatic proxy fallback up to 4MB.
  * Kept under both `uploadMediaToAzure` and legacy name `uploadToR2` for full compatibility.
  */
 async function uploadMediaToAzure(file, folder = 'general') {
@@ -4690,9 +4706,15 @@ async function uploadMediaToAzure(file, folder = 'general') {
   const cleanFolder = String(folder || 'general').trim().toLowerCase() || 'general';
   let uploadFile = file;
 
-  // Auto-compress oversized non-GIF, non-360° images (> 1.8MB) so posts/chat photos upload snappily
+  const liveUser = await waitForLiveAuthUser(3500);
+  if (!liveUser) {
+    toast('Sign in to upload media.');
+    return null;
+  }
+
+  // Auto-compress oversized non-GIF, non-360° images (> 1.4MB) so posts/chat photos upload snappily
   const rawMime = String(file.type || '').split(';')[0].trim().toLowerCase();
-  if (rawMime.startsWith('image/') && rawMime !== 'image/gif' && cleanFolder !== 'tour360' && file.size > 1.8 * 1024 * 1024) {
+  if (rawMime.startsWith('image/') && rawMime !== 'image/gif' && cleanFolder !== 'tour360' && file.size > 1.4 * 1024 * 1024) {
     try {
       const compressedDataUrl = await compress(file, 1440, 0.82);
       const compBlob = await (await fetch(compressedDataUrl)).blob();
@@ -4706,14 +4728,41 @@ async function uploadMediaToAzure(file, folder = 'general') {
   const ext = inferExtFromMime(contentType, cleanFolder === 'voice' ? 'webm' : 'bin');
   const safeFileName = (uploadFile.name || `${cleanFolder}_${Date.now()}.${ext}`).replace(/[^a-zA-Z0-9._-]/g, '_');
   const base = getAppwriteBridgeBaseUrl();
+  const fileBytes = Number(uploadFile.size || 0);
 
-  // Primary Path A: Authenticated short-lived write-SAS direct PUT to Azure Blob Storage (fast, supports up to 100MB videos)
+  const tryProxyUpload = async () => {
+    const dataUrl = await blobToDataUrl(uploadFile);
+    const proxyResp = await postToAppwriteBridge(`${base}/media/upload`, {
+      folder: cleanFolder,
+      contentType,
+      fileName: safeFileName,
+      dataUrl
+    });
+    const proxyJson = await proxyResp.json().catch(() => null);
+    if (proxyResp.ok && proxyJson?.result?.mediaUrl) {
+      return proxyJson.result.mediaUrl;
+    }
+    console.warn('Azure proxy upload failed:', proxyResp.status, proxyJson?.error || '');
+    return null;
+  };
+
+  // Fast Path 1: Single-hop CORS-free proxy upload for voice notes & photos <= 2.5MB
+  if (fileBytes > 0 && fileBytes <= 2.5 * 1024 * 1024) {
+    try {
+      const proxyUrl = await tryProxyUpload();
+      if (proxyUrl) return proxyUrl;
+    } catch (eProxy) {
+      console.warn('Azure fast proxy upload error, trying direct SAS PUT:', eProxy?.message || eProxy);
+    }
+  }
+
+  // Primary Large-File Path 2: Authenticated 15-min write-SAS direct PUT to Azure Blob Storage (up to 100MB videos)
   try {
     const sasResp = await postToAppwriteBridge(`${base}/media/upload-url`, {
       folder: cleanFolder,
       contentType,
       fileName: safeFileName,
-      sizeBytes: uploadFile.size || 0
+      sizeBytes: fileBytes
     });
     const sasJson = await sasResp.json().catch(() => null);
     if (sasResp.ok && sasJson?.result?.uploadUrl && sasJson?.result?.mediaUrl) {
@@ -4738,23 +4787,13 @@ async function uploadMediaToAzure(file, folder = 'general') {
     console.warn('Azure direct upload failed, checking proxy fallback:', e?.message || e);
   }
 
-  // Fallback Path B: Server-side proxy through Appwrite Bridge for files <= 4MB (bulletproof for voice notes & photos)
-  if ((uploadFile.size || 0) <= 4 * 1024 * 1024) {
+  // Fallback Path 3: Server-side proxy for medium files (2.5MB..4MB)
+  if (fileBytes > 2.5 * 1024 * 1024 && fileBytes <= 4 * 1024 * 1024) {
     try {
-      const dataUrl = await blobToDataUrl(uploadFile);
-      const proxyResp = await postToAppwriteBridge(`${base}/media/upload`, {
-        folder: cleanFolder,
-        contentType,
-        fileName: safeFileName,
-        dataUrl
-      });
-      const proxyJson = await proxyResp.json().catch(() => null);
-      if (proxyResp.ok && proxyJson?.result?.mediaUrl) {
-        return proxyJson.result.mediaUrl;
-      }
-      console.error('Azure proxy upload failed:', proxyResp.status, proxyJson?.error || '');
+      const proxyUrl = await tryProxyUpload();
+      if (proxyUrl) return proxyUrl;
     } catch (e2) {
-      console.error('Azure proxy upload error:', e2?.message || e2);
+      console.error('Azure proxy fallback error:', e2?.message || e2);
     }
   }
 
@@ -5509,12 +5548,72 @@ function clearOfflineSessionCache() {
     _postCommentsCache.clear();
     _exploreUsersLastFetchedAt = 0;
     allExploreUsers = [];
+    _pendingFreshFeedPosts = null;
+    _feedRenderedAt = 0;
+    _feedAllowImmediateApply = false;
   } catch (_) { }
 }
 
 const OFFLINE_FEED_SCHEMA_VERSION = 2;
 let _showingCachedFeed = false;
 let _feedLiveListenerActive = false;
+let _feedRenderedAt = 0;
+let _pendingFreshFeedPosts = null;
+let _feedAllowImmediateApply = false;
+
+function showFeedNewPostsPill(count = 1) {
+  const pill = document.getElementById('feed-new-posts-pill');
+  if (!pill) return;
+  const n = Math.max(1, Number(count || 1));
+  pill.innerHTML = `<span class="new-posts-arrow">↑</span> ${n} new post${n === 1 ? '' : 's'}`;
+  pill.style.display = 'inline-flex';
+}
+
+function hideFeedNewPostsPill() {
+  const pill = document.getElementById('feed-new-posts-pill');
+  if (pill) pill.style.display = 'none';
+}
+
+function applyPendingFreshFeedPosts() {
+  if (!Array.isArray(_pendingFreshFeedPosts) || !_pendingFreshFeedPosts.length) {
+    hideFeedNewPostsPill();
+    return;
+  }
+  const fresh = _pendingFreshFeedPosts;
+  _pendingFreshFeedPosts = null;
+  hideFeedNewPostsPill();
+  state.posts = fresh;
+  saveCachedFeedSnapshot(fresh);
+  renderFeedResults(fresh);
+  _feedRenderedAt = Date.now();
+  const contentEl = document.getElementById('content');
+  if (contentEl) {
+    try { contentEl.scrollTo({ top: 0, behavior: 'smooth' }); } catch (_) { contentEl.scrollTop = 0; }
+  }
+}
+window.applyPendingFreshFeedPosts = applyPendingFreshFeedPosts;
+
+function patchVisibleFeedPostCardsInPlace(freshPosts = [], uid = '') {
+  if (!Array.isArray(freshPosts) || !freshPosts.length) return;
+  const byId = new Map(freshPosts.map(p => [p.id, p]));
+  state.posts = (state.posts || []).map(oldPost => {
+    const fresh = byId.get(oldPost.id);
+    if (!fresh) return oldPost;
+    const card = document.getElementById('post-' + fresh.id);
+    if (card) {
+      const liked = (fresh.likes || []).includes(uid);
+      const myReaction = getUserReaction(fresh.reactions, fresh.likes || []);
+      const likeBtn = card.querySelector('.post-like-action');
+      if (likeBtn) {
+        likeBtn.className = `post-action post-like-action ${liked ? 'liked' : ''} ${myReaction && myReaction !== '❤️' ? 'reacted' : ''}`;
+        likeBtn.innerHTML = renderPostLikeMarkup(fresh);
+      }
+      const statsEl = card.querySelector('.post-stats');
+      if (statsEl) statsEl.innerHTML = renderPostStatsMarkup(fresh);
+    }
+    return { ...oldPost, ...fresh };
+  });
+}
 
 function saveCachedFeedSnapshot(posts = []) {
   if (!Array.isArray(posts) || !posts.length || state.user?.isDemo) return;
@@ -8235,6 +8334,9 @@ async function triggerFeedInstantRefresh(btn) {
   _feedInlineSuggestedUserIds = new Set();
 
   _feedIsRefreshing = true;
+  _pendingFreshFeedPosts = null;
+  _feedAllowImmediateApply = true;
+  hideFeedNewPostsPill();
   _feedFocusedPostId = '';
   _feedFocusLockUntil = 0;
   _pendingFeedFocusPostId = '';
@@ -8973,7 +9075,7 @@ function renderFeedPeopleSuggestions(query) {
       const displayName = resolved.name || u.displayName || 'User';
       const fullMeta = formatUserMetaLine(u, 120);
       return `
-      <button type="button" class="feed-people-item" onmousedown="event.preventDefault();openProfile('${u.id}')">
+      <button type="button" class="feed-people-item" onmousedown="event.preventDefault();showUserPreview('${u.id}')">
         ${avatar(displayName, u.photoURL, 'avatar-sm')}
         <div class="feed-people-info">
           <span class="feed-people-name">${esc(displayName)}</span>
@@ -9161,7 +9263,9 @@ function dismissFeedCampusDock() {
 window.dismissFeedCampusDock = dismissFeedCampusDock;
 
 function renderFeed() {
-  resetFeedSeeds(); // new random order every time feed is opened / refreshed
+  if (!Array.isArray(state.posts) || !state.posts.length) {
+    resetFeedSeeds();
+  }
   const c = $('#content'), p = state.profile;
   const shouldDelayDiscover = !!_feedRestorePendingPaint;
   let discoverLoaded = !shouldDelayDiscover;
@@ -9210,6 +9314,9 @@ function renderFeed() {
         <span class="inline-spinner" style="width:14px;height:14px;color:var(--accent)"></span>
         <span>Refreshing…</span>
       </div>
+      <div class="feed-new-posts-wrap">
+        <button type="button" id="feed-new-posts-pill" class="feed-new-posts-pill" style="${_pendingFreshFeedPosts?.length ? 'display:inline-flex' : 'display:none'}" onclick="applyPendingFreshFeedPosts()">↑ New posts</button>
+      </div>
 
       <!-- Feed Content Lenses (Clean pill bar matching reference) -->
       <div class="feed-lenses-bar" role="tablist" aria-label="Filter feed">
@@ -9223,7 +9330,7 @@ function renderFeed() {
 
       <!-- Compact Single-Row Composer -->
       <div class="create-post-prompt campus-composer-compact" onclick="openCreateModal('post')">
-        ${avatar(p.displayName, p.photoURL, 'avatar-sm')}
+        <div class="avatar-preview-trigger" onclick="event.stopPropagation();showUserPreview('${state.user?.uid || ''}')" title="Your profile preview">${avatar(p.displayName, p.photoURL, 'avatar-sm')}</div>
         <span class="composer-compact-input">What's on your mind?</span>
         <div class="composer-compact-tools" onclick="event.stopPropagation()">
           <button type="button" class="composer-mini-btn" onclick="openCreateModal('post', { pickMedia: true })" title="Photo or video" aria-label="Photo or video">${uiIcon('image', 15)}</button>
@@ -9280,11 +9387,11 @@ function renderFeed() {
   else loadCampusAnnouncementBanner().catch(() => { });
   if (Array.isArray(state.posts) && state.posts.length) {
     renderFeedResults(state.posts);
+    _feedRenderedAt = Date.now();
   }
   loadCampusEvents().then(() => {
     renderCampusPulseSidebar();
-    if (Date.now() < _feedFocusLockUntil) return;
-    if (Array.isArray(state.posts) && state.posts.length) renderFeedResults(state.posts);
+    if (_feedDiscoverTab === 'events') loadDiscoverEvents();
   }).catch(() => { });
 
   const searchInput = $('#feed-search-input');
@@ -9399,34 +9506,27 @@ function renderFeed() {
 
       const prevIds = previousPosts.map(post => post.id).join(',');
       const nextIds = scored.map(post => post.id).join(',');
-      // ── Diff-based update: only re-render fully when post list changes (always re-render when replacing cached snapshot!) ──
       const wasCachedFeed = _showingCachedFeed;
       _showingCachedFeed = false;
-      const idsUnchanged = !wasCachedFeed && prevIds === nextIds;
-      const onlyModifications = !wasCachedFeed && snap.docChanges().every(ch => ch.type === 'modified');
+      const hasPaintedCards = !!document.querySelector('#feed-posts .post-card');
+      const prevIdSet = new Set(previousPosts.map(post => post.id));
+      const brandNewPosts = scored.filter(post => !prevIdSet.has(post.id));
+      const nextIdSet = new Set(scored.map(post => post.id));
+      const removedAnyVisible = previousPosts.some(post => !nextIdSet.has(post.id) && !!document.getElementById('post-' + post.id));
 
-      state.posts = scored;
       saveCachedFeedSnapshot(scored);
       warmAvatarCache(scored.map(p => p.authorPhoto).filter(Boolean));
 
-      if (idsUnchanged && onlyModifications) {
-        // Just refresh the like/reaction UI on changed post cards — no full re-render
-        snap.docChanges().forEach(ch => {
-          const post = scored.find(p => p.id === ch.doc.id);
-          if (!post) return;
-          const card = document.getElementById('post-' + post.id);
-          if (!card) return;
-          const liked = (post.likes || []).includes(uid);
-          const myReaction = getUserReaction(post.reactions, post.likes || []);
-          const lc = getReactionSummary(post.reactions, post.likes || []).total;
-          const likeBtn = card.querySelector('.post-like-action');
-          if (likeBtn) {
-            likeBtn.className = `post-action post-like-action ${liked ? 'liked' : ''} ${myReaction && myReaction !== '❤️' ? 'reacted' : ''}`;
-            likeBtn.innerHTML = renderPostLikeMarkup(post);
-          }
-          const statsEl = card.querySelector('.post-stats');
-          if (statsEl) statsEl.innerHTML = renderPostStatsMarkup(post);
-        });
+      // Stable non-disruptive update when feed cards are already on screen:
+      // 1. Same posts (only likes/reactions/comments changed): patch cards in place, zero scroll/video jump.
+      // 2. Brand-new posts arrived while user is already reading cached or live feed:
+      //    keep user's reading position intact and show a sleek "↑ N new posts" pill instead of yanking feed midway!
+      const isFreshUserAction = _feedIsRefreshing || _feedAllowImmediateApply;
+      const feedAgeMs = _feedRenderedAt ? (Date.now() - _feedRenderedAt) : 0;
+      const userAlreadyReading = hasPaintedCards && ((contentEl?.scrollTop || 0) > 40 || feedAgeMs > 900);
+
+      if (hasPaintedCards && !isFreshUserAction && !removedAnyVisible && brandNewPosts.length === 0) {
+        patchVisibleFeedPostCardsInPlace(scored, uid);
         window._lastLikedPost = null;
         c.style.opacity = '';
         _feedRestorePendingPaint = false;
@@ -9434,6 +9534,23 @@ function renderFeed() {
         ensureDiscoverLoaded();
         return;
       }
+
+      if (hasPaintedCards && !isFreshUserAction && brandNewPosts.length > 0 && (wasCachedFeed || userAlreadyReading)) {
+        patchVisibleFeedPostCardsInPlace(scored, uid);
+        _pendingFreshFeedPosts = scored;
+        showFeedNewPostsPill(brandNewPosts.length);
+        window._lastLikedPost = null;
+        c.style.opacity = '';
+        _feedRestorePendingPaint = false;
+        _pendingFeedScrollRestore = null;
+        ensureDiscoverLoaded();
+        return;
+      }
+
+      _feedAllowImmediateApply = false;
+      _pendingFreshFeedPosts = null;
+      hideFeedNewPostsPill();
+      state.posts = scored;
 
       const hasPendingFeedFocus = !!_pendingFeedFocusPostId || Date.now() < _feedFocusLockUntil;
       const restoreScroll = hasPendingFeedFocus
@@ -9443,6 +9560,7 @@ function renderFeed() {
           : (contentEl ? contentEl.scrollTop : _feedScrollTop));
 
       renderFeedResults(scored);
+      _feedRenderedAt = Date.now();
       if (_feedIsRefreshing) {
         _feedIsRefreshing = false;
         const banner = document.getElementById('feed-refresh-banner');
@@ -9627,7 +9745,7 @@ function loadDiscoverPeople(options = {}) {
           : `<button type="button" class="discover-card-btn" onclick="event.preventDefault();event.stopPropagation();sendFriendRequest('${u.id}','${escJs(u.displayName)}','${escJs(u.photoURL || '')}', this)">Connect</button>`;
       return `
         <div class="discover-card" onclick="if(event.target.closest('button')) return; openProfile('${u.id}')">
-          <div class="discover-card-avatar">
+          <div class="discover-card-avatar avatar-preview-trigger" onclick="event.stopPropagation();showUserPreview('${u.id}')" title="Quick profile preview">
             ${avatar(u.displayName, u.photoURL, 'avatar-lg')}
             ${online}
           </div>
@@ -10130,7 +10248,7 @@ async function openStoryInsights(storyId = '') {
     const renderRows = (arr = [], kind = 'Viewed') => arr.length
       ? arr.map(uid => {
         const info = getResolvedUserIdentity(uid, 'User', null);
-        return `<button class="cluster-user-row" onclick="closeModal();openProfile('${uid}')">${avatar(info.name, info.photo, 'avatar-sm')}<span>${esc(info.name)}</span><small style="margin-left:auto;color:var(--text-secondary)">${kind}</small></button>`;
+        return `<button class="cluster-user-row" onclick="showUserPreview('${uid}')">${avatar(info.name, info.photo, 'avatar-sm')}<span>${esc(info.name)}</span><small style="margin-left:auto;color:var(--text-secondary)">${kind}</small></button>`;
       }).join('')
       : `<div class="empty-state" style="padding:10px 0"><p>No one yet</p></div>`;
     openModal(`
@@ -10378,7 +10496,7 @@ function renderFeedInlineSuggestionCard(user = {}) {
         <h3>People you may know</h3>
       </div>
       <div class="discover-card" style="margin:0 14px 14px">
-        <div class="discover-card-avatar">
+        <div class="discover-card-avatar avatar-preview-trigger" onclick="event.stopPropagation();showUserPreview('${user.id}')" title="Quick profile preview">
           ${avatar(displayName, user.photoURL, 'avatar-lg')}
           ${user.status === 'online' ? '<span class="online-dot"></span>' : ''}
         </div>
@@ -10501,7 +10619,7 @@ function renderFeedInlineSuggestionRail(users = []) {
         ? `<button class="btn-sm btn-outline" disabled style="opacity:0.6;cursor:not-allowed">Pending…</button>`
         : `<button type="button" class="btn-sm btn-primary" onclick="event.preventDefault();event.stopPropagation();sendFriendRequest('${user.id}','${escJs(displayName)}','${escJs(user.photoURL || '')}', this)">Add</button>`;
     return `<div class="suggested-card" onclick="if(event.target.closest('button')) return; openProfile('${user.id}')">
-          ${avatar(displayName, user.photoURL, 'avatar-lg')}
+          <div class="avatar-preview-trigger" onclick="event.stopPropagation();showUserPreview('${user.id}')" title="Quick profile preview">${avatar(displayName, user.photoURL, 'avatar-lg')}</div>
           <div class="suggested-card-name">${esc(displayName)}</div>
           <div class="suggested-card-meta" title="${esc(formatUserMetaLine(user, 120))}">${esc(meta)}${user.gender ? ` · ${esc(user.gender)}` : ''}</div>
           ${action}
@@ -10595,10 +10713,10 @@ function renderSinglePostCardHtml(post, videoPlayersOut = [], idPrefix = 'feed')
         </div>` : ''}
         <div class="post-header">
           ${post.isAnonymous
-      ? `<div class="avatar-md anon-avatar" onclick="openAnonPostActions('${post.authorId}', '${post.id}')" style="cursor:pointer">${uiIcon('ghost', 18)}</div>`
-      : `<div class="feed-author-avatar" data-author-id="${post.authorId}" data-author-name="${esc(displayAuthorName)}" onclick="closeModal();openProfile('${post.authorId}')" style="cursor:pointer">${avatar(displayAuthorName, displayAuthorPhoto, 'avatar-md')}</div>`}
+      ? `<div class="avatar-md anon-avatar" onclick="event.stopPropagation();openAnonPostActions('${post.authorId}', '${post.id}')" style="cursor:pointer">${uiIcon('ghost', 18)}</div>`
+      : `<div class="feed-author-avatar avatar-preview-trigger" data-author-id="${post.authorId}" data-author-name="${esc(displayAuthorName)}" onclick="event.stopPropagation();showUserPreview('${post.authorId}')" style="cursor:pointer" title="View profile preview">${avatar(displayAuthorName, displayAuthorPhoto, 'avatar-md')}</div>`}
           <div class="post-header-info">
-            <div class="post-author-name" ${post.isAnonymous ? `onclick="openAnonPostActions('${post.authorId}', '${post.id}')" style="cursor:pointer"` : `onclick="closeModal();openProfile('${post.authorId}')"`}>${post.isAnonymous ? `${esc(getAnonymousLabelForPost(post))} <span class="anon-whisper-pill">Whisper</span>` : esc(displayAuthorName) + verifiedBadge(post.authorId)}</div>
+            <div class="post-author-name" ${post.isAnonymous ? `onclick="event.stopPropagation();openAnonPostActions('${post.authorId}', '${post.id}')" style="cursor:pointer"` : `onclick="event.stopPropagation();showUserPreview('${post.authorId}')" style="cursor:pointer"`}>${post.isAnonymous ? `${esc(getAnonymousLabelForPost(post))} <span class="anon-whisper-pill">Whisper</span>` : esc(displayAuthorName) + verifiedBadge(post.authorId)}</div>
             <div class="post-meta">${visIcon} <span>${metaParts.join(' · ')}</span></div>
           </div>
           ${!post.isAnonymous && post.authorId === state.user.uid ? `<button class="icon-btn post-more-btn" onclick="showPostOptions('${post.id}')" title="Options" style="margin-left:auto;font-size:18px;color:var(--text-tertiary)">⋯</button>` : ''}
@@ -10935,7 +11053,7 @@ function renderClipsContent(body) {
         <div class="reel-slide" data-idx="${i}" data-post-id="${p.id}">
           <video class="reel-video" src="${url}" loop playsinline preload="metadata" muted></video>
           <div class="reel-overlay-bottom">
-            <div class="reel-author" ${p.isAnonymous ? '' : `onclick="closeVideoHub();openProfile('${p.authorId}')"`}>
+            <div class="reel-author" ${p.isAnonymous ? '' : `onclick="closeVideoHub();showUserPreview('${p.authorId}')"`}>
               ${p.isAnonymous ? `<div class="avatar-sm anon-avatar">👻</div>` : avatar(reelIdentity.name, reelIdentity.photo, 'avatar-sm')}
               <span class="reel-author-name">${p.isAnonymous ? esc(getAnonymousLabelForPost(p)) : esc(reelIdentity.name)}</span>
             </div>
@@ -12114,8 +12232,8 @@ async function openComments(postId, options = {}) {
       const targetDisplayName = target ? (targetHidden ? 'Anonymous' : (target.authorName || 'User')) : '';
       const replyTargetTag = target ? `<span class="comment-reply-arrow">▸</span><span class="comment-reply-target">${esc(target.authorId === state.user.uid ? 'you' : targetDisplayName)}</span>` : '';
       const profileClick = hiddenIdentity && c.authorId !== state.user.uid
-        ? `onclick="openAnonPostActions('${c.authorId}')"`
-        : hiddenIdentity ? '' : `onclick="closeModal();openProfile('${c.authorId}')"`;
+        ? `onclick="event.stopPropagation();openAnonPostActions('${c.authorId}')"`
+        : hiddenIdentity ? '' : `onclick="event.stopPropagation();showUserPreview('${c.authorId}')"`;
       const authorClickStyle = (hiddenIdentity && c.authorId === state.user.uid) ? '' : 'style="cursor:pointer"';
       const reactionBadgeHtml = renderCommentReactionBadge(c.reactions, c.likes || [], postId, c.id);
 
@@ -12389,7 +12507,7 @@ async function postComment(postId) {
       node.dataset.postId = postId;
       node.dataset.authorId = state.user.uid;
       _commentStateCache[realCommentId] = { reactions: {}, likes: [] };
-      const dynProfileClick = commentAnon ? '' : `onclick="closeModal();openProfile('${state.user.uid}')" style="cursor:pointer"`;
+      const dynProfileClick = commentAnon ? '' : `onclick="event.stopPropagation();showUserPreview('${state.user.uid}')" style="cursor:pointer"`;
       node.innerHTML = `
         <div class="comment-avatar-col" ${dynProfileClick}>${commentAnon ? '<div class="avatar-sm anon-avatar">👻</div>' : avatar(displayName, displayPhoto, 'avatar-sm')}</div>
         <div class="comment-content-col">
@@ -13172,16 +13290,23 @@ No</textarea></div>
         let mediaURL = null, mediaType = 'text', imageURLs = null;
         if (pendingFiles.length && pendingIsVideo) {
           mediaURL = await uploadToR2(pendingFiles[0], 'videos');
+          if (!mediaURL) { toast('Video upload failed — post was not published.'); return; }
           mediaType = 'video';
         } else if (pendingFiles.length === 1) {
           mediaURL = await uploadToR2(pendingFiles[0], 'images');
+          if (!mediaURL) { toast('Image upload failed — post was not published.'); return; }
           mediaType = 'image';
         } else if (pendingFiles.length > 1) {
           imageURLs = [];
-          for (const f of pendingFiles) { imageURLs.push(await uploadToR2(f, 'images')); }
+          for (const f of pendingFiles) {
+            const uploadedUrl = await uploadToR2(f, 'images');
+            if (uploadedUrl) imageURLs.push(uploadedUrl);
+          }
+          if (!imageURLs.length) { toast('Photo upload failed — post was not published.'); return; }
           mediaURL = imageURLs[0];
-          mediaType = 'collage';
+          mediaType = imageURLs.length > 1 ? 'collage' : 'image';
         }
+        _feedAllowImmediateApply = true;
         const postRef = await db.collection('posts').add({
           content: safeText,
           imageURL: mediaType === 'image' || mediaType === 'collage' ? mediaURL : null,
@@ -13614,8 +13739,17 @@ async function getMahikengGeoPlaces() {
   const points = await ensureCampusPlacePoints();
   return [...(points || [])]
     .map(pt => {
-      const info = classifyMahikengBuilding(pt.label);
-      return { ...pt, ...info };
+      const code = pt.code || pt.label;
+      const info = classifyMahikengBuilding(code);
+      const meta = getCampusBuildingMeta(code);
+      const extraName = meta.name ? `${meta.name}${meta.aliases.length ? ` (${meta.aliases.slice(0, 2).join(', ')})` : ''}` : '';
+      return {
+        ...pt,
+        ...info,
+        label: meta.displayTitle || info.code,
+        subtitle: extraName ? `${extraName} · ${info.subtitle}` : info.subtitle,
+        searchText: meta.searchText || `${info.code} ${info.subtitle}`
+      };
     })
     .filter(pt => pt.block === 'A')
     .sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true, sensitivity: 'base' }));
@@ -14882,6 +15016,7 @@ function renderRadarView() {
       <button type="button" class="radar-quick-btn" onclick="openResidencesView()">${uiIcon('building', 14)} Residences (650)</button>
       <button type="button" class="radar-quick-btn" onclick="openCreateEvent()">${uiIcon('pin', 14)} Pin Event</button>
       <button type="button" class="radar-quick-btn" onclick="recenterMapToUserLocation()">${uiIcon('locate', 14)} My GPS</button>
+      ${_isAdmin ? `<button type="button" class="radar-quick-btn is-admin-btn" onclick="openAdminMapLabelsDirectory()">✏️ Map Labels</button>` : ''}
     </div>
     <div class="radar-map-wrap">
       <div id="radar-map" style="width:100%;height:330px;z-index:0"></div>
@@ -15091,7 +15226,7 @@ function renderRadarView() {
       .filter(place => scorePlaceQueryMatch(place.label, rawQuery) > 0);
 
     const geojsonPlaces = (await ensureCampusPlacePoints())
-      .filter(place => scorePlaceQueryMatch(place.label, rawQuery) > 0)
+      .filter(place => scorePlaceQueryMatch(place.searchText || place.label, rawQuery) > 0)
       .map(place => ({ type: 'place', ...place }));
 
     const remotePlaces = await searchOpenStreetMapDestinations(rawQuery, 4);
@@ -15102,10 +15237,17 @@ function renderRadarView() {
       ...geojsonPlaces,
       ...(remotePlaces || [])
     ])
-      .map(place => ({ ...place, type: 'place', _score: scorePlaceQueryMatch(place.label || '', rawQuery) + (place.source === 'campus' ? 10 : 0) }))
+      .map(place => ({
+        ...place,
+        type: 'place',
+        _score: Math.max(
+          scorePlaceQueryMatch(place.label || '', rawQuery),
+          scorePlaceQueryMatch(place.searchText || '', rawQuery)
+        ) + (place.source === 'geojson' ? 18 : (place.source === 'campus' ? 10 : 0))
+      }))
       .filter(place => place._score > 0)
       .sort((a, b) => b._score - a._score)
-      .slice(0, 5);
+      .slice(0, 6);
 
     if (!peopleHits.length && !placeHits.length) {
       box.style.display = 'none';
@@ -15223,6 +15365,9 @@ let _persistentRadarMapEl = null;
 let _radarMapStyleLoaded = false;
 let _pendingRadarPlotFn = null;
 let _persistentResMapEl = null;
+let _campusBuildingMarkers = [];
+let _campusBuildingBadges = [];
+let _scheduleCampusBadgeDeclutter = null;
 
 function getUniboMapParkingLot() {
   let lot = document.getElementById('unibo-map-parking');
@@ -15242,6 +15387,29 @@ function clearRadarMapMarkers() {
   _mapLibrePopups = [];
 }
 
+function clearCampusBuildingMarkers() {
+  (_campusBuildingMarkers || []).forEach(marker => { try { marker.remove(); } catch (_) { } });
+  _campusBuildingMarkers = [];
+  _campusBuildingBadges = [];
+}
+
+function attachCampusBuildingMarker(map, lng, lat, html, onClick) {
+  if (!map || typeof maplibregl === 'undefined') return null;
+  const el = document.createElement('div');
+  el.className = 'maplibre-custom-marker maplibre-building-marker';
+  el.innerHTML = html;
+  if (onClick) {
+    el.style.cursor = 'pointer';
+    el.addEventListener('click', ev => {
+      ev.stopPropagation();
+      onClick();
+    });
+  }
+  const marker = new maplibregl.Marker({ element: el, anchor: 'center' }).setLngLat([lng, lat]).addTo(map);
+  _campusBuildingMarkers.push(marker);
+  return marker;
+}
+
 function parkRadarMapInstance() {
   if (_persistentRadarMapEl && _persistentRadarMapEl.parentElement) {
     const lot = getUniboMapParkingLot();
@@ -15253,6 +15421,8 @@ function parkRadarMapInstance() {
 
 function destroyRadarMapInstance() {
   clearRadarMapMarkers();
+  clearCampusBuildingMarkers();
+  _scheduleCampusBadgeDeclutter = null;
   _radarMapStyleLoaded = false;
   _pendingRadarPlotFn = null;
   if (_mapLibreMap) {
@@ -15457,8 +15627,19 @@ function renderRadarMap(moduleUsers, nearbyUsers, courseUsers, otherUsers, event
         }
         try { _mapLibreMap.resize(); } catch (_) { }
         requestAnimationFrame(() => {
-          try { _mapLibreMap?.resize(); syncRadarOverlayToUser(); } catch (_) { }
+          try {
+            _mapLibreMap?.resize();
+            syncRadarOverlayToUser();
+            if (_radarMapStyleLoaded && (!_campusBuildingMarkers || !_campusBuildingMarkers.length)) {
+              mountCampusGeoJsonLayers(_mapLibreMap).catch(() => { });
+            } else if (typeof _scheduleCampusBadgeDeclutter === 'function') {
+              _scheduleCampusBadgeDeclutter();
+            }
+          } catch (_) { }
         });
+        setTimeout(() => {
+          try { if (typeof _scheduleCampusBadgeDeclutter === 'function') _scheduleCampusBadgeDeclutter(); } catch (_) { }
+        }, 160);
         if (_radarMapStyleLoaded) {
           plotOverlaysOnMap(_mapLibreMap);
         } else {
@@ -15570,38 +15751,53 @@ function proximityCard(u) {
 }
 
 async function showUserPreview(uid) {
-  try {
-    let user;
-    if (uid === state.user.uid) { user = state.profile; }
-    else {
-      const doc = await db.collection('users').doc(uid).get();
-      if (!doc.exists) return toast('User not found');
-      user = { id: doc.id, ...doc.data() };
-    }
-    const isMe = uid === state.user.uid;
-    const isFriend = (state.profile.friends || []).includes(uid);
-    const isPending = (state.profile.sentRequests || []).includes(uid);
+  if (!uid || uid === 'anonymous') return;
+  if (state.user?.uid && uid !== state.user.uid && !isCurrentUserVerified()) {
+    openVerificationCenterModal('view student profiles');
+    return;
+  }
+  const isMe = uid === state.user?.uid;
+  const cachedFromCtx = _userContextCache[uid] || null;
+  const cachedFromList = (Array.isArray(_usersCache?.data) ? _usersCache.data.find(u => u.id === uid) : null)
+    || (Array.isArray(allExploreUsers) ? allExploreUsers.find(u => u.id === uid) : null)
+    || null;
+  const cachedUser = isMe
+    ? state.profile
+    : (cachedFromList ? { ...(cachedFromCtx || {}), ...cachedFromList, id: uid } : (cachedFromCtx ? { ...cachedFromCtx, id: uid } : null));
+
+  const renderPreviewModal = (user) => {
+    if (!user) return;
+    const isFriend = (state.profile?.friends || []).includes(uid);
+    const isPending = (state.profile?.sentRequests || []).includes(uid);
     const allowsAnon = allowAnonymousDMsFor(user);
     const modules = normalizeModules(user.modules || []);
     const myCoords = getUserCoords(state.profile);
     const theirCoords = getUserCoords(user);
     const distanceText = !isMe && myCoords && theirCoords ? formatDistanceText(distanceKmBetween(myCoords, theirCoords)) : '';
+    const statusMap = { online: '🟢 Online', study: '📚 Studying' };
     const detailChips = [
+      statusMap[user.status] || '',
       user.year ? `🎓 ${esc(user.year)}` : '',
       distanceText ? `🧭 ${esc(distanceText)}` : ''
     ].filter(Boolean);
+    const resolvedPhoto = resolveDisplayPhotoUrl(user.photoURL);
+    const inSameDmChat = !!_activeChatConvoId && window._activeChatPartner?.uid === uid && document.getElementById('chat-view')?.classList.contains('active');
+    const avatarClickAction = isMe
+      ? `onclick="closeModal();openOwnProfilePhotoSheet()" title="View or change your profile picture"`
+      : (resolvedPhoto ? `onclick="viewImage('${escJs(resolvedPhoto)}')" title="Tap to view full photo"` : '');
+
     openModal(`
-      <div class="modal-header" style="border-bottom:none;padding:16px 20px 0;display:flex;align-items:center;justify-content:space-between">
-        <span style="font-size:12px;font-weight:700;color:var(--text-tertiary);text-transform:uppercase;letter-spacing:0.6px">Student Preview</span>
+      <div class="modal-header" style="border-bottom:none;padding:16px 20px 0;display:flex;align-items:center;justify-content:space-between" data-preview-uid="${esc(uid)}">
+        <span style="font-size:12px;font-weight:700;color:var(--text-tertiary);text-transform:uppercase;letter-spacing:0.6px">${isMe ? 'Your Profile Preview' : 'Student Preview'}</span>
         <button class="icon-btn" onclick="closeModal()" aria-label="Close">&times;</button>
       </div>
       <div class="modal-body" style="text-align:center;padding:10px 22px 24px">
-        <div style="margin-bottom:12px;cursor:pointer;display:inline-block;position:relative" ${user.photoURL ? `onclick="viewImage('${user.photoURL}')" title="Click to view full photo"` : ''}>
-          ${avatar(user.displayName, user.photoURL, 'avatar-xl')}
-          ${user.photoURL ? `<span style="position:absolute;bottom:0;right:0;background:var(--primary);color:#fff;border-radius:50%;width:22px;height:22px;display:flex;align-items:center;justify-content:center;font-size:10px;border:2px solid var(--bg-card);box-shadow:0 2px 4px rgba(0,0,0,0.25)" title="View photo">🔍</span>` : ''}
+        <div style="margin-bottom:12px;cursor:${(isMe || resolvedPhoto) ? 'pointer' : 'default'};display:inline-block;position:relative" ${avatarClickAction}>
+          ${avatar(user.displayName || 'Student', user.photoURL, 'avatar-xl')}
+          ${(isMe || resolvedPhoto) ? `<span style="position:absolute;bottom:0;right:0;background:var(--primary);color:#fff;border-radius:50%;width:22px;height:22px;display:flex;align-items:center;justify-content:center;font-size:10px;border:2px solid var(--bg-card);box-shadow:0 2px 4px rgba(0,0,0,0.25)" title="${isMe ? 'Edit photo' : 'View photo'}">${isMe ? '✎' : '🔍'}</span>` : ''}
         </div>
-        <div style="font-size:19px;font-weight:700;margin-bottom:4px;display:flex;align-items:center;justify-content:center;gap:6px">${esc(user.displayName)}${verifiedBadge(uid)}</div>
-        <div style="font-size:13px;color:var(--text-secondary);margin-bottom:6px">${esc(user.major || user.course || 'Student')}${user.university ? ' · ' + esc(user.university) : ''}${user.gender ? ' · ' + esc(user.gender) : ''}</div>
+        <div style="font-size:19px;font-weight:700;margin-bottom:4px;display:flex;align-items:center;justify-content:center;gap:6px">${esc(user.displayName || 'Student')}${verifiedBadge(uid)}</div>
+        <div style="font-size:13px;color:var(--text-secondary);margin-bottom:6px">${esc(user.major || user.course || 'NWU Student')}${user.university ? ' · ' + esc(user.university) : ''}${user.gender ? ' · ' + esc(user.gender) : ''}</div>
         ${detailChips.length ? `<div style="display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin:8px 0 12px">${detailChips.map(label => `<span style="display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-radius:999px;background:var(--bg-tertiary);font-size:12px;color:var(--text-secondary)">${label}</span>`).join('')}</div>` : ''}
         ${user.bio ? `<div style="background:var(--bg-tertiary);border-radius:14px;padding:12px 14px;margin-bottom:14px;text-align:left"><p style="font-size:13px;color:var(--text-primary);line-height:1.45;margin:0">${esc(user.bio)}</p></div>` : ''}
         ${modules.length ? `
@@ -15617,16 +15813,44 @@ async function showUserPreview(uid) {
           </div>
         ` : ''}
         <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-top:12px">
-          ${isMe ? '' : (state.page !== 'chat' && isFriend ? `<button class="btn-primary" onclick="closeModal();startChat('${uid}','${escJs(user.displayName)}','${escJs(user.photoURL || '')}')">Message</button>` : '')}
-          ${isMe ? '' : (!isFriend && allowsAnon && state.page !== 'chat' ? `<button class="btn-outline anon-msg-btn" onclick="closeModal();startAnonChat('${uid}','${escJs(user.displayName)}','${escJs(user.photoURL || '')}', true)" style="display:inline-flex;align-items:center;gap:6px"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 10h.01"/><path d="M15 10h.01"/><path d="M12 2a8 8 0 0 0-8 8v12l3-3 2.5 2.5L12 19l2.5 2.5L17 19l3 3V10a8 8 0 0 0-8-8z"/></svg> Anonymous</button>` : '')}
-          ${isMe ? '' : (!isFriend && !isPending ? `<button class="btn-outline" onclick="closeModal();sendFriendRequest('${uid}','${escJs(user.displayName)}','${escJs(user.photoURL || '')}')">Add Friend</button>` : '')}
+          ${isMe ? '' : (!inSameDmChat && isFriend ? `<button class="btn-primary" onclick="closeModal();startChat('${uid}','${escJs(user.displayName || 'Student')}','${escJs(user.photoURL || '')}')">Message</button>` : '')}
+          ${isMe ? '' : (!inSameDmChat && !isFriend && allowsAnon ? `<button class="btn-outline anon-msg-btn" onclick="closeModal();startAnonChat('${uid}','${escJs(user.displayName || 'Student')}','${escJs(user.photoURL || '')}', true)" style="display:inline-flex;align-items:center;gap:6px"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 10h.01"/><path d="M15 10h.01"/><path d="M12 2a8 8 0 0 0-8 8v12l3-3 2.5 2.5L12 19l2.5 2.5L17 19l3 3V10a8 8 0 0 0-8-8z"/></svg> Anonymous</button>` : '')}
+          ${isMe ? '' : (!isFriend && !isPending ? `<button class="btn-outline" onclick="closeModal();sendFriendRequest('${uid}','${escJs(user.displayName || 'Student')}','${escJs(user.photoURL || '')}')">Add Friend</button>` : (!isFriend && isPending ? `<button class="btn-outline" disabled style="opacity:0.65">Request Sent</button>` : ''))}
           ${isMe ? `<button class="btn-outline" onclick="closeModal();openTimetableModal('${uid}')" style="display:inline-flex;align-items:center;gap:6px"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg> Timetable</button>` : ''}
-          <button class="btn-secondary" onclick="closeModal();openProfile('${uid}')">View Full Profile & Posts →</button>
+          <button class="btn-secondary" onclick="closeModal();openProfile('${uid}')">View Full Profile &amp; Posts →</button>
         </div>
       </div>
     `);
-  } catch (e) { toast('Could not load user'); console.error(e); }
+  };
+
+  try {
+    // 0ms instant open from cache!
+    if (cachedUser) {
+      renderPreviewModal(cachedUser);
+    }
+    if (isMe || !navigator.onLine || window.UNIBO_OFFLINE_SDK_FALLBACK) {
+      if (!cachedUser) toast('User profile unavailable offline');
+      return;
+    }
+    // Fetch fresh profile doc (silently refreshes if already painted from cache)
+    const doc = await db.collection('users').doc(uid).get();
+    if (!doc.exists) {
+      if (!cachedUser) toast('User not found');
+      return;
+    }
+    const freshUser = { id: doc.id, ...doc.data() };
+    updateCachedUserRecord(uid, freshUser);
+    const modalOpenForSameUid = $('#modal-bg')?.style.display === 'flex'
+      && !!document.querySelector(`[data-preview-uid="${uid}"]`);
+    if (!cachedUser || modalOpenForSameUid) {
+      renderPreviewModal(freshUser);
+    }
+  } catch (e) {
+    if (!cachedUser) toast('Could not load user');
+    console.error(e);
+  }
 }
+window.showUserPreview = showUserPreview;
 
 function renderListView(initialQuery = _exploreSearchQuery || window._radarSearchQuery || '', initialFilter = 'all') {
   const body = $('#explore-body'); if (!body) return;
@@ -15740,7 +15964,7 @@ async function renderExploreGrid(query = '', filter = 'all') {
     const cleanMajor = String(u.major || 'NWU Student').replace(/^([a-z])/, (m, c) => c.toUpperCase());
     return `
       <div class="user-card" onclick="if(event.target.closest('button')) return; openProfile('${u.id}')">
-        <div class="discover-card-avatar">${avatar(cleanName, u.photoURL, 'avatar-lg')}${u.status === 'online' ? '<span class="online-dot"></span>' : ''}</div>
+        <div class="discover-card-avatar avatar-preview-trigger" onclick="event.stopPropagation();showUserPreview('${u.id}')" title="Quick profile preview">${avatar(cleanName, u.photoURL, 'avatar-lg')}${u.status === 'online' ? '<span class="online-dot"></span>' : ''}</div>
         <div class="user-card-name">${esc(cleanName)}${verifiedBadge(u.id)}</div>
         <div class="user-card-uni">${esc(cleanMajor)}${u.year ? ` · ${esc(u.year)}` : ''}</div>
         ${(u.modules || []).length ? `<div class="user-card-modules">${(u.modules || []).slice(0, 3).map(m => `<span class="module-chip ${myModsSet.has(String(m).toUpperCase()) ? 'is-shared' : ''}">${esc(m)}</span>`).join('')}</div>` : ''}
@@ -15846,6 +16070,211 @@ function scorePlaceQueryMatch(label = '', query = '') {
   return 40 + (matched * 12);
 }
 
+const CAMPUS_MAP_BUILDINGS_STORAGE_KEY = 'unibo_campus_map_buildings_v1';
+const DEFAULT_CAMPUS_BUILDING_META = {
+  A6: { name: 'Great Hall', aliases: ['Exam Hall', 'Great-Hall', 'Main Hall', 'Auditorium'], note: 'Great Hall & main examination venue', priority: 100 },
+  A7: { name: 'Library', aliases: ['NWU Library', 'Main Library', 'Study Hall', 'Information Centre'], note: 'NWU Mahikeng Campus Library', priority: 98 },
+  A3: { name: 'Teaching Centre', aliases: ['Teaching Center', 'TC', 'Lecture Halls'], note: 'Central Teaching Centre & lecture halls', priority: 96 },
+  'D1-Pool': { name: 'Swimming Pool', aliases: ['Pool', 'D1 Pool'], note: 'Campus Swimming Pool', mapBadge: 'D1 · Pool', priority: 82 },
+  'D2-Courts': { name: 'Sports Courts', aliases: ['Courts', 'Tennis', 'Netball', 'Basketball'], note: 'Campus Sports Courts', mapBadge: 'D2 · Courts', priority: 80 }
+};
+const CAMPUS_BUILDING_BASE_PRIORITY = {
+  A6: 100, A7: 98, A3: 96, A1: 95, A14: 92, B1: 90, B3: 88, C1: 88, D3: 88, E1: 88,
+  'D1-Pool': 82, 'D2-Courts': 80, E6: 78, B7: 76, A4: 74, A8: 72, C2: 70, E2: 70, E5: 68,
+  A10: 66, B5: 64, A2: 62, A5: 60, A9: 58, A11: 58, A12: 58, B2: 56, B4: 56, B6: 56, C3: 54, E4: 52, E3: 50
+};
+let _campusBuildingOverridesCache = null;
+let _campusBuildingOverridesRemoteSynced = false;
+
+function readLocalCampusBuildingOverrides() {
+  if (_campusBuildingOverridesCache && typeof _campusBuildingOverridesCache === 'object') {
+    return _campusBuildingOverridesCache;
+  }
+  try {
+    const parsed = JSON.parse(localStorage.getItem(CAMPUS_MAP_BUILDINGS_STORAGE_KEY) || '{}');
+    _campusBuildingOverridesCache = (parsed && typeof parsed === 'object') ? parsed : {};
+  } catch (_) {
+    _campusBuildingOverridesCache = {};
+  }
+  return _campusBuildingOverridesCache;
+}
+
+async function syncCampusBuildingOverridesFromCloud(force = false) {
+  readLocalCampusBuildingOverrides();
+  if (_campusBuildingOverridesRemoteSynced && !force) return _campusBuildingOverridesCache;
+  if (!navigator.onLine || window.UNIBO_OFFLINE_SDK_FALLBACK || typeof db === 'undefined' || !db?.collection) {
+    return _campusBuildingOverridesCache;
+  }
+  try {
+    const doc = await db.collection('stats').doc('campus360_config').get();
+    if (doc.exists) {
+      const data = doc.data() || {};
+      if (data.mapBuildings && typeof data.mapBuildings === 'object') {
+        _campusBuildingOverridesCache = { ...data.mapBuildings };
+        try { localStorage.setItem(CAMPUS_MAP_BUILDINGS_STORAGE_KEY, JSON.stringify(_campusBuildingOverridesCache)); } catch (_) { }
+        _campusBuildingOverridesRemoteSynced = true;
+        _campusPlacePointsCache = [];
+        _cachedExploreGeoPlaces = [];
+      }
+    }
+  } catch (_) { }
+  return _campusBuildingOverridesCache;
+}
+
+function getCampusBuildingMeta(rawCode = '') {
+  const code = String(rawCode || '').trim();
+  const defaults = DEFAULT_CAMPUS_BUILDING_META[code] || {};
+  const overrides = readLocalCampusBuildingOverrides()[code] || {};
+  const name = String(overrides.name !== undefined ? overrides.name : (defaults.name || '')).trim();
+  const aliasesRaw = overrides.aliases !== undefined ? overrides.aliases : (defaults.aliases || []);
+  const aliases = Array.isArray(aliasesRaw)
+    ? aliasesRaw.map(a => String(a || '').trim()).filter(Boolean)
+    : String(aliasesRaw || '').split(',').map(a => a.trim()).filter(Boolean);
+  const note = String(overrides.note !== undefined ? overrides.note : (defaults.note || '')).trim();
+  const customBadge = String(overrides.mapBadge !== undefined ? overrides.mapBadge : (defaults.mapBadge || '')).trim();
+  const mapBadge = customBadge || (name ? `${code} · ${name}` : (code === 'D1-Pool' ? 'D1 · Pool' : (code === 'D2-Courts' ? 'D2 · Courts' : code)));
+  const displayTitle = name ? `${code} · ${name}` : mapBadge;
+  const priority = Number(overrides.priority || defaults.priority || CAMPUS_BUILDING_BASE_PRIORITY[code] || (name ? 90 : 50));
+  const searchText = [code, name, ...aliases, note].filter(Boolean).join(' ');
+  return { code, name, aliases, note, mapBadge, displayTitle, priority, searchText, hasCustom: !!overrides.name || !!overrides.aliases || !!overrides.note || !!overrides.mapBadge };
+}
+
+async function saveCampusBuildingMetaOverride(code, entry = null) {
+  const cleanCode = String(code || '').trim();
+  if (!cleanCode) return { ok: false };
+  const current = { ...readLocalCampusBuildingOverrides() };
+  if (entry === null) {
+    delete current[cleanCode];
+  } else {
+    current[cleanCode] = {
+      name: String(entry.name || '').trim().slice(0, 64),
+      aliases: Array.isArray(entry.aliases)
+        ? entry.aliases.map(a => String(a || '').trim()).filter(Boolean).slice(0, 8)
+        : String(entry.aliases || '').split(',').map(a => a.trim()).filter(Boolean).slice(0, 8),
+      note: String(entry.note || '').trim().slice(0, 180),
+      mapBadge: String(entry.mapBadge || '').trim().slice(0, 42)
+    };
+  }
+  _campusBuildingOverridesCache = current;
+  _campusPlacePointsCache = [];
+  _cachedExploreGeoPlaces = [];
+  try { localStorage.setItem(CAMPUS_MAP_BUILDINGS_STORAGE_KEY, JSON.stringify(current)); } catch (_) { }
+
+  let savedRemote = false;
+  if (_isAdmin && typeof db !== 'undefined' && db?.collection) {
+    try {
+      await db.collection('stats').doc('campus360_config').set({
+        mapBuildings: current,
+        mapBuildingsUpdatedBy: state.user?.uid || 'admin',
+        mapBuildingsUpdatedAt: firebase.firestore.FieldValue.serverTimestamp()
+      }, { merge: true });
+      savedRemote = true;
+    } catch (e) {
+      console.warn('Could not save map building labels to Firestore:', e);
+    }
+  }
+  if (_mapLibreMap && _radarMapStyleLoaded) {
+    refreshCampusBuildingBadges(_mapLibreMap).catch(() => { });
+  }
+  return { ok: true, savedRemote };
+}
+
+function openAdminBuildingLabelModal(rawCode = '') {
+  if (!_isAdmin) return toast('Admin access required to edit map labels');
+  const code = String(rawCode || '').trim();
+  if (!code) return;
+  const meta = getCampusBuildingMeta(code);
+  const def = DEFAULT_CAMPUS_BUILDING_META[code] || null;
+  openModal(`
+    <div class="modal-header">
+      <div>
+        <h2>Edit Map Building · ${esc(code)}</h2>
+        <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">Published live to all students &amp; map search</div>
+      </div>
+      <button type="button" class="icon-btn" onclick="closeModal()">&times;</button>
+    </div>
+    <div class="modal-body" style="padding:16px 20px 22px;display:grid;gap:12px">
+      <div class="form-group" style="margin:0">
+        <label style="font-size:12px;font-weight:700;color:var(--text-secondary);display:block;margin-bottom:5px">Primary Name (e.g. Great Hall, Library, Teaching Centre)</label>
+        <input type="text" id="admin-bld-name" class="input" value="${esc(meta.name)}" placeholder="Leave blank to show only ${esc(code)}" maxlength="64">
+      </div>
+      <div class="form-group" style="margin:0">
+        <label style="font-size:12px;font-weight:700;color:var(--text-secondary);display:block;margin-bottom:5px">Also Known As / Search Aliases (comma-separated)</label>
+        <input type="text" id="admin-bld-aliases" class="input" value="${esc(meta.aliases.join(', '))}" placeholder="e.g. Exam Hall, Great-Hall, Auditorium" maxlength="160">
+      </div>
+      <div class="form-group" style="margin:0">
+        <label style="font-size:12px;font-weight:700;color:var(--text-secondary);display:block;margin-bottom:5px">Map Pill Badge (optional — defaults to "${esc(code)} · Name")</label>
+        <input type="text" id="admin-bld-badge" class="input" value="${esc(readLocalCampusBuildingOverrides()[code]?.mapBadge || '')}" placeholder="e.g. ${esc(code)} · ${esc(meta.name || 'Building')}" maxlength="42">
+      </div>
+      <div class="form-group" style="margin:0">
+        <label style="font-size:12px;font-weight:700;color:var(--text-secondary);display:block;margin-bottom:5px">Short Description</label>
+        <input type="text" id="admin-bld-note" class="input" value="${esc(meta.note)}" placeholder="e.g. Main exam hall &amp; student events venue" maxlength="180">
+      </div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:6px">
+        ${def || meta.hasCustom ? `<button type="button" class="btn-outline btn-sm" id="admin-bld-reset">Reset Default</button>` : ''}
+        <button type="button" class="btn-secondary btn-sm" onclick="closeModal()">Cancel</button>
+        <button type="button" class="btn-primary btn-sm" id="admin-bld-save">Save Live</button>
+      </div>
+    </div>
+  `);
+  const saveBtn = $('#admin-bld-save');
+  if (saveBtn) {
+    saveBtn.onclick = async () => {
+      saveBtn.disabled = true;
+      saveBtn.textContent = 'Saving…';
+      const res = await saveCampusBuildingMetaOverride(code, {
+        name: $('#admin-bld-name')?.value || '',
+        aliases: $('#admin-bld-aliases')?.value || '',
+        mapBadge: $('#admin-bld-badge')?.value || '',
+        note: $('#admin-bld-note')?.value || ''
+      });
+      closeModal();
+      toast(res.savedRemote ? `Updated ${code} live for all students!` : `Updated ${code} locally`);
+    };
+  }
+  const resetBtn = $('#admin-bld-reset');
+  if (resetBtn) {
+    resetBtn.onclick = async () => {
+      resetBtn.disabled = true;
+      const res = await saveCampusBuildingMetaOverride(code, null);
+      closeModal();
+      toast(res.savedRemote ? `Reset ${code} to default live` : `Reset ${code} locally`);
+    };
+  }
+}
+window.openAdminBuildingLabelModal = openAdminBuildingLabelModal;
+
+async function openAdminMapLabelsDirectory() {
+  if (!_isAdmin) return toast('Admin access required');
+  const geojson = await loadCampusGeoJson();
+  const names = [...new Set((geojson?.features || []).map(f => String(f?.properties?.name || '').trim()).filter(Boolean))]
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
+  openModal(`
+    <div class="modal-header">
+      <div>
+        <h2>Manage Campus Map Labels</h2>
+        <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">${names.length} NWU Mahikeng buildings · Tap any building to edit name &amp; aliases</div>
+      </div>
+      <button type="button" class="icon-btn" onclick="closeModal()">&times;</button>
+    </div>
+    <div class="modal-body" style="padding:12px 16px 20px;max-height:70vh;overflow-y:auto;display:grid;gap:8px">
+      ${names.map(code => {
+    const m = getCampusBuildingMeta(code);
+    return `
+          <button type="button" class="offline-bld-row" style="text-align:left;width:100%" onclick="openAdminBuildingLabelModal('${escJs(code)}')">
+            <div class="explore-place-code">${esc(code)}</div>
+            <div class="offline-bld-info">
+              <strong>${esc(m.displayTitle)}</strong>
+              <span>${m.aliases.length ? `Also: ${esc(m.aliases.join(', '))}` : (m.note ? esc(m.note) : 'Tap to add building name or aliases')}</span>
+            </div>
+            <span class="btn-outline btn-xs">Edit</span>
+          </button>`;
+  }).join('')}
+    </div>
+  `);
+}
+window.openAdminMapLabelsDirectory = openAdminMapLabelsDirectory;
+
 async function ensureCampusPlacePoints() {
   if (_campusPlacePointsCache.length) return _campusPlacePointsCache;
   const geojson = await loadCampusGeoJson();
@@ -15859,9 +16288,22 @@ async function ensureCampusPlacePoints() {
       const coords = feature?.geometry?.coordinates || [];
       const lng = Number(coords[0]);
       const lat = Number(coords[1]);
-      const label = String(feature?.properties?.name || '').trim();
-      if (!Number.isFinite(lat) || !Number.isFinite(lng) || !label) return null;
-      return { label, sub: 'Campus building', lat, lng, source: 'geojson' };
+      const code = String(feature?.properties?.name || '').trim();
+      if (!Number.isFinite(lat) || !Number.isFinite(lng) || !code) return null;
+      const meta = getCampusBuildingMeta(code);
+      const subParts = [];
+      if (meta.aliases.length) subParts.push(`Also: ${meta.aliases.slice(0, 3).join(', ')}`);
+      else if (meta.note) subParts.push(meta.note);
+      else subParts.push('Campus building');
+      return {
+        code,
+        label: meta.displayTitle,
+        sub: subParts.join(' · '),
+        searchText: meta.searchText,
+        lat,
+        lng,
+        source: 'geojson'
+      };
     })
     .filter(Boolean);
   return _campusPlacePointsCache;
@@ -16175,243 +16617,227 @@ function getEventsForVenue(venueName = '', venueLat = null, venueLng = null) {
   });
 }
 
-async function mountCampusGeoJsonLayers(map) {
+let _activeBuildingPopup = null;
+
+function openCampusBuildingPopup(map, rawCode, lng, lat) {
+  if (!map || typeof maplibregl === 'undefined') return;
+  const code = String(rawCode || 'Campus Building').trim();
+  const meta = getCampusBuildingMeta(code);
+  const encodedTitle = encodeURIComponent(meta.displayTitle || code);
+  if (_activeBuildingPopup) {
+    try { _activeBuildingPopup.remove(); } catch (_) { }
+    _activeBuildingPopup = null;
+  }
+  const bEventsNow = getEventsForVenue(code, lat, lng);
+  const aliasHtml = meta.aliases.length
+    ? `<div class="campus-map-popup-aliases">Also known as: <strong>${esc(meta.aliases.join(' · '))}</strong></div>`
+    : '';
+  const noteHtml = meta.note
+    ? `<div class="campus-map-popup-note">${esc(meta.note)}</div>`
+    : '';
+  const eventsHtml = bEventsNow.length ? `
+    <div class="campus-map-popup-events">
+      ${bEventsNow.slice(0, 3).map(e => `
+        <div class="popup-event-card" onclick="closeModal();openEventDetail('${e.id}')">
+          <div class="popup-event-card-title">🎉 ${esc(e.title)}</div>
+          <div class="popup-event-card-meta">🕐 ${esc(e.date || '')} ${esc(e.time || '')} · ${(e.going || []).length} going</div>
+        </div>
+      `).join('')}
+    </div>
+  ` : '';
+  const adminEditBtn = _isAdmin
+    ? `<button class="map-popup-btn admin-edit" onclick="openAdminBuildingLabelModal('${escJs(code)}')">✏️ Edit label</button>`
+    : '';
+  _activeBuildingPopup = new maplibregl.Popup({ closeButton: true, offset: 14 })
+    .setLngLat([lng, lat])
+    .setHTML(`
+      <div class="campus-map-popup">
+        <div class="campus-map-popup-title">🏢 ${esc(meta.displayTitle)}</div>
+        ${aliasHtml}
+        ${noteHtml}
+        <div class="campus-map-popup-sub">${bEventsNow.length ? `🎉 ${bEventsNow.length} upcoming event${bEventsNow.length > 1 ? 's' : ''}` : 'NWU Mahikeng Campus building'}</div>
+        ${eventsHtml}
+        <div class="campus-map-popup-actions">
+          <button class="map-popup-btn" onclick="routeToMapPointEncoded(${lat},${lng}, '${encodedTitle}')">Route here</button>
+          <button class="map-popup-btn secondary" onclick="closeModal();openCreateEventAtMapPointEncoded(${lat},${lng}, '${encodedTitle}')">+ Create event</button>
+          ${adminEditBtn}
+        </div>
+      </div>`)
+    .addTo(map);
+  _mapLibrePopups.push(_activeBuildingPopup);
+}
+
+async function refreshCampusBuildingBadges(map) {
   if (!map || typeof map.getStyle !== 'function') return;
   const geojson = await loadCampusGeoJson();
-  if (!geojson || map.getSource('campus-geojson')) return;
-  const extent = getCampusExtent(geojson);
-  if (extent && !getUserCoords(state.profile)) {
-    map.fitBounds(extent.bounds, { padding: 20, maxZoom: 17.0, duration: 500 });
-  }
+  if (!geojson) return;
   const labelPoints = labelPointsFromPolygons(geojson);
-  map.addSource('campus-geojson', { type: 'geojson', data: geojson });
-
-  // Transparent polygon fill so user sees building names and map tiles, not heavy geometry
-  map.addLayer({
-    id: 'campus-fill',
-    type: 'fill',
-    source: 'campus-geojson',
-    paint: {
-      'fill-color': '#8B5CF6',
-      'fill-opacity': 0.001,
-      'fill-outline-color': 'transparent'
-    }
-  });
-
-  // Very subtle building footprint outline
-  map.addLayer({
-    id: 'campus-outline',
-    type: 'line',
-    source: 'campus-geojson',
-    paint: {
-      'line-color': '#7C3AED',
-      'line-opacity': 0.15,
-      'line-width': 1.2,
-      'line-dasharray': [3, 2]
-    }
-  });
-
-  // Attach prominent HTML DOM markers for each building so the name is immediately visible
-  let activePopup = null;
-  const buildingBadges = [];
-
-  const BUILDING_PRIORITY = {
-    'A6': 100, // Top priority: explicitly requested landmark
-    'A1': 95,
-    'A14': 92,
-    'B1': 90,
-    'B3': 88,
-    'C1': 88,
-    'D3': 88,
-    'E1': 88,
-    'D1-Pool': 82,
-    'D2-Courts': 80,
-    'E6': 78,
-    'B7': 76,
-    'A4': 74,
-    'A8': 72,
-    'C2': 70,
-    'E2': 70,
-    'E5': 68,
-    'A10': 66,
-    'B5': 64,
-    'A2': 62,
-    'A3': 60,
-    'A5': 60,
-    'A7': 60,
-    'A9': 58,
-    'A11': 58,
-    'A12': 58,
-    'B2': 56,
-    'B4': 56,
-    'B6': 56,
-    'C3': 54,
-    'E4': 52,
-    'E3': 50
-  };
+  clearCampusBuildingMarkers();
 
   (labelPoints?.features || []).forEach(feat => {
-    const name = String(feat?.properties?.name || '').trim();
+    const code = String(feat?.properties?.name || '').trim();
     const coords = feat?.geometry?.coordinates || [];
     const lng = Number(coords[0]);
     const lat = Number(coords[1]);
-    if (!name || !Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) return;
+    if (!code || !Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) return;
 
-    const encodedName = encodeURIComponent(name);
-    const displayLabel = name === 'D1-Pool' ? 'D1 · Pool' : (name === 'D2-Courts' ? 'D2 · Courts' : name);
-    const bEvents = getEventsForVenue(name, lat, lng);
+    const meta = getCampusBuildingMeta(code);
+    const bEvents = getEventsForVenue(code, lat, lng);
     const hasEvts = bEvents.length > 0;
-    const badgeHTML = `<div class="building-map-badge ${hasEvts ? 'has-events' : ''}" data-name="${esc(name)}">${esc(displayLabel)}${hasEvts ? ` <span class="badge-event-pill">🎉 ${bEvents.length}</span>` : ''}</div>`;
+    const hasAlias = !!meta.name;
+    const badgeHTML = `<div class="building-map-badge ${hasEvts ? 'has-events' : ''} ${hasAlias ? 'has-alias' : ''}" data-name="${esc(code)}" title="${esc(meta.searchText)}">${esc(meta.mapBadge)}${hasEvts ? ` <span class="badge-event-pill">🎉 ${bEvents.length}</span>` : ''}</div>`;
 
-    const marker = attachMapLibreMarker(lng, lat, badgeHTML, () => {
-      if (activePopup) {
-        try { activePopup.remove(); } catch (_) { }
-        activePopup = null;
-      }
-      const bEventsNow = getEventsForVenue(name, lat, lng);
-      const eventsHtml = bEventsNow.length ? `
-        <div class="campus-map-popup-events">
-          ${bEventsNow.slice(0, 3).map(e => `
-            <div class="popup-event-card" onclick="closeModal();openEventDetail('${e.id}')">
-              <div class="popup-event-card-title">🎉 ${esc(e.title)}</div>
-              <div class="popup-event-card-meta">🕐 ${esc(e.date || '')} ${esc(e.time || '')} · ${(e.going || []).length} going</div>
-            </div>
-          `).join('')}
-        </div>
-      ` : '';
-      activePopup = new maplibregl.Popup({ closeButton: true, offset: 14 })
-        .setLngLat([lng, lat])
-        .setHTML(`
-          <div class="campus-map-popup">
-            <div class="campus-map-popup-title">🏢 ${esc(name)}</div>
-            <div class="campus-map-popup-sub">${bEventsNow.length ? `🎉 ${bEventsNow.length} upcoming event${bEventsNow.length > 1 ? 's' : ''}` : 'Campus building'}</div>
-            ${eventsHtml}
-            <div class="campus-map-popup-actions">
-              <button class="map-popup-btn" onclick="routeToMapPointEncoded(${lat},${lng}, '${encodedName}')">Route here</button>
-              <button class="map-popup-btn secondary" onclick="closeModal();openCreateEventAtMapPointEncoded(${lat},${lng}, '${encodedName}')">+ Create event</button>
-            </div>
-          </div>`)
-        .addTo(map);
-      _mapLibrePopups.push(activePopup);
+    const marker = attachCampusBuildingMarker(map, lng, lat, badgeHTML, () => {
+      openCampusBuildingPopup(map, code, lng, lat);
     });
 
     if (marker && marker.getElement()) {
-      buildingBadges.push({
+      _campusBuildingBadges.push({
         el: marker.getElement(),
-        name,
-        priority: BUILDING_PRIORITY[name] || 50
+        name: code,
+        priority: meta.priority || 50
       });
     }
   });
 
-  let _declutterRaf = null;
-  const declutterBuildingBadges = () => {
-    if (!map) return;
-    const zoom = map.getZoom();
-    if (zoom < 14.0) {
-      buildingBadges.forEach(item => {
-        if (item.el) {
-          item.el.style.opacity = '0';
-          item.el.style.pointerEvents = 'none';
-        }
-      });
-      return;
+  if (typeof _scheduleCampusBadgeDeclutter === 'function') {
+    _scheduleCampusBadgeDeclutter();
+    setTimeout(() => _scheduleCampusBadgeDeclutter?.(), 140);
+  }
+}
+
+async function mountCampusGeoJsonLayers(map) {
+  if (!map || typeof map.getStyle !== 'function') return;
+  const geojson = await loadCampusGeoJson();
+  if (!geojson) return;
+
+  const isFirstMount = !map.getSource('campus-geojson');
+  if (isFirstMount) {
+    const extent = getCampusExtent(geojson);
+    if (extent && !getUserCoords(state.profile)) {
+      map.fitBounds(extent.bounds, { padding: 20, maxZoom: 17.0, duration: 500 });
     }
+    map.addSource('campus-geojson', { type: 'geojson', data: geojson });
 
-    const sorted = [...buildingBadges].sort((a, b) => (b.priority || 0) - (a.priority || 0));
-    const placedBoxes = [];
-    const buffer = zoom >= 17.5 ? 1 : (zoom >= 16.5 ? 3 : 5);
-
-    sorted.forEach(item => {
-      const el = item.el;
-      if (!el) return;
-      el.style.display = '';
-      const rect = el.getBoundingClientRect();
-      if (rect.width === 0 || rect.height === 0) return;
-
-      let collides = false;
-      for (let i = 0; i < placedBoxes.length; i++) {
-        const p = placedBoxes[i];
-        if (!(rect.right + buffer < p.left ||
-          rect.left - buffer > p.right ||
-          rect.bottom + buffer < p.top ||
-          rect.top - buffer > p.bottom)) {
-          collides = true;
-          break;
-        }
-      }
-
-      if (collides) {
-        el.style.opacity = '0';
-        el.style.pointerEvents = 'none';
-      } else {
-        placedBoxes.push(rect);
-        el.style.opacity = '1';
-        el.style.pointerEvents = 'auto';
+    // Transparent polygon fill so user sees building names and map tiles, not heavy geometry
+    map.addLayer({
+      id: 'campus-fill',
+      type: 'fill',
+      source: 'campus-geojson',
+      paint: {
+        'fill-color': '#8B5CF6',
+        'fill-opacity': 0.001,
+        'fill-outline-color': 'transparent'
       }
     });
-  };
 
-  const scheduleDeclutter = () => {
-    if (_declutterRaf) cancelAnimationFrame(_declutterRaf);
-    _declutterRaf = requestAnimationFrame(declutterBuildingBadges);
-  };
-
-  map.on('zoom', scheduleDeclutter);
-  map.on('move', scheduleDeclutter);
-  map.on('render', scheduleDeclutter);
-  setTimeout(scheduleDeclutter, 150);
-  setTimeout(scheduleDeclutter, 600);
-
-  const handleBuildingClick = e => {
-    const feature = e.features && e.features[0];
-    if (!feature) return;
-    const name = feature.properties?.name || 'Campus Building';
-    const matchingPoint = (labelPoints?.features || []).find(p => p.properties?.name === name);
-    let lng = matchingPoint?.geometry?.coordinates?.[0];
-    let lat = matchingPoint?.geometry?.coordinates?.[1];
-    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
-      if (e.lngLat) {
-        lng = e.lngLat.lng;
-        lat = e.lngLat.lat;
+    // Very subtle building footprint outline
+    map.addLayer({
+      id: 'campus-outline',
+      type: 'line',
+      source: 'campus-geojson',
+      paint: {
+        'line-color': '#7C3AED',
+        'line-opacity': 0.18,
+        'line-width': 1.2,
+        'line-dasharray': [3, 2]
       }
-    }
-    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
-    const encodedName = encodeURIComponent(name);
-    if (activePopup) {
-      try { activePopup.remove(); } catch (_) { }
-      activePopup = null;
-    }
-    const bEventsNow = getEventsForVenue(name, lat, lng);
-    const eventsHtml = bEventsNow.length ? `
-      <div class="campus-map-popup-events">
-        ${bEventsNow.slice(0, 3).map(e => `
-          <div class="popup-event-card" onclick="closeModal();openEventDetail('${e.id}')">
-            <div class="popup-event-card-title">🎉 ${esc(e.title)}</div>
-            <div class="popup-event-card-meta">🕐 ${esc(e.date || '')} ${esc(e.time || '')} · ${(e.going || []).length} going</div>
-          </div>
-        `).join('')}
-      </div>
-    ` : '';
-    activePopup = new maplibregl.Popup({ closeButton: true, offset: 14 })
-      .setLngLat([lng, lat])
-      .setHTML(`
-        <div class="campus-map-popup">
-          <div class="campus-map-popup-title">🏢 ${esc(name)}</div>
-          <div class="campus-map-popup-sub">${bEventsNow.length ? `🎉 ${bEventsNow.length} upcoming event${bEventsNow.length > 1 ? 's' : ''}` : 'Campus building'}</div>
-          ${eventsHtml}
-          <div class="campus-map-popup-actions">
-            <button class="map-popup-btn" onclick="routeToMapPointEncoded(${lat},${lng}, '${encodedName}')">Route here</button>
-            <button class="map-popup-btn secondary" onclick="closeModal();openCreateEventAtMapPointEncoded(${lat},${lng}, '${encodedName}')">+ Create event</button>
-          </div>
-        </div>`)
-      .addTo(map);
-    _mapLibrePopups.push(activePopup);
-  };
+    });
 
-  map.on('click', 'campus-fill', handleBuildingClick);
-  map.on('mouseenter', 'campus-fill', () => { map.getCanvas().style.cursor = 'pointer'; });
-  map.on('mouseleave', 'campus-fill', () => { map.getCanvas().style.cursor = ''; });
+    let _declutterRaf = null;
+    const declutterBuildingBadges = () => {
+      if (!map || !_campusBuildingBadges.length) return;
+      const zoom = map.getZoom();
+      if (zoom < 14.0) {
+        _campusBuildingBadges.forEach(item => {
+          if (item.el) {
+            item.el.style.opacity = '0';
+            item.el.style.pointerEvents = 'none';
+          }
+        });
+        return;
+      }
+
+      const sorted = [..._campusBuildingBadges].sort((a, b) => (b.priority || 0) - (a.priority || 0));
+      const placedBoxes = [];
+      const buffer = zoom >= 17.5 ? 1 : (zoom >= 16.5 ? 3 : 5);
+
+      sorted.forEach(item => {
+        const el = item.el;
+        if (!el) return;
+        el.style.display = '';
+        const rect = el.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0) return;
+
+        let collides = false;
+        for (let i = 0; i < placedBoxes.length; i++) {
+          const p = placedBoxes[i];
+          if (!(rect.right + buffer < p.left ||
+            rect.left - buffer > p.right ||
+            rect.bottom + buffer < p.top ||
+            rect.top - buffer > p.bottom)) {
+            collides = true;
+            break;
+          }
+        }
+
+        if (collides) {
+          el.style.opacity = '0';
+          el.style.pointerEvents = 'none';
+        } else {
+          placedBoxes.push(rect);
+          el.style.opacity = '1';
+          el.style.pointerEvents = 'auto';
+        }
+      });
+    };
+
+    const scheduleDeclutter = () => {
+      if (_declutterRaf) cancelAnimationFrame(_declutterRaf);
+      _declutterRaf = requestAnimationFrame(declutterBuildingBadges);
+    };
+    _scheduleCampusBadgeDeclutter = scheduleDeclutter;
+
+    map.on('zoom', scheduleDeclutter);
+    map.on('move', scheduleDeclutter);
+    map.on('render', scheduleDeclutter);
+
+    const labelPoints = labelPointsFromPolygons(geojson);
+    const handleBuildingClick = e => {
+      const feature = e.features && e.features[0];
+      if (!feature) return;
+      const code = feature.properties?.name || 'Campus Building';
+      const matchingPoint = (labelPoints?.features || []).find(p => p.properties?.name === code);
+      let lng = matchingPoint?.geometry?.coordinates?.[0];
+      let lat = matchingPoint?.geometry?.coordinates?.[1];
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+        if (e.lngLat) {
+          lng = e.lngLat.lng;
+          lat = e.lngLat.lat;
+        }
+      }
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+      openCampusBuildingPopup(map, code, lng, lat);
+    };
+
+    map.on('click', 'campus-fill', handleBuildingClick);
+    map.on('mouseenter', 'campus-fill', () => { map.getCanvas().style.cursor = 'pointer'; });
+    map.on('mouseleave', 'campus-fill', () => { map.getCanvas().style.cursor = ''; });
+  }
+
+  // Always ensure the dedicated persistent building label markers are mounted!
+  if (!_campusBuildingMarkers.length) {
+    await refreshCampusBuildingBadges(map);
+    setTimeout(() => _scheduleCampusBadgeDeclutter?.(), 150);
+    setTimeout(() => _scheduleCampusBadgeDeclutter?.(), 600);
+  } else {
+    _scheduleCampusBadgeDeclutter?.();
+  }
+
+  // Sync admin building label overrides from Firestore in background & refresh badges if updated
+  syncCampusBuildingOverridesFromCloud().then(() => {
+    if (_mapLibreMap === map) refreshCampusBuildingBadges(map).catch(() => { });
+  }).catch(() => { });
 }
 
 function setPendingMapRoute(target = {}, options = {}) {
@@ -17800,7 +18226,7 @@ function openProductDetail(itemId, options = {}) {
       </div>
       <div style="font-size:18px;font-weight:700;margin-bottom:10px">${esc(item.title)}</div>
       ${item.description ? `<p style="font-size:14px;line-height:1.5;color:var(--text-secondary);margin-bottom:12px">${esc(item.description)}</p>` : ''}
-      <div id="product-seller-row" style="display:flex;align-items:center;gap:10px;margin-bottom:12px;cursor:pointer" onclick="openProfile('${item.sellerId}')">
+      <div id="product-seller-row" style="display:flex;align-items:center;gap:10px;margin-bottom:12px;cursor:pointer" onclick="showUserPreview('${item.sellerId}')">
         <span id="product-seller-avatar">${avatar(item.sellerName, (sellerContext?.photoURL || null), 'avatar-sm')}</span>
         <div style="min-width:0;flex:1">
           <div id="product-seller-name" style="font-weight:700;font-size:14px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">${esc(item.sellerName)}${verifiedBadge(item.sellerId)} ${trustBadgeHtml}</div>
@@ -18072,7 +18498,7 @@ function renderEventGroupChatBanner(group = {}) {
     const fallbackName = (group.memberNames || {})[memberId] || 'Student';
     const fallbackPhoto = (group.memberPhotos || {})[memberId] || null;
     const identity = getResolvedUserIdentity(memberId, fallbackName, fallbackPhoto);
-    return `<button type="button" class="event-chat-attendee" onclick="event.stopPropagation();openProfile('${memberId}')">${avatar(identity.name, identity.photo, 'avatar-xs')}</button>`;
+    return `<button type="button" class="event-chat-attendee" onclick="event.stopPropagation();showUserPreview('${memberId}')">${avatar(identity.name, identity.photo, 'avatar-xs')}</button>`;
   }).join('');
   return `
     <div class="event-chat-banner clickable" onclick="${group.eventId ? `openEventDetail('${group.eventId}')` : `openGroupDetail('${group.id}')`}">
@@ -18388,12 +18814,13 @@ function renderSingleGroupMessageHtml(m, { uid, groupId, collection, isLast }) {
   const allowReply = !m.deleted && m.type !== 'deleted';
   const replyBtnHtml = allowReply ? `<button class="msg-reply-btn" title="Reply" aria-label="Reply" onclick="setGroupReply('${m.id}')"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 17 4 12 9 7"></polyline><path d="M20 18v-2a4 4 0 0 0-4-4H4"></path></svg></button>` : '';
   const timeText = m._pending ? 'Sending…' : (m.createdAt ? timeAgo(m.createdAt) : '');
+  const groupSenderPreviewAttr = m.senderId ? `onclick="event.stopPropagation();showUserPreview('${m.senderId}')" style="cursor:pointer" title="View profile preview"` : '';
   return `<div class="msg-row ${isMe ? 'msg-row-sent' : 'msg-row-received'}" id="msg-${m.id}">
-    ${!isMe ? `<div class="msg-avatar-wrap">${avatar(senderIdentity.name || '?', senderIdentity.photo, 'avatar-xs')}</div>` : ''}
+    ${!isMe ? `<div class="msg-avatar-wrap avatar-preview-trigger" ${groupSenderPreviewAttr}>${avatar(senderIdentity.name || '?', senderIdentity.photo, 'avatar-xs')}</div>` : ''}
     ${isMe ? replyBtnHtml : ''}
     <div class="msg-stack ${isMe ? 'msg-stack-sent' : 'msg-stack-received'}">
       <div class="msg-bubble ${isMe ? 'msg-sent' : 'msg-received'} ${newCls} ${m.locationPin ? 'msg-bubble-pin' : ''}" data-message-id="${m.id}">
-        ${!isMe ? `<div class="gchat-sender">${esc((senderIdentity.name || '?').split(' ')[0] || '?')}</div>` : ''}
+        ${!isMe ? `<div class="gchat-sender" ${groupSenderPreviewAttr}>${esc((senderIdentity.name || '?').split(' ')[0] || '?')}</div>` : ''}
         ${m.replyToId && m.replyToText ? `<div class="msg-reply-snippet" onclick="jumpToMessage('${m.replyToId}','gchat-msgs')">↩ ${esc(replyDisplayName)}: ${esc(clampText(m.replyToText, 50))}</div>` : ''}
         ${content}
         <div class="msg-time">${timeText}</div>
@@ -21412,8 +21839,8 @@ function loadNotifications() {
   if (requests.length) {
     html += `<div style="padding:8px 16px;font-weight:600;font-size:13px;color:var(--text-secondary)">Friend Requests</div>`;
     html += requests.map(r => `
-      <div class="notif-item unread" onclick="closeNotifDropdown();openProfile('${r.uid}')">
-        ${avatar(r.name, r.photo, 'avatar-sm')}
+      <div class="notif-item unread" onclick="closeNotifDropdown();showUserPreview('${r.uid}')">
+        <div class="avatar-preview-trigger" onclick="event.stopPropagation();closeNotifDropdown();showUserPreview('${r.uid}')" title="View profile preview">${avatar(r.name, r.photo, 'avatar-sm')}</div>
         <div class="notif-content">
           <div class="notif-text"><strong>${esc(r.name)}</strong> sent you a friend request</div>
           <div class="notif-actions">
@@ -21484,9 +21911,12 @@ function loadNotifications() {
       const avatarHtml = isTimetable
         ? `<div class="avatar-sm" style="display:flex;align-items:center;justify-content:center;background:var(--brand-tint-soft);color:var(--brand-tint)">${uiIcon('clock', 16)}</div>`
         : (isAnonNotif ? `<div class="avatar-sm anon-avatar">👻</div>` : avatar(fromName, fromPhoto, 'avatar-sm'));
+      const notifAvatarPreviewAttr = (!isTimetable && !isAnonNotif && from.uid)
+        ? `onclick="event.stopPropagation();closeNotifDropdown();showUserPreview('${from.uid}');markNotifRead('${n.id}')" style="cursor:pointer" title="View profile preview"`
+        : '';
       return `
        <div class="notif-item ${n.read ? '' : 'unread'}" data-nid="${n.id}" onclick="${clickAction}">
-         <div class="notif-avatar-wrap">
+         <div class="notif-avatar-wrap ${(!isTimetable && !isAnonNotif && from.uid) ? 'avatar-preview-trigger' : ''}" ${notifAvatarPreviewAttr}>
            ${avatarHtml}
            <div class="notif-type-badge is-${esc(n.type || 'system')}">${uiIcon(iconName, 10)}</div>
          </div>
@@ -21736,9 +22166,12 @@ function renderDMListRows(convos = []) {
       ? '<div class="avatar-md anon-avatar">👻</div>'
       : avatar(displayName, displayPhoto, 'avatar-md');
     const unread = (c.unread || {})[uid] || 0;
+    const avatarPreviewAttr = (!theirAnon && otherUid)
+      ? `onclick="event.stopPropagation();showUserPreview('${otherUid}')" style="cursor:pointer" title="View profile preview"`
+      : '';
     return `
       <div class="convo-item ${unread ? 'unread' : ''}" onclick="openChat('${c.id}')" oncontextmenu="event.preventDefault();showConvoActions('${c.id}','${escJs(displayName)}','${otherUid}')">
-        <div class="convo-avatar">${avatarHtml}${otherStatus === 'online' ? '<span class="online-indicator"></span>' : ''}</div>
+        <div class="convo-avatar ${!theirAnon && otherUid ? 'avatar-preview-trigger' : ''}" ${avatarPreviewAttr}>${avatarHtml}${otherStatus === 'online' ? '<span class="online-indicator"></span>' : ''}</div>
         <div class="convo-info">
           <div class="convo-name">${esc(displayName)}</div>
           <div class="convo-last-msg">${esc(previewText || 'Start chatting...')}</div>
@@ -21842,9 +22275,12 @@ function loadArchivedDMList() {
           ? '<div class="avatar-md anon-avatar">👻</div>'
           : avatar(displayName, displayPhoto, 'avatar-md');
         const unread = (c.unread || {})[uid] || 0;
+        const archAvatarAttr = (!theirAnon && otherUid)
+          ? `onclick="event.stopPropagation();showUserPreview('${otherUid}')" style="cursor:pointer" title="View profile preview"`
+          : '';
         return `
           <div class="convo-item ${unread ? 'unread' : ''}" onclick="openChat('${c.id}')">
-            <div class="convo-avatar">${avatarHtml}${otherStatus === 'online' ? '<span class="online-indicator"></span>' : ''}</div>
+            <div class="convo-avatar ${!theirAnon && otherUid ? 'avatar-preview-trigger' : ''}" ${archAvatarAttr}>${avatarHtml}${otherStatus === 'online' ? '<span class="online-indicator"></span>' : ''}</div>
             <div class="convo-info">
               <div class="convo-name">${esc(displayName)}</div>
               <div class="convo-last-msg">${esc(previewText || 'Start chatting...')}</div>
@@ -22284,8 +22720,11 @@ function renderSingleDmMessageHtml(m, { uid, convoId, name, photo, isLast, dateS
   const allowReply = !m.deleted && !['story_like', 'message_reaction'].includes(m.type || '');
   const replyBtnHtml = allowReply ? `<button class="msg-reply-btn" title="Reply" aria-label="Reply" onclick="setDmReply('${m.id}')"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 17 4 12 9 7"></polyline><path d="M20 18v-2a4 4 0 0 0-4-4H4"></path></svg></button>` : '';
 
+  const dmMsgAvatarClickAttr = (!senderAnon && m.senderId)
+    ? `onclick="event.stopPropagation();showUserPreview('${m.senderId}')" style="cursor:pointer" title="View profile preview"`
+    : '';
   return `${dateSep}<div class="msg-row ${isMe ? 'msg-row-sent' : 'msg-row-received'}" id="msg-${m.id}">
-    ${!isMe ? `<div class="msg-avatar-wrap">${avatarHTML}</div>` : ''}
+    ${!isMe ? `<div class="msg-avatar-wrap ${(!senderAnon && m.senderId) ? 'avatar-preview-trigger' : ''}" ${dmMsgAvatarClickAttr}>${avatarHTML}</div>` : ''}
     ${isMe ? replyBtnHtml : ''}
     <div class="msg-stack ${isMe ? 'msg-stack-sent' : 'msg-stack-received'}">
       <div class="msg-bubble ${isMe ? 'msg-sent' : 'msg-received'} ${newCls} ${bubbleSpecialCls}" data-message-id="${m.id}">
