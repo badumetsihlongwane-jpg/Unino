@@ -1746,12 +1746,33 @@ function handleAppBackAction(options = {}) {
 }
 
 async function scheduleLocalNotification(notification) {
-  // Web fallback: use browser Notification API when not native
+  // Web & iOS 16.4+ Home Screen PWA fallback: prefer ServiceWorkerRegistration.showNotification()
+  // (required on iOS Safari PWA & Android Chrome where `new Notification()` throws Illegal constructor)
   if (!isNativeApp()) {
     if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      const iconUrl = notification.largeIcon || '/unino-icon.png';
+      const opts = {
+        body: notification.body || '',
+        icon: iconUrl,
+        badge: '/favicon.png',
+        tag: String(notification.id || Date.now()),
+        data: notification.extra || {}
+      };
       try {
-        const opts = { body: notification.body, icon: notification.largeIcon || '/icons/icon-192.png', tag: String(notification.id) };
-        new Notification(notification.title, opts);
+        if ('serviceWorker' in navigator) {
+          const reg = await navigator.serviceWorker.ready.catch(() => null);
+          if (reg && typeof reg.showNotification === 'function') {
+            await reg.showNotification(notification.title || 'Unibo', opts);
+            return;
+          }
+        }
+      } catch (_) { }
+      try {
+        const n = new Notification(notification.title || 'Unibo', opts);
+        n.onclick = () => {
+          try { window.focus(); } catch (_) { }
+          handleNativeNotificationOpen(notification.extra || {}, 'tap');
+        };
       } catch (_) { }
     }
     return;
@@ -2124,9 +2145,13 @@ function resolvePostAuthorPhoto(post = {}) {
 
 function updateFeedAuthorAvatars(authorId) {
   if (!authorId) return;
-  const photo = _authorPhotoCache[authorId] || null;
+  const cached = _userContextCache[authorId];
+  const photo = (cached && Object.prototype.hasOwnProperty.call(cached, 'photoURL'))
+    ? (cached.photoURL || null)
+    : (_authorPhotoCache[authorId] || null);
+  const resolvedName = cached?.displayName || cached?.firstName || '';
   document.querySelectorAll(`.feed-author-avatar[data-author-id="${authorId}"]`).forEach(el => {
-    const name = el.getAttribute('data-author-name') || 'User';
+    const name = resolvedName || el.getAttribute('data-author-name') || 'User';
     el.innerHTML = avatar(name, photo, 'avatar-md');
   });
 }
@@ -2302,8 +2327,15 @@ function getNearbySignal(meProfile = {}, otherProfile = {}) {
   };
 }
 
+const NWU_MAHIKENG_CENTER = { lat: -25.8266, lng: 25.6095 };
+
 function getRadarCenterCoords() {
-  return getUserCoords(state.profile) || { lat: -26.6840, lng: 27.0945 };
+  const userCoords = getUserCoords(state.profile);
+  // Keep Campus Map anchored to NWU Mahikeng Campus on open unless the student is near MC (<= 15 km)
+  if (userCoords && distanceKmBetween(userCoords, NWU_MAHIKENG_CENTER) <= 15) {
+    return userCoords;
+  }
+  return { ...NWU_MAHIKENG_CENTER };
 }
 
 function getLocationPromptKey(uid = '') {
@@ -2474,34 +2506,106 @@ function openLocationHelpModal(message = '') {
   `);
 }
 
+const USER_IDENTITY_CACHE_KEY = 'unibo_user_identities_v1';
+let _userIdentitySaveTimer = null;
+
+function hydrateUserIdentityCacheFromStorage() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(USER_IDENTITY_CACHE_KEY) || 'null');
+    if (!raw || raw.v !== 1 || !raw.users || typeof raw.users !== 'object') return;
+    Object.entries(raw.users).forEach(([uid, rec]) => {
+      if (!uid || !rec || typeof rec !== 'object') return;
+      if (!_userContextCache[uid]) {
+        _userContextCache[uid] = {
+          id: uid,
+          displayName: rec.displayName || '',
+          photoURL: typeof rec.photoURL === 'string' ? rec.photoURL : '',
+          major: rec.major || '',
+          year: rec.year || '',
+          _fromLocalCache: true
+        };
+      }
+      if (typeof rec.photoURL === 'string') {
+        _authorPhotoCache[uid] = rec.photoURL || null;
+      }
+    });
+  } catch (_) { }
+}
+hydrateUserIdentityCacheFromStorage();
+
+function persistUserIdentityCacheSoon() {
+  if (_userIdentitySaveTimer) return;
+  _userIdentitySaveTimer = setTimeout(() => {
+    _userIdentitySaveTimer = null;
+    try {
+      const entries = Object.entries(_userContextCache || {})
+        .filter(([uid, u]) => uid && !uid.startsWith('sc_') && u && !u.pending && (u.displayName || Object.prototype.hasOwnProperty.call(u, 'photoURL')))
+        .slice(-120);
+      const compact = {};
+      entries.forEach(([uid, u]) => {
+        compact[uid] = {
+          displayName: u.displayName || u.firstName || '',
+          photoURL: typeof u.photoURL === 'string' ? resolvePublicPhotoUrl(u.photoURL) : '',
+          major: u.major || u.course || '',
+          year: u.year || ''
+        };
+      });
+      localStorage.setItem(USER_IDENTITY_CACHE_KEY, JSON.stringify({ v: 1, savedAt: Date.now(), users: compact }));
+    } catch (_) { }
+  }, 240);
+}
+
 async function ensureUserContextCache(userIds = [], options = {}) {
   const force = !!options.force;
-  const missing = [...new Set((userIds || []).filter(Boolean))].filter(uid => force || !_userContextCache[uid] || _userContextCache[uid]?.pending);
+  if (!navigator.onLine || window.UNIBO_OFFLINE_SDK_FALLBACK || typeof db === 'undefined' || !db?.collection) return;
+  const missing = [...new Set((userIds || []).filter(Boolean))].filter(uid => {
+    if (uid.startsWith('sc_')) return false;
+    const cur = _userContextCache[uid];
+    if (force) return true;
+    if (!cur || cur.pending) return true;
+    // Refresh local-storage-seeded identities once per session so changed avatars propagate silently without manual refresh
+    if (cur._fromLocalCache && !cur._freshSynced) return true;
+    return false;
+  });
   if (!missing.length) return;
   await Promise.all(missing.map(async uid => {
-    _userContextCache[uid] = { ...(force ? (_userContextCache[uid] || {}) : {}), pending: true };
+    const prev = _userContextCache[uid] && !_userContextCache[uid].pending ? { ..._userContextCache[uid] } : null;
+    const prevPhoto = prev ? String(prev.photoURL || '') : '';
+    _userContextCache[uid] = { ...(prev || {}), pending: true };
     try {
       const doc = await db.collection('users').doc(uid).get();
-      const next = doc.exists ? { id: doc.id, ...doc.data() } : null;
+      const next = doc.exists ? { id: doc.id, ...doc.data(), _fromLocalCache: false, _freshSynced: true } : null;
       _userContextCache[uid] = next;
-      updateCachedUserRecord(uid, next || {});
-      if (next?.photoURL) warmAvatarCache([next.photoURL]);
+      if (next) {
+        updateCachedUserRecord(uid, next);
+        const nextPhoto = String(next.photoURL || '');
+        _authorPhotoCache[uid] = nextPhoto || null;
+        if (nextPhoto) warmAvatarCache([nextPhoto]);
+        if (nextPhoto !== prevPhoto || !prev) {
+          updateFeedAuthorAvatars(uid);
+        }
+      }
     } catch (e) {
       console.error('user context', e);
-      _userContextCache[uid] = null;
+      _userContextCache[uid] = prev || null;
     }
   }));
 }
 
 function updateCachedUserRecord(userId, fields = {}) {
   if (!userId) return null;
-  const next = { id: userId, ...(_userContextCache[userId] || {}), ...(fields || {}) };
+  const prev = _userContextCache[userId] || {};
+  const next = { id: userId, ...prev, ...(fields || {}), pending: false };
   _userContextCache[userId] = next;
+  if (Object.prototype.hasOwnProperty.call(fields || {}, 'photoURL')) {
+    _authorPhotoCache[userId] = fields.photoURL || null;
+  }
   const users = Array.isArray(_usersCache?.data) ? [..._usersCache.data] : [];
   const idx = users.findIndex(u => u.id === userId);
   if (idx >= 0) users[idx] = { ...users[idx], ...(fields || {}), id: userId };
   else users.unshift({ ...(fields || {}), id: userId });
   _usersCache = { data: users, expiresAt: Math.max(_usersCache?.expiresAt || 0, Date.now() + 60 * 1000) };
+  persistUserIdentityCacheSoon();
   return next;
 }
 
@@ -2535,14 +2639,25 @@ function formatConversationLastMessage(raw = '', convo = {}, viewerUid = '', oth
 }
 
 function getResolvedUserIdentity(userId = '', fallbackName = 'User', fallbackPhoto = null) {
+  if (userId && state.user?.uid && userId === state.user.uid && state.profile) {
+    const ownPhoto = state.profile.photoURL || null;
+    return {
+      name: state.profile.displayName || state.profile.firstName || fallbackName || 'You',
+      photo: ownPhoto ? (ownPhoto.startsWith('data:') ? ownPhoto : resolvePublicPhotoUrl(ownPhoto)) : null,
+      hasAuthoritativePhoto: true,
+      data: state.profile,
+      alias: ''
+    };
+  }
   const scProf = isLaunchShowcaseActive() ? getShowcaseProfileById(userId) : null;
-  const cached = _userContextCache[userId] || scProf || {};
+  const cached = (_userContextCache[userId] && !_userContextCache[userId].pending) ? _userContextCache[userId] : (scProf || {});
   const contactAlias = getContactNickname(userId);
   const hasCachedPhoto = Object.prototype.hasOwnProperty.call(cached, 'photoURL');
   const rawPhoto = hasCachedPhoto ? (cached.photoURL || null) : (scProf?.photoURL || fallbackPhoto || null);
   return {
     name: contactAlias || cached.displayName || cached.firstName || scProf?.displayName || fallbackName || 'User',
     photo: rawPhoto ? resolvePublicPhotoUrl(rawPhoto) : null,
+    hasAuthoritativePhoto: hasCachedPhoto || !!scProf,
     data: cached,
     alias: contactAlias
   };
@@ -3411,48 +3526,111 @@ async function deleteMessage(scope, primaryId, messageId, collection = '') {
   }
 }
 
+function clearNativeTextSelection() {
+  try {
+    const sel = window.getSelection?.();
+    if (sel && sel.rangeCount) sel.removeAllRanges();
+  } catch (_) { }
+}
+
 function bindMessageLongPress(container, scope, primaryId, collection = '') {
   if (!container) return;
-  container.querySelectorAll('.msg-bubble[data-message-id]').forEach(item => {
-    const messageId = item.getAttribute('data-message-id') || '';
-    if (!messageId) return;
-    let timer = null;
-    let didOpen = false;
-    const start = () => {
-      clearTimeout(timer);
-      didOpen = false;
-      item.classList.add('message-long-pressing');
-      timer = setTimeout(() => {
-        didOpen = true;
-        item.classList.remove('message-long-pressing');
-        if (navigator.vibrate) navigator.vibrate(18);
-        openMessageActionSheet(scope, primaryId, messageId, collection);
-      }, 360);
-    };
-    const clear = () => {
-      clearTimeout(timer);
+  container._lpConfig = { scope, primaryId, collection };
+  if (container._lpDelegated) return;
+  container._lpDelegated = true;
+
+  let timer = null;
+  let activeBubble = null;
+  let didOpen = false;
+  let startX = 0;
+  let startY = 0;
+
+  const clear = () => {
+    clearTimeout(timer);
+    timer = null;
+    if (activeBubble) {
+      activeBubble.classList.remove('message-long-pressing');
+      activeBubble = null;
+    }
+  };
+
+  const triggerSheet = (bubble) => {
+    const cfg = container._lpConfig;
+    const messageId = bubble?.getAttribute('data-message-id') || '';
+    if (!cfg || !messageId) return;
+    didOpen = true;
+    clearNativeTextSelection();
+    bubble.classList.remove('message-long-pressing');
+    if (navigator.vibrate) {
+      try { navigator.vibrate(18); } catch (_) { }
+    }
+    openMessageActionSheet(cfg.scope, cfg.primaryId, messageId, cfg.collection);
+  };
+
+  const start = (e) => {
+    const target = e.target;
+    if (!(target instanceof Element)) return;
+    if (target.closest('button, a, input, textarea, audio, video, .vn-waveform-wrap, .msg-reply-snippet, .msg-poll-opt')) return;
+    const bubble = target.closest('.msg-bubble[data-message-id]');
+    if (!bubble || !container.contains(bubble)) return;
+    const isTouch = e.type === 'touchstart';
+    if (!isTouch && e.button !== 0) return;
+    const pt = isTouch ? e.touches?.[0] : e;
+    if (!pt) return;
+    clear();
+    didOpen = false;
+    activeBubble = bubble;
+    startX = pt.clientX;
+    startY = pt.clientY;
+    bubble.classList.add('message-long-pressing');
+    timer = setTimeout(() => {
+      const b = activeBubble;
       timer = null;
-      item.classList.remove('message-long-pressing');
-    };
-    item.oncontextmenu = e => {
-      e.preventDefault();
-      if (navigator.vibrate) navigator.vibrate(18);
-      openMessageActionSheet(scope, primaryId, messageId, collection);
-    };
-    item.addEventListener('click', e => {
-      if (!didOpen) return;
-      e.preventDefault();
-      e.stopPropagation();
-      didOpen = false;
-    }, true);
-    item.addEventListener('touchstart', start, { passive: true });
-    item.addEventListener('touchend', clear, { passive: true });
-    item.addEventListener('touchmove', clear, { passive: true });
-    item.addEventListener('touchcancel', clear, { passive: true });
-    item.addEventListener('mousedown', start);
-    item.addEventListener('mouseup', clear);
-    item.addEventListener('mouseleave', clear);
+      activeBubble = null;
+      if (b && container.contains(b)) triggerSheet(b);
+    }, 360);
+  };
+
+  const onMove = (e) => {
+    if (!timer) return;
+    const pt = e.type === 'touchmove' ? e.touches?.[0] : e;
+    if (!pt) return;
+    if (Math.hypot(pt.clientX - startX, pt.clientY - startY) > 10) clear();
+  };
+
+  container.addEventListener('contextmenu', e => {
+    const target = e.target;
+    if (!(target instanceof Element)) return;
+    const bubble = target.closest('.msg-bubble[data-message-id]');
+    if (!bubble || !container.contains(bubble)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    clear();
+    triggerSheet(bubble);
   });
+
+  container.addEventListener('selectstart', e => {
+    const target = e.target;
+    if (target instanceof Element && target.closest('.msg-bubble, .msg-row')) {
+      e.preventDefault();
+    }
+  });
+
+  container.addEventListener('click', e => {
+    if (!didOpen) return;
+    e.preventDefault();
+    e.stopPropagation();
+    didOpen = false;
+  }, true);
+
+  container.addEventListener('touchstart', start, { passive: true });
+  container.addEventListener('touchmove', onMove, { passive: true });
+  container.addEventListener('touchend', clear, { passive: true });
+  container.addEventListener('touchcancel', clear, { passive: true });
+  container.addEventListener('mousedown', start);
+  container.addEventListener('mousemove', onMove);
+  container.addEventListener('mouseup', clear);
+  container.addEventListener('mouseleave', clear);
 }
 
 function bindPostReactionLongPress(container) {
@@ -4493,6 +4671,8 @@ function toggleVN(id) {
   });
   if (!_vnAudios[id]) {
     const audio = new Audio(src);
+    audio.preload = 'metadata';
+    try { audio.setAttribute('playsinline', ''); } catch (_) { }
     _vnAudios[id] = audio;
     audio.addEventListener('loadedmetadata', () => {
       if (audio.duration && isFinite(audio.duration)) {
@@ -4521,16 +4701,20 @@ function toggleVN(id) {
   const audio = _vnAudios[id];
   const btn = el.querySelector('.vn-play-btn');
   if (audio.paused) {
-    audio.play();
+    const playPromise = audio.play();
     el.classList.add('playing');
     btn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="3" width="4" height="18" rx="1"/><rect x="15" y="3" width="4" height="18" rx="1"/></svg>';
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch(() => {
+        el.classList.remove('playing');
+        btn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>';
+        toast('Could not play this voice note on this device');
+      });
+    }
   } else {
     audio.pause();
     el.classList.remove('playing');
     btn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>';
-  }
-  if (uid === state.user.uid) {
-    setTimeout(() => refreshBackendDebugStatus(), 0);
   }
 }
 
@@ -4722,13 +4906,25 @@ async function deleteProfilePictureFromAzure(blobName = '', photoUrl = '') {
 async function syncProfilePhotoAcrossApp(uid, nextPhotoUrl = '') {
   if (!uid) return;
   const cleanPhoto = nextPhotoUrl ? resolvePublicPhotoUrl(nextPhotoUrl) : '';
-  // Update cached posts in memory so feed immediately displays the new avatar
+  // Update cached posts in memory + localStorage feed cache + DOM avatars immediately
   if (Array.isArray(state.posts)) {
     state.posts.forEach(post => {
       if (post && post.authorId === uid && !post.isAnonymous) {
         post.authorPhoto = cleanPhoto || null;
       }
     });
+    saveCachedFeedSnapshot(state.posts);
+  }
+  updateFeedAuthorAvatars(uid);
+  // Propagate updated avatar to existing posts in Firestore so cold opens never flash old first-account avatars
+  try {
+    const pSnap = await db.collection('posts').where('authorId', '==', uid).limit(45).get();
+    const postUpdates = pSnap.docs
+      .filter(d => !d.data()?.isAnonymous && (d.data()?.authorPhoto || '') !== (cleanPhoto || ''))
+      .map(d => d.ref.update({ authorPhoto: cleanPhoto || null }).catch(() => { }));
+    if (postUpdates.length) await Promise.all(postUpdates);
+  } catch (e) {
+    console.warn('syncProfilePhotoAcrossApp posts sync skipped:', e?.message || e);
   }
   // Propagate updated avatar to existing DM conversation docs (best-effort, non-blocking)
   try {
@@ -5654,11 +5850,13 @@ function saveOfflineProfileSnapshot(user = state.user, profile = state.profile) 
         major: profile.major || profile.course || '',
         course: profile.course || profile.major || '',
         year: profile.year || 'Year 1',
+        intakeYear: profile.intakeYear || '',
         university: profile.university || 'NWU',
         campus: profile.campus || '',
         address: profile.address || '',
         gender: profile.gender || '',
         modules: Array.isArray(profile.modules) ? profile.modules : [],
+        interests: Array.isArray(profile.interests) ? profile.interests : [],
         friends: Array.isArray(profile.friends) ? profile.friends : [],
         status: profile.status || 'online',
         manualStatus: profile.manualStatus || 'online',
@@ -5693,6 +5891,7 @@ function clearOfflineSessionCache() {
     localStorage.removeItem(OFFLINE_FEED_KEY);
     localStorage.removeItem(CURATED_TIMETABLE_KEY);
     localStorage.removeItem(DM_LIST_STORAGE_KEY);
+    localStorage.removeItem(USER_IDENTITY_CACHE_KEY);
   } catch (_) { }
   try {
     _dmConvoDocCache.clear();
@@ -5773,11 +5972,18 @@ function patchVisibleFeedPostCardsInPlace(freshPosts = [], uid = '') {
 function saveCachedFeedSnapshot(posts = []) {
   if (!Array.isArray(posts) || !posts.length || state.user?.isDemo) return;
   try {
-    const compact = posts.slice(0, 25).map(p => ({
-      id: p.id,
-      authorId: p.authorId || '',
-      authorName: p.authorName || 'Student',
-      authorPhoto: resolvePublicPhotoUrl(p.authorPhoto || '') || null,
+    const compact = posts.slice(0, 25).map(p => {
+      const resolvedAuth = (!p.isAnonymous && p.authorId)
+        ? getResolvedUserIdentity(p.authorId, p.authorName || 'Student', p.authorPhoto || null)
+        : null;
+      const freshAuthorPhoto = p.isAnonymous
+        ? null
+        : (resolvedAuth?.hasAuthoritativePhoto ? resolvedAuth.photo : (resolvePublicPhotoUrl(p.authorPhoto || '') || null));
+      return {
+        id: p.id,
+        authorId: p.authorId || '',
+        authorName: resolvedAuth?.name || p.authorName || 'Student',
+        authorPhoto: freshAuthorPhoto,
       authorUni: p.authorUni || '',
       campus: p.campus || '',
       content: p.content || '',
@@ -5795,7 +6001,8 @@ function saveCachedFeedSnapshot(posts = []) {
       reactions: p.reactions || null,
       commentsCount: p.commentsCount || 0,
       createdAt: p.createdAt?.seconds ? { seconds: p.createdAt.seconds } : (p.createdAt || null)
-    }));
+      };
+    });
     localStorage.setItem(OFFLINE_FEED_KEY, JSON.stringify({ v: OFFLINE_FEED_SCHEMA_VERSION, savedAt: Date.now(), posts: compact }));
   } catch (_) { }
 }
@@ -7345,8 +7552,27 @@ function initAuth() {
 
         cacheAcademicProfile(state.profile);
         saveOfflineProfileSnapshot(user, state.profile);
-        updateCachedUserRecord(user.uid, state.profile);
+        updateCachedUserRecord(user.uid, { ...state.profile, _fromLocalCache: false, _freshSynced: true });
         if (state.profile?.photoURL) warmAvatarCache([state.profile.photoURL]);
+        // Keep Firebase Auth profile synced with Firestore so cold boots never flash a stale first-account photo
+        try {
+          const desiredPhoto = String(state.profile?.photoURL || '');
+          const desiredName = String(state.profile?.displayName || '');
+          const authPatch = {};
+          if (desiredPhoto !== String(user.photoURL || '') && !desiredPhoto.startsWith('data:')) authPatch.photoURL = desiredPhoto;
+          if (desiredName && desiredName !== String(user.displayName || '')) authPatch.displayName = desiredName;
+          if (Object.keys(authPatch).length) user.updateProfile?.(authPatch).catch(() => { });
+        } catch (_) { }
+        // One-time silent background heal per session: ensure own legacy Firestore posts & convos match latest avatar
+        try {
+          const healKey = `unibo_avatar_healed_${user.uid}`;
+          if (!sessionStorage.getItem(healKey) && !user.isDemo) {
+            sessionStorage.setItem(healKey, '1');
+            setTimeout(() => {
+              syncProfilePhotoAcrossApp(user.uid, state.profile?.photoURL || '').catch(() => { });
+            }, 1500);
+          }
+        } catch (_) { }
 
         state.manualStatus = state.profile.manualStatus || state.profile.status || 'online';
         state.status = state.profile.status || state.manualStatus;
@@ -7367,8 +7593,9 @@ function initAuth() {
         if (!_bootedFromOfflineCache) {
           enterApp({ fromCache: false });
         } else {
-          // Already inside the app shell — silently upgrade header & bind realtime listeners without disrupting current view!
-          setupHeader();
+          // Already inside the app shell — silently upgrade header, own avatars & bind realtime listeners without disrupting view!
+          applyOptimisticOwnAvatar(state.profile.photoURL || '');
+          updateFeedAuthorAvatars(user.uid);
           renderUnverifiedPreviewBanner();
           updateOfflineStatusBanner();
           startLiveSessionServices();
@@ -7703,6 +7930,7 @@ function enterApp(options = {}) {
   try { renderUnverifiedPreviewBanner(); } catch (_) { }
   try { updateOfflineStatusBanner(); } catch (_) { }
   try { maybeRenderPwaInstallBanner(); } catch (_) { }
+  try { maybeRenderIosNotificationBanner(); } catch (_) { }
   seedShowcaseVerifiedUids();
   syncLaunchShowcaseConfigFromCloud().catch(() => { });
   initNativeShell().catch(() => { });
@@ -7714,6 +7942,11 @@ function enterApp(options = {}) {
   try { navigate('feed'); } catch (e) { console.error('enterApp initial navigate:', e); }
   if (!options.fromCache) {
     startLiveSessionServices();
+  }
+  if (_pendingNativeNotificationOpen && state.user && !state.user.isCachedOfflineStub) {
+    const pendingOpen = { ..._pendingNativeNotificationOpen };
+    _pendingNativeNotificationOpen = null;
+    setTimeout(() => handleNativeNotificationOpen(pendingOpen.extra || pendingOpen, pendingOpen.actionId || 'tap'), 260);
   }
 }
 
@@ -7747,7 +7980,8 @@ function listenForOnlineCount() {
 let _unreadDMSub = null;
 function refreshChatBadge() {
   const asgPendingTotal = _asgPendingAlerts.reduce((sum, g) => sum + (g.pendingRequests || []).length, 0);
-  const total = (_dmUnreadCount || 0) + asgPendingTotal;
+  const dmUnread = Math.max(0, Number(_dmUnreadCount || 0));
+  const total = dmUnread + asgPendingTotal;
   const badge = document.getElementById('chat-badge');
   if (badge) {
     badge.textContent = total || '';
@@ -7758,11 +7992,60 @@ function refreshChatBadge() {
     railBadge.textContent = total || '';
     railBadge.style.display = total ? 'inline-flex' : 'none';
   }
+  const dmTabBadge = document.getElementById('dm-tab-badge');
+  if (dmTabBadge) {
+    dmTabBadge.textContent = dmUnread || '';
+    dmTabBadge.style.display = dmUnread ? 'inline-flex' : 'none';
+  }
   const asgBadge = document.getElementById('asg-tab-badge');
   if (asgBadge) {
     asgBadge.textContent = asgPendingTotal || '';
     asgBadge.style.display = asgPendingTotal ? 'inline-flex' : 'none';
   }
+  // Keep PWA App Badging API synced on iOS 16.4+ & desktop
+  try {
+    if (typeof navigator.setAppBadge === 'function') {
+      const notifUnread = (typeof _notifications !== 'undefined' && Array.isArray(_notifications))
+        ? _notifications.filter(n => !n.read).length : 0;
+      const appTotal = total + notifUnread;
+      if (appTotal > 0) navigator.setAppBadge(appTotal).catch(() => { });
+      else if (typeof navigator.clearAppBadge === 'function') navigator.clearAppBadge().catch(() => { });
+    }
+  } catch (_) { }
+}
+
+function markLocalConvoReadOptimistically(convoId = '') {
+  const uid = state.user?.uid;
+  if (!convoId || !uid) return;
+  const cachedDoc = _dmConvoDocCache.get(convoId);
+  if (cachedDoc) {
+    cachedDoc.unread = { ...(cachedDoc.unread || {}), [uid]: 0 };
+    _dmConvoDocCache.set(convoId, cachedDoc);
+  }
+  if (Array.isArray(_dmConvosListCache) && _dmConvosListCache.length) {
+    let changed = false;
+    const nextList = _dmConvosListCache.map(c => {
+      if (c?.id === convoId && ((c.unread || {})[uid] || 0) > 0) {
+        changed = true;
+        return { ...c, unread: { ...(c.unread || {}), [uid]: 0 } };
+      }
+      return c;
+    });
+    if (changed) {
+      saveDMListCache(nextList);
+      if (document.getElementById('convo-list')) renderDMListRows(nextList);
+    }
+    let total = 0;
+    nextList.forEach(c => { total += (c.unread || {})[uid] || 0; });
+    _dmUnreadCount = total;
+  } else if (_dmUnreadCount > 0) {
+    const prev = (cachedDoc?.unread || {})[uid] || 0;
+    _dmUnreadCount = Math.max(0, _dmUnreadCount - prev);
+  }
+  if (_nativeDmUnreadMap && Object.prototype.hasOwnProperty.call(_nativeDmUnreadMap, convoId)) {
+    _nativeDmUnreadMap[convoId] = 0;
+  }
+  refreshChatBadge();
 }
 
 function listenForVerifiedUsers() {
@@ -7915,7 +8198,14 @@ function listenForUnreadDMs() {
     .where('participants', 'array-contains', state.user.uid)
     .onSnapshot(snap => {
       const uid = state.user.uid;
-      const conversations = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+      const chatOpen = document.getElementById('chat-view')?.classList.contains('active') && _activeChatConvoId;
+      const conversations = snap.docs.map(d => {
+        const row = { id: d.id, ...d.data() };
+        if (chatOpen && row.id === _activeChatConvoId && ((row.unread || {})[uid] || 0) > 0) {
+          row.unread = { ...(row.unread || {}), [uid]: 0 };
+        }
+        return row;
+      });
       let total = 0;
       conversations.forEach(conversation => { total += (conversation.unread || {})[uid] || 0; });
       _dmUnreadCount = total;
@@ -7940,13 +8230,8 @@ function listenForGroupAlerts() {
 }
 
 function _updateDMTabBadge() {
-  db.collection('conversations').where('participants', 'array-contains', state.user.uid).get().then(snap => {
-    const uid = state.user.uid;
-    let total = 0;
-    snap.docs.forEach(d => { total += (d.data().unread || {})[uid] || 0; });
-    const b = document.getElementById('dm-tab-badge');
-    if (b) { b.textContent = total || ''; b.style.display = total ? 'inline-flex' : 'none'; }
-  }).catch(() => { });
+  // Always derive instantly from live listener / optimistic local count so #dm-tab-badge never lags at (1)
+  refreshChatBadge();
 }
 
 function setCampusVibe(mode = 'online') {
@@ -10970,7 +11255,9 @@ function renderSinglePostCardHtml(post, videoPlayersOut = [], idPrefix = 'feed')
     ? { name: getAnonymousLabelForPost(post), photo: null }
     : getResolvedUserIdentity(post.authorId, post.authorName || 'User', rawAuthorPhoto);
   const displayAuthorName = authorIdentity.name || post.authorName || 'User';
-  const displayAuthorPhoto = post.isAnonymous ? null : (authorIdentity.photo || rawAuthorPhoto);
+  const displayAuthorPhoto = post.isAnonymous
+    ? null
+    : (authorIdentity.hasAuthoritativePhoto ? authorIdentity.photo : (authorIdentity.photo || rawAuthorPhoto));
   let videoPlayerData = null;
   if (hasVideo && mediaURL) {
     videoPlayerData = createVideoPlayer(mediaURL);
@@ -11108,6 +11395,11 @@ function renderPosts(posts) {
     requestAnimationFrame(() => {
       if (focusFeedPostCard(focusId, 'auto')) _pendingFeedFocusPostId = '';
     });
+  }
+  // Hydrate latest live user profiles for visible post authors so old posts never show stale avatars
+  const feedAuthorIds = [...new Set((posts || []).filter(p => p && !p.isAnonymous && p.authorId).map(p => p.authorId))].slice(0, 25);
+  if (feedAuthorIds.length) {
+    ensureUserContextCache(feedAuthorIds).catch(() => { });
   }
   hydratePostCommentPreviews(posts).then(() => {
     posts.forEach(post => {
@@ -14284,7 +14576,8 @@ async function openGeoBuildingDetail(encodedCode = '') {
 }
 
 const CAMPUS_360_PREVIEW_BASE = window.UNIBO_360_BASE_URL || 'assets/tour360/';
-const CAMPUS_360_HD_R2_BASE = window.UNIBO_360_HD_BASE_URL || 'https://69dd474c000ed9db9d03.fra.appwrite.run/media/tour360/';
+const CAMPUS_360_HD_AZURE_BASE = window.UNIBO_360_HD_BASE_URL || 'https://69dd474c000ed9db9d03.fra.appwrite.run/media/tour360/';
+const CAMPUS_360_HD_R2_BASE = CAMPUS_360_HD_AZURE_BASE;
 const CAMPUS_360_SCENES = [
   { id: 'library_aerial', name: 'Library Aerial', previewFile: 'library_aerial_preview.webp', hdFile: 'library_aerial_hd.webp', lat: -25.82665, lng: 25.61005, alt: 16, defaultYaw: 0, defaultPitch: -10 },
   { id: 'main_gate', name: 'Main Gate', previewFile: 'main_gate_preview.webp', hdFile: 'main_gate_hd.webp', lat: -25.82895, lng: 25.61015, alt: 4, defaultYaw: 0, defaultPitch: -4 },
@@ -14318,6 +14611,7 @@ function mergeCampus360Scenes(baseScenes = {}, overlayScenes = {}) {
       showAutoGeo: typeof ov?.showAutoGeo === 'boolean'
         ? ov.showAutoGeo
         : (typeof base?.showAutoGeo === 'boolean' ? base.showAutoGeo : true),
+      hdUrl: String(ov?.hdUrl || base?.hdUrl || '').trim(),
       pins: mergedPins
     };
   });
@@ -14684,9 +14978,9 @@ async function openCampus360Viewer(encodedFocus = '', options = {}) {
         <div class="campus-360-admin-row is-meta">
           <button type="button" class="btn-outline btn-xs" id="campus-360-admin-unhide">Unhide All</button>
           <button type="button" class="btn-outline btn-xs" id="campus-360-admin-reset">Reset Scene</button>
-          <label class="btn-outline btn-xs" style="cursor:pointer;margin-left:auto" title="Upload HD 360 WebP files from assets/tour360_hd/ to Cloudflare R2">
-            Upload HD to R2
-            <input type="file" id="campus-360-r2-upload" accept="image/webp,image/jpeg" multiple hidden>
+          <label class="btn-outline btn-xs" style="cursor:pointer;margin-left:auto" title="Upload HD 360° panorama (WebP/JPEG/PNG) to Azure Blob Storage for this scene or batch-upload all 6 scenes">
+            Upload HD to Azure
+            <input type="file" id="campus-360-r2-upload" accept="image/webp,image/jpeg,image/png" multiple hidden>
           </label>
         </div>
         <div class="campus-360-admin-hint" id="campus-360-admin-hint">Tap directly on any building in the 360° photo to place the selected label. Tap an existing pin to hide/remove it.</div>
@@ -14885,10 +15179,13 @@ async function openCampus360Viewer(encodedFocus = '', options = {}) {
     };
 
     const previewUrl = `${CAMPUS_360_PREVIEW_BASE}${scene.previewFile}`;
-    const hdCandidates = [
-      `${CAMPUS_360_HD_R2_BASE}${scene.hdFile}`,
+    const savedSceneHdUrl = String(getSceneCfg()?.hdUrl || '').trim();
+    const hdCandidates = Array.from(new Set([
+      savedSceneHdUrl,
+      `${CAMPUS_360_HD_AZURE_BASE}${scene.hdFile}`,
+      `${CAMPUS_360_HD_AZURE_BASE}${scene.id}_hd.jpg`,
       `assets/tour360_hd/${scene.hdFile}`
-    ];
+    ].filter(Boolean)));
     let hdLoadedForScene = false;
     let hdLoadingForScene = false;
 
@@ -14930,22 +15227,30 @@ async function openCampus360Viewer(encodedFocus = '', options = {}) {
     };
 
     // Expose per-scene on-demand HD upgrader (triggered automatically when zooming in or tapping HD)
-    stage._upgradeToHd = (manual = false) => {
-      if (activeSceneId !== sceneId || hdLoadedForScene || hdLoadingForScene) return;
+    stage._upgradeToHd = (manual = false, customUrl = '') => {
+      if (activeSceneId !== sceneId) return;
+      if (customUrl) {
+        hdLoadedForScene = false;
+        hdLoadingForScene = false;
+        sceneImageCache.delete(customUrl);
+      }
+      if (hdLoadedForScene || hdLoadingForScene) return;
       hdLoadingForScene = true;
       setHdBadge('loading');
+      const liveSaved = String(getSceneCfg()?.hdUrl || '').trim();
+      const targetUrls = Array.from(new Set([customUrl, liveSaved, ...hdCandidates].filter(Boolean)));
       loadImageFromUrls(
-        hdCandidates,
+        targetUrls,
         0,
         img => {
           if (activeSceneId !== sceneId) return;
           applyLoadedImage(img, true);
-          if (manual) toast('HD 360° loaded');
+          if (manual) toast('HD 360° loaded from Azure');
         },
         () => {
           hdLoadingForScene = false;
           setHdBadge('sd');
-          if (manual) toast('HD not uploaded to R2 yet (using fast preview)');
+          if (manual) toast('HD 360° not uploaded to Azure yet (using fast preview)');
         }
       );
     };
@@ -15193,16 +15498,37 @@ async function openCampus360Viewer(encodedFocus = '', options = {}) {
       try {
         toast(`Uploading ${files.length} 360° HD file${files.length > 1 ? 's' : ''} to Azure…`);
         let okCount = 0;
+        let activeUploadedUrl = '';
         for (const file of files) {
-          const uploadedUrl = await uploadMediaToAzure(file, 'tour360');
-          if (uploadedUrl) okCount += 1;
+          const rawName = String(file.name || '').toLowerCase();
+          const mime = String(file.type || '').split(';')[0].trim().toLowerCase();
+          const ext = mime === 'image/png' ? 'png' : (mime === 'image/jpeg' || mime === 'image/jpg' || /\.jpe?g$/i.test(rawName)) ? 'jpg' : 'webp';
+          const matchedScene = CAMPUS_360_SCENES.find(s =>
+            rawName === s.hdFile.toLowerCase() || rawName.includes(s.id.toLowerCase())
+          ) || (files.length === 1 ? getScene() : null);
+          const targetName = matchedScene ? `${matchedScene.id}_hd.${ext}` : file.name;
+          const uploadObj = (targetName && targetName !== file.name)
+            ? new File([file], targetName, { type: file.type || (ext === 'jpg' ? 'image/jpeg' : ext === 'png' ? 'image/png' : 'image/webp') })
+            : file;
+          const uploadedUrl = await uploadMediaToAzure(uploadObj, 'tour360');
+          if (uploadedUrl) {
+            okCount += 1;
+            if (matchedScene) {
+              cfg.scenes[matchedScene.id] = cfg.scenes[matchedScene.id] || { northOffset: 0, showAutoGeo: true, pins: {} };
+              cfg.scenes[matchedScene.id].hdUrl = uploadedUrl;
+              if (matchedScene.id === activeSceneId) activeUploadedUrl = uploadedUrl;
+            }
+          }
         }
         r2UploadInput.value = '';
-        if (okCount === files.length) {
-          toast(`Uploaded all ${okCount} HD 360° file${okCount > 1 ? 's' : ''} to Azure!`);
-          stage._upgradeToHd?.(false);
+        if (okCount > 0) {
+          await saveCampus360Config(cfg).catch(() => { });
+          toast(okCount === files.length
+            ? `Uploaded ${okCount} HD 360° file${okCount > 1 ? 's' : ''} to Azure & published live!`
+            : `Uploaded ${okCount}/${files.length} HD 360° files to Azure`);
+          stage._upgradeToHd?.(true, activeUploadedUrl || String(getSceneCfg()?.hdUrl || ''));
         } else {
-          toast(`Uploaded ${okCount}/${files.length} files to Azure`);
+          toast('Azure 360° upload failed — verify admin login & file size (<= 25MB WebP / 12MB JPEG)');
         }
       } catch (e) {
         console.error(e);
@@ -16575,18 +16901,18 @@ async function renderExploreGrid(query = '', filter = 'all') {
 //  CAMPUS MAP — Events & Locations on visual map
 // ══════════════════════════════════════════════════
 const CAMPUS_LOCATIONS = [
-  { id: 'library', name: 'Library', emoji: '📚', x: 30, y: 20, lat: -26.6820, lng: 27.0929 },
-  { id: 'main-hall', name: 'Main Hall', emoji: '🏛', x: 50, y: 15, lat: -26.6825, lng: 27.0945 },
-  { id: 'student-center', name: 'Student Center', emoji: '☕', x: 70, y: 25, lat: -26.6830, lng: 27.0960 },
-  { id: 'cs-building', name: 'CS Building', emoji: '💻', x: 20, y: 50, lat: -26.6840, lng: 27.0920 },
-  { id: 'sports-complex', name: 'Sports Complex', emoji: '⚽', x: 80, y: 50, lat: -26.6850, lng: 27.0975 },
-  { id: 'amphitheatre', name: 'Amphitheatre', emoji: '🎭', x: 45, y: 45, lat: -26.6838, lng: 27.0940 },
-  { id: 'quad', name: 'The Quad', emoji: '🌳', x: 55, y: 60, lat: -26.6845, lng: 27.0950 },
-  { id: 'cafeteria', name: 'Cafeteria', emoji: '🍕', x: 35, y: 70, lat: -26.6855, lng: 27.0935 },
-  { id: 'res-halls', name: 'Res Halls', emoji: '🏠', x: 75, y: 75, lat: -26.6860, lng: 27.0965 },
-  { id: 'lab-block', name: 'Lab Block', emoji: '🔬', x: 15, y: 35, lat: -26.6833, lng: 27.0915 },
-  { id: 'admin', name: 'Admin Block', emoji: '🏢', x: 60, y: 35, lat: -26.6828, lng: 27.0955 },
-  { id: 'parking', name: 'Parking', emoji: '🅿️', x: 90, y: 85, lat: -26.6868, lng: 27.0985 },
+  { id: 'library', name: 'A7 · Library', emoji: '📚', x: 30, y: 20, lat: -25.82644, lng: 25.61085 },
+  { id: 'main-hall', name: 'A6 · Great Hall', emoji: '🏛', x: 50, y: 15, lat: -25.82786, lng: 25.60944 },
+  { id: 'student-center', name: 'A3 · Teaching Centre', emoji: '🎓', x: 70, y: 25, lat: -25.82585, lng: 25.60889 },
+  { id: 'cs-building', name: 'A14 · Science & Tech', emoji: '💻', x: 20, y: 50, lat: -25.82742, lng: 25.61076 },
+  { id: 'sports-complex', name: 'D2 · Sports Courts', emoji: '⚽', x: 80, y: 50, lat: -25.82805, lng: 25.60815 },
+  { id: 'amphitheatre', name: 'A5 · Lecture Core', emoji: '🎭', x: 45, y: 45, lat: -25.82676, lng: 25.60990 },
+  { id: 'quad', name: 'A4 · Central Quad', emoji: '🌳', x: 55, y: 60, lat: -25.82434, lng: 25.60940 },
+  { id: 'cafeteria', name: 'Student Centre', emoji: '🍕', x: 35, y: 70, lat: -25.82695, lng: 25.60930 },
+  { id: 'res-halls', name: 'Block E · Res Halls', emoji: '🏠', x: 75, y: 75, lat: -25.82706, lng: 25.61191 },
+  { id: 'lab-block', name: 'A9 · Lab Block', emoji: '🔬', x: 15, y: 35, lat: -25.82540, lng: 25.61011 },
+  { id: 'admin', name: 'A1 · Admin Block', emoji: '🏢', x: 60, y: 35, lat: -25.82708, lng: 25.60864 },
+  { id: 'parking', name: 'Main Gate', emoji: '🚪', x: 90, y: 85, lat: -25.82895, lng: 25.61015 },
 ];
 
 const CAMPUS_ROUTE_EDGES = [
@@ -17043,7 +17369,7 @@ async function searchOpenStreetMapDestinations(queryRaw = '', limit = 4) {
 
   const task = (async () => {
     try {
-      const campusViewbox = '27.07,-26.66,27.12,-26.70';
+      const campusViewbox = '25.58,-25.80,25.64,-25.86';
       const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&limit=${Math.max(1, Math.min(8, limit))}&countrycodes=za&viewbox=${campusViewbox}&bounded=0&q=${encodeURIComponent(queryRaw)}`;
       const res = await fetch(url, { headers: { Accept: 'application/json' } });
       if (!res.ok) throw new Error(`search-${res.status}`);
@@ -17312,8 +17638,12 @@ async function mountCampusGeoJsonLayers(map) {
   const isFirstMount = !map.getSource('campus-geojson');
   if (isFirstMount) {
     const extent = getCampusExtent(geojson);
-    if (extent && !getUserCoords(state.profile)) {
-      map.fitBounds(extent.bounds, { padding: 20, maxZoom: 17.0, duration: 500 });
+    const curCenter = typeof map.getCenter === 'function' ? map.getCenter() : null;
+    const farFromMc = curCenter
+      ? distanceKmBetween({ lat: curCenter.lat, lng: curCenter.lng }, NWU_MAHIKENG_CENTER) > 2.5
+      : false;
+    if (extent && !_pendingMapRoute && !_pendingRadarPinnedPoint && farFromMc) {
+      map.fitBounds(extent.bounds, { padding: 20, maxZoom: 16.8, duration: 0 });
     }
     map.addSource('campus-geojson', { type: 'geojson', data: geojson });
 
@@ -17989,9 +18319,9 @@ function initLeafletMap(eventsByLoc) {
   clearActiveMapRoute({ clearPending: false });
   if (_leafletMap) { _leafletMap.remove(); _leafletMap = null; }
 
-  const myCoords = getUserCoords(state.profile) || { lat: -26.6840, lng: 27.0945 };
+  const myCoords = getRadarCenterCoords();
 
-  // NWU Potchefstroom campus center
+  // NWU Mahikeng campus center
   _leafletMap = L.map('leaflet-map', { zoomControl: false }).setView([myCoords.lat, myCoords.lng], 16);
   L.control.zoom({ position: 'topright' }).addTo(_leafletMap);
 
@@ -19500,6 +19830,7 @@ async function openGroupChat(groupId, collection = 'groups') {
     const gReply = $('#gchat-reply-indicator');
     if (gReply) gReply.style.display = 'none';
     const msgs = $('#gchat-msgs');
+    bindMessageLongPress(msgs, 'group', groupId, collection);
     const cachedGroupMsgs = _groupMessagesCache.get(cacheKey)?.messages || null;
     const paintFullGroupMessages = (messages = []) => {
       if (!msgs) return;
@@ -22934,7 +23265,7 @@ function renderDMListRows(convos = []) {
       ? `onclick="event.stopPropagation();showUserPreview('${otherUid}')" style="cursor:pointer" title="View profile preview"`
       : '';
     return `
-      <div class="convo-item ${unread ? 'unread' : ''}" onclick="openChat('${c.id}')" oncontextmenu="event.preventDefault();showConvoActions('${c.id}','${escJs(displayName)}','${otherUid}')">
+      <div class="convo-item ${unread ? 'unread' : ''}" data-convo-id="${esc(c.id)}" data-convo-name="${esc(displayName)}" data-convo-other="${esc(otherUid || '')}" onclick="openChat('${c.id}')" oncontextmenu="event.preventDefault();showConvoActions('${c.id}','${escJs(displayName)}','${otherUid}')">
         <div class="convo-avatar ${!theirAnon && otherUid ? 'avatar-preview-trigger' : ''}" ${avatarPreviewAttr}>${avatarHtml}${otherStatus === 'online' ? '<span class="online-indicator"></span>' : ''}</div>
         <div class="convo-info">
           <div class="convo-name">${esc(displayName)}</div>
@@ -22951,6 +23282,65 @@ function renderDMListRows(convos = []) {
     el.dataset.dmSig = html;
     el.innerHTML = html;
   }
+  bindConvoListLongPress(el);
+}
+
+function bindConvoListLongPress(listEl) {
+  if (!listEl || listEl._convoLpDelegated) return;
+  listEl._convoLpDelegated = true;
+  let timer = null;
+  let activeRow = null;
+  let didOpen = false;
+  let startX = 0;
+  let startY = 0;
+  const clear = () => {
+    clearTimeout(timer);
+    timer = null;
+    if (activeRow) {
+      activeRow.classList.remove('convo-long-pressing');
+      activeRow = null;
+    }
+  };
+  listEl.addEventListener('touchstart', e => {
+    const target = e.target;
+    if (!(target instanceof Element)) return;
+    if (target.closest('button, .convo-avatar')) return;
+    const row = target.closest('.convo-item[data-convo-id]');
+    if (!row) return;
+    const pt = e.touches?.[0];
+    if (!pt) return;
+    clear();
+    didOpen = false;
+    activeRow = row;
+    startX = pt.clientX;
+    startY = pt.clientY;
+    row.classList.add('convo-long-pressing');
+    timer = setTimeout(() => {
+      const r = activeRow;
+      timer = null;
+      activeRow = null;
+      if (!r || !listEl.contains(r)) return;
+      didOpen = true;
+      clearNativeTextSelection();
+      r.classList.remove('convo-long-pressing');
+      if (navigator.vibrate) { try { navigator.vibrate(18); } catch (_) { } }
+      showConvoActions(r.dataset.convoId || '', r.dataset.convoName || 'Chat', r.dataset.convoOther || '');
+    }, 380);
+  }, { passive: true });
+  listEl.addEventListener('touchmove', e => {
+    if (!timer) return;
+    const pt = e.touches?.[0];
+    if (pt && Math.hypot(pt.clientX - startX, pt.clientY - startY) > 10) clear();
+  }, { passive: true });
+  listEl.addEventListener('touchend', clear, { passive: true });
+  listEl.addEventListener('touchcancel', clear, { passive: true });
+  listEl.addEventListener('selectstart', e => { e.preventDefault(); });
+  listEl.addEventListener('click', e => {
+    if (!didOpen) return;
+    e.preventDefault();
+    e.stopPropagation();
+    didOpen = false;
+  }, true);
 }
 
 function loadDMList() {
@@ -23508,6 +23898,9 @@ async function openChat(convoId) {
   _activeGroupChat = { id: '', collection: '' };
   const msgs = $('#chat-msgs');
   const uid = state.user.uid;
+  // Instantly clear unread badges locally (Chats tab, nav badge & convo row) and bind delegated long-press immediately
+  markLocalConvoReadOptimistically(convoId);
+  bindMessageLongPress(msgs, 'dm', convoId);
   const cachedChat = _dmChatViewCache.get(convoId);
   const cachedPrefetch = _dmMessagesCache.get(convoId);
   let convo = _dmConvoDocCache.get(convoId) ? { ..._dmConvoDocCache.get(convoId) } : null;
@@ -23719,6 +24112,7 @@ async function openChat(convoId) {
         // Mark incoming as read and atomically reset conversation unread count
         const incoming = messages.filter(m => m.senderId !== uid && m.status !== 'read');
         if (incoming.length) {
+          markLocalConvoReadOptimistically(convoId);
           const batch = db.batch();
           incoming.forEach(m => {
             batch.update(db.collection('conversations').doc(convoId).collection('messages').doc(m.id), { status: 'read' });
@@ -23814,9 +24208,29 @@ async function openChat(convoId) {
         msgs.insertAdjacentHTML('beforeend', renderSingleDmMessageHtml(optimisticMsg, {
           uid, convoId, name, photo, isLast: true, dateState
         }));
+        bindMessageLongPress(msgs, 'dm', convoId);
         scrollToLatest(msgs);
         _dmChatViewCache.set(convoId, { html: msgs.innerHTML, scrollTop: 0, atBottom: true });
       }
+      // Optimistically update the Chats list preview & timestamp so leaving chat reflects the sent message in 0ms
+      try {
+        const previewTxt = voiceBlob ? '🎤 Voice' : (chatFile ? ((chatFile.type || '').startsWith('video/') ? '📹 Video' : (safeText || '📷 Photo')) : safeText);
+        const nowTs = { seconds: Math.floor(Date.now() / 1000) };
+        const cachedDoc = _dmConvoDocCache.get(convoId);
+        if (cachedDoc) {
+          cachedDoc.lastMessage = previewTxt;
+          cachedDoc.updatedAt = nowTs;
+          cachedDoc.unread = { ...(cachedDoc.unread || {}), [uid]: 0 };
+          _dmConvoDocCache.set(convoId, cachedDoc);
+        }
+        if (Array.isArray(_dmConvosListCache) && _dmConvosListCache.length) {
+          const updatedList = _dmConvosListCache
+            .map(c => c?.id === convoId ? { ...c, lastMessage: previewTxt, updatedAt: nowTs, unread: { ...(c.unread || {}), [uid]: 0 } } : c)
+            .sort((a, b) => (b.updatedAt?.seconds || 0) - (a.updatedAt?.seconds || 0));
+          saveDMListCache(updatedList);
+          if (document.getElementById('convo-list')) renderDMListRows(updatedList);
+        }
+      } catch (_) { }
 
       try {
         let imageURL = null;
@@ -25959,17 +26373,20 @@ async function startVoiceRecord(ctx = '') {
   _voiceContext = ctx;
   const stream = await ensureMicrophoneStream();
   if (!stream) return;
-  const preferredMimes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus', 'audio/ogg'];
+  const onIos = isIosWebBrowser() || (window.Capacitor?.getPlatform?.() === 'ios');
+  const preferredMimes = onIos
+    ? ['audio/mp4;codecs=mp4a.40.2', 'audio/mp4', 'audio/aac', 'audio/webm;codecs=opus', 'audio/webm']
+    : ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4;codecs=mp4a.40.2', 'audio/mp4', 'audio/ogg;codecs=opus', 'audio/ogg'];
   const chosenMime = (typeof MediaRecorder !== 'undefined' && typeof MediaRecorder.isTypeSupported === 'function')
     ? (preferredMimes.find(m => MediaRecorder.isTypeSupported(m)) || '')
     : '';
   try {
     _voiceRecorder = chosenMime ? new MediaRecorder(stream, { mimeType: chosenMime }) : new MediaRecorder(stream);
-    _voiceMimeType = (_voiceRecorder.mimeType || chosenMime || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+    _voiceMimeType = (_voiceRecorder.mimeType || chosenMime || (onIos ? 'audio/mp4' : 'audio/webm')).split(';')[0].trim() || (onIos ? 'audio/mp4' : 'audio/webm');
   } catch (_) {
     try {
       _voiceRecorder = new MediaRecorder(stream);
-      _voiceMimeType = (_voiceRecorder.mimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+      _voiceMimeType = (_voiceRecorder.mimeType || (onIos ? 'audio/mp4' : 'audio/webm')).split(';')[0].trim() || (onIos ? 'audio/mp4' : 'audio/webm');
     } catch (err) {
       stream.getTracks().forEach(track => track.stop());
       toast('Voice notes are not supported on this device');
@@ -25978,7 +26395,8 @@ async function startVoiceRecord(ctx = '') {
   }
   _voiceChunks = [];
   _voiceRecorder.ondataavailable = e => { if (e.data && e.data.size > 0) _voiceChunks.push(e.data); };
-  _voiceRecorder.start();
+  // Use 250ms timeslice so iOS Safari/WKWebView MediaRecorder reliably flushes audio chunks before stop()
+  try { _voiceRecorder.start(250); } catch (_) { _voiceRecorder.start(); }
   _voiceStartTime = Date.now();
   const timerId = ctx ? 'gchat-voice-timer' : 'voice-timer';
   const recId = ctx ? 'gchat-voice-recorder' : 'voice-recorder';
@@ -27630,7 +28048,7 @@ function openIosInstallGuideModal() {
           <div class="pwa-step-num">3</div>
           <div class="pwa-step-copy">
             <strong>Tap "Add" — you're done!</strong>
-            <span>Unibo appears on your Home Screen and launches full-screen like a native iOS app.</span>
+            <span>Unibo launches full-screen on your Home Screen like a native iOS app — with live notifications enabled on iOS 16.4+.</span>
           </div>
         </div>
       </div>
@@ -27639,6 +28057,72 @@ function openIosInstallGuideModal() {
   `);
 }
 window.openIosInstallGuideModal = openIosInstallGuideModal;
+
+function dismissIosNotifBanner() {
+  try { localStorage.setItem('unibo_ios_notif_banner_dismissed_at', String(Date.now())); } catch (_) { }
+  document.getElementById('ios-notif-banner')?.remove();
+}
+window.dismissIosNotifBanner = dismissIosNotifBanner;
+
+async function enableWebNotificationsFromGesture() {
+  if (typeof Notification === 'undefined') {
+    if (isIosWebBrowser() && !isPwaStandaloneMode()) {
+      openIosInstallGuideModal();
+      toast('Add Unibo to your iPhone Home Screen first to enable iOS notifications.');
+    } else {
+      toast('Notifications are not supported in this browser.');
+    }
+    return;
+  }
+  try {
+    const perm = await Notification.requestPermission();
+    document.getElementById('ios-notif-banner')?.remove();
+    if (perm === 'granted') {
+      toast('Notifications enabled! 🔔');
+      await scheduleLocalNotification({
+        id: Date.now(),
+        title: 'Unibo notifications active',
+        body: 'You will now receive instant chat & campus alerts.',
+        extra: {}
+      });
+    } else if (perm === 'denied') {
+      toast('Notifications blocked — enable in Settings → Notifications → Unibo');
+    }
+  } catch (_) {
+    toast('Could not enable notifications right now.');
+  }
+}
+window.enableWebNotificationsFromGesture = enableWebNotificationsFromGesture;
+
+function maybeRenderIosNotificationBanner() {
+  if (isNativeApp()) return;
+  if (typeof Notification === 'undefined' || Notification.permission !== 'default') return;
+  // On iOS, Web Notifications require the Home Screen standalone PWA (iOS 16.4+)
+  if (isIosWebBrowser() && !isPwaStandaloneMode()) return;
+  if (document.getElementById('ios-notif-banner')) return;
+  try {
+    const dismissedAt = Number(localStorage.getItem('unibo_ios_notif_banner_dismissed_at') || 0);
+    if (dismissedAt && (Date.now() - dismissedAt) < 5 * 24 * 60 * 60 * 1000) return;
+  } catch (_) { }
+  const hdr = document.getElementById('hdr');
+  const anchor = document.getElementById('pwa-install-banner') || document.getElementById('unverified-preview-banner') || hdr;
+  if (!anchor) return;
+  const bar = document.createElement('div');
+  bar.id = 'ios-notif-banner';
+  bar.className = 'ios-notif-banner';
+  bar.innerHTML = `
+    <div class="ios-notif-banner-copy">
+      <strong>🔔 Turn on Unibo notifications</strong>
+      <span>Get instant message, comment &amp; timetable alerts</span>
+    </div>
+    <div class="ios-notif-banner-actions">
+      <button type="button" class="btn-primary btn-xs" onclick="enableWebNotificationsFromGesture()">Enable</button>
+      <button type="button" class="icon-btn" onclick="dismissIosNotifBanner()" aria-label="Dismiss">&times;</button>
+    </div>
+  `;
+  anchor.insertAdjacentElement('afterend', bar);
+}
+window.maybeRenderIosNotificationBanner = maybeRenderIosNotificationBanner;
 
 function maybeRenderPwaInstallBanner() {
   if (isNativeApp() || isPwaStandaloneMode()) return;
@@ -27663,7 +28147,7 @@ function maybeRenderPwaInstallBanner() {
       <img src="unino-icon.png" alt="Unibo" class="pwa-install-icon">
       <div>
         <strong>${onIos ? 'Install Unibo on iPhone' : 'Install Unibo App'}</strong>
-        <span>${onIos ? 'Full-screen campus app on your Home Screen' : 'Faster launch & full-screen campus access'}</span>
+        <span>${onIos ? 'Full-screen app + push alerts on your Home Screen' : 'Faster launch & full-screen campus access'}</span>
       </div>
     </div>
     <div class="pwa-install-actions">
@@ -27678,7 +28162,25 @@ function initPwaExperience() {
   if (isNativeApp()) return;
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('sw.js').catch(() => { });
+    navigator.serviceWorker.addEventListener('message', event => {
+      if (event.data?.type === 'UNIBO_NOTIFICATION_OPEN') {
+        handleNativeNotificationOpen(event.data.extra || {}, 'tap');
+      }
+    });
   }
+  try {
+    const sp = new URLSearchParams(window.location.search || '');
+    const notifPayload = sp.get('notif_payload');
+    if (notifPayload) {
+      const parsed = JSON.parse(notifPayload);
+      if (parsed && typeof parsed === 'object') {
+        _pendingNativeNotificationOpen = { extra: parsed, actionId: 'tap' };
+      }
+      sp.delete('notif_payload');
+      const cleanUrl = window.location.pathname + (sp.toString() ? `?${sp.toString()}` : '') + window.location.hash;
+      history.replaceState(history.state, '', cleanUrl);
+    }
+  } catch (_) { }
   window.addEventListener('beforeinstallprompt', e => {
     e.preventDefault();
     _deferredPwaPrompt = e;
