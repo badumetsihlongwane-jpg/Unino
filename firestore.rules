@@ -32,7 +32,6 @@ service cloud.firestore {
         && !('isAdmin' in request.resource.data);
       allow update: if (
         isUser(userId) &&
-        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['manualVerified', 'isVerified', 'isAdmin'])
         !request.resource.data.diff(resource.data).affectedKeys().hasAny(['manualVerified', 'isVerified', 'isAdmin', 'suspended'])
       ) || isAdmin();
       allow delete: if isUser(userId) || isAdmin();
