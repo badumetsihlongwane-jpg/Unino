@@ -2535,12 +2535,13 @@ function formatConversationLastMessage(raw = '', convo = {}, viewerUid = '', oth
 }
 
 function getResolvedUserIdentity(userId = '', fallbackName = 'User', fallbackPhoto = null) {
-  const cached = _userContextCache[userId] || {};
+  const scProf = isLaunchShowcaseActive() ? getShowcaseProfileById(userId) : null;
+  const cached = _userContextCache[userId] || scProf || {};
   const contactAlias = getContactNickname(userId);
   const hasCachedPhoto = Object.prototype.hasOwnProperty.call(cached, 'photoURL');
-  const rawPhoto = hasCachedPhoto ? (cached.photoURL || null) : (fallbackPhoto || null);
+  const rawPhoto = hasCachedPhoto ? (cached.photoURL || null) : (scProf?.photoURL || fallbackPhoto || null);
   return {
-    name: contactAlias || cached.displayName || cached.firstName || fallbackName || 'User',
+    name: contactAlias || cached.displayName || cached.firstName || scProf?.displayName || fallbackName || 'User',
     photo: rawPhoto ? resolvePublicPhotoUrl(rawPhoto) : null,
     data: cached,
     alias: contactAlias
@@ -2596,7 +2597,8 @@ function userSearchScore(user = {}, query = '') {
   const uniParts = normalizeSearchParts(user.university || '');
   const addressParts = normalizeSearchParts(user.address || '');
   const moduleParts = normalizeSearchParts((user.modules || []).join(' '));
-  const haystack = [...nameParts, ...majorParts, ...uniParts, ...addressParts, ...moduleParts];
+  const interestParts = normalizeSearchParts((user.interests || []).join(' '));
+  const haystack = [...nameParts, ...majorParts, ...uniParts, ...addressParts, ...moduleParts, ...interestParts];
   let score = 0;
   let matched = 0;
   const nameJoined = nameParts.join(' ');
@@ -2608,6 +2610,7 @@ function userSearchScore(user = {}, query = '') {
     if (nameParts.some(token => token === part)) partScore = Math.max(partScore, 28);
     if (nameParts.some(token => token.startsWith(part))) partScore = Math.max(partScore, 22);
     if (moduleParts.some(token => token === part)) partScore = Math.max(partScore, 18);
+    if (interestParts.some(token => token === part)) partScore = Math.max(partScore, 17);
     if (majorParts.some(token => token === part) || uniParts.some(token => token === part)) partScore = Math.max(partScore, 16);
     if (addressParts.some(token => token === part)) partScore = Math.max(partScore, 12);
     if (haystack.some(token => token.includes(part))) partScore = Math.max(partScore, 8);
@@ -2846,6 +2849,10 @@ async function reactToPost(postId, emoji, source = 'feed') {
     syncLocalPostReactionState(postId, optimistic.reactions, optimistic.likes);
     refreshPostCardsUI(postId);
     if (source === 'reel') refreshReelReactionUI(postId);
+    if (window.UNIBO_LAUNCH_SHOWCASE?.isShowcaseId?.(postId)) {
+      window.UNIBO_LAUNCH_SHOWCASE.patchPost(postId, { reactions: optimistic.reactions, likes: optimistic.likes });
+      return;
+    }
   }
   try {
     const result = await updateDocReaction(db.collection('posts').doc(postId), emoji, { includeLikes: true });
@@ -3097,21 +3104,167 @@ function openMessageReactionsModal(scope, primaryId, messageId, collection = '')
 }
 window.openMessageReactionsModal = openMessageReactionsModal;
 
+const MESSAGE_EDIT_WINDOW_MS = 60 * 60 * 1000; // 1 hour
+
+function getMessageEditState(message, uid = state.user?.uid) {
+  if (!message || !uid || message.senderId !== uid) return { allowed: false, reason: 'not-owner', remainingMin: 0 };
+  if (message.deleted || message.type === 'deleted') return { allowed: false, reason: 'deleted', remainingMin: 0 };
+  if (message.locationPin || message.poll || ['share_post', 'story_like', 'message_reaction'].includes(message.type || '')) {
+    return { allowed: false, reason: 'non-text', remainingMin: 0 };
+  }
+  const hasEditableText = typeof message.text === 'string' && message.text.trim().length > 0 && !message.text.startsWith('shared post::');
+  if (!hasEditableText) return { allowed: false, reason: 'empty', remainingMin: 0 };
+  const sentDate = toDateObj(message.createdAt || message.timestamp);
+  const ageMs = sentDate ? Math.max(0, Date.now() - sentDate.getTime()) : 0;
+  if (ageMs > MESSAGE_EDIT_WINDOW_MS) {
+    return { allowed: false, reason: 'expired', remainingMin: 0 };
+  }
+  const remainingMin = Math.max(1, Math.ceil((MESSAGE_EDIT_WINDOW_MS - ageMs) / 60000));
+  return { allowed: true, reason: 'ok', remainingMin };
+}
+
+function openEditMessageModal(scope, primaryId, messageId, collection = '') {
+  const lookup = scope === 'group' ? _gMsgLookup : _dmMsgLookup;
+  const message = lookup.get(messageId);
+  const editCheck = getMessageEditState(message);
+  if (!editCheck.allowed) {
+    toast(editCheck.reason === 'expired' ? 'Messages can only be edited within 1 hour of sending' : 'This message cannot be edited');
+    return;
+  }
+  openModal(`
+    <div class="modal-header">
+      <div>
+        <h2>Edit Message</h2>
+        <div style="font-size:11.5px;color:var(--text-secondary);margin-top:2px">${editCheck.remainingMin} min left in edit window</div>
+      </div>
+      <button class="icon-btn" onclick="closeModal()" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body" style="padding:16px 20px 22px;display:grid;gap:12px">
+      <textarea id="edit-msg-textarea" rows="3" maxlength="2000" style="width:100%;border-radius:14px;border:1px solid var(--border);background:var(--bg-secondary);color:var(--text-primary);padding:12px 14px;font-size:14px;line-height:1.45;resize:vertical">${esc(message.text || '')}</textarea>
+      <div style="display:flex;gap:8px;justify-content:flex-end">
+        <button type="button" class="btn-secondary btn-sm" onclick="closeModal()">Cancel</button>
+        <button type="button" class="btn-primary btn-sm" id="edit-msg-save-btn">Save Edit</button>
+      </div>
+    </div>
+  `);
+  const ta = $('#edit-msg-textarea');
+  if (ta) {
+    ta.focus();
+    ta.setSelectionRange(ta.value.length, ta.value.length);
+  }
+  const saveBtn = $('#edit-msg-save-btn');
+  if (saveBtn) {
+    saveBtn.onclick = async () => {
+      const latestCheck = getMessageEditState(lookup.get(messageId) || message);
+      if (!latestCheck.allowed) {
+        closeModal();
+        toast('Edit window expired (1 hour limit)');
+        return;
+      }
+      const nextRaw = (ta?.value || '').trim();
+      if (!nextRaw) return toast('Message cannot be empty');
+      if (nextRaw === String(message.text || '').trim()) {
+        closeModal();
+        return;
+      }
+      const moderation = applySoftKeywordFilterText(nextRaw);
+      const safeText = moderation.text;
+      saveBtn.disabled = true;
+      saveBtn.textContent = 'Saving…';
+      try {
+        const ref = getMessageDocRef(scope, primaryId, messageId, collection);
+        await ref.update({
+          text: safeText,
+          isEdited: true,
+          editedAt: FieldVal.serverTimestamp()
+        });
+        const updated = { ...message, text: safeText, isEdited: true };
+        lookup.set(messageId, updated);
+        const row = document.getElementById(`msg-${messageId}`);
+        if (row) {
+          const textBody = row.querySelector('.msg-text-body');
+          if (textBody) textBody.textContent = safeText;
+          const timeEl = row.querySelector('.msg-time');
+          if (timeEl && !timeEl.querySelector('.msg-edited-tag')) {
+            timeEl.insertAdjacentHTML('afterbegin', '<span class="msg-edited-tag">edited · </span>');
+          }
+        }
+        if (scope === 'dm') {
+          const cached = _dmMessagesCache.get(primaryId);
+          if (cached?.messages) {
+            cached.messages = cached.messages.map(x => x.id === messageId ? { ...x, text: safeText, isEdited: true } : x);
+          }
+        } else {
+          const cKey = `${collection || 'groups'}:${primaryId}`;
+          const cached = _groupMessagesCache.get(cKey);
+          if (cached?.messages) {
+            cached.messages = cached.messages.map(x => x.id === messageId ? { ...x, text: safeText, isEdited: true } : x);
+          }
+        }
+        syncThreadLastMessage(scope, primaryId, collection).catch(() => { });
+        closeModal();
+        toast('Message updated');
+      } catch (e) {
+        console.error(e);
+        saveBtn.disabled = false;
+        saveBtn.textContent = 'Save Edit';
+        toast('Could not edit message');
+      }
+    };
+  }
+}
+window.openEditMessageModal = openEditMessageModal;
+
+function copyChatMessageText(scope, messageId) {
+  const lookup = scope === 'group' ? _gMsgLookup : _dmMsgLookup;
+  const text = String(lookup.get(messageId)?.text || '').trim();
+  closeModal();
+  if (!text) return;
+  navigator.clipboard?.writeText(text)
+    .then(() => toast('Copied to clipboard'))
+    .catch(() => toast('Could not copy'));
+}
+window.copyChatMessageText = copyChatMessageText;
+
 function openMessageActionSheet(scope, primaryId, messageId, collection = '') {
   const lookup = scope === 'group' ? _gMsgLookup : _dmMsgLookup;
   const message = lookup.get(messageId);
   if (!message) return;
   const current = getUserReaction(message.reactions);
   const isMine = message.senderId === state.user?.uid;
+  const editState = getMessageEditState(message);
+  const hasCopyText = !message.deleted && typeof message.text === 'string' && message.text.trim().length > 0 && !message.text.startsWith('shared post::');
   openModal(`
-    <div class="modal-header"><h2>Message</h2><button class="icon-btn" onclick="closeModal()">&times;</button></div>
-    <div class="modal-body" style="padding:16px">
+    <div class="modal-header"><h2>Message Options</h2><button class="icon-btn" onclick="closeModal()" aria-label="Close">&times;</button></div>
+    <div class="modal-body action-sheet-body">
       <div class="reaction-picker-row">
         ${REACTION_OPTIONS.map(emoji => `<button class="reaction-option ${current === emoji ? 'active' : ''}" onclick="reactToMessage('${scope}','${primaryId}','${messageId}','${emoji}','${collection}')">${emoji}</button>`).join('')}
       </div>
-      <button class="btn-outline btn-full" style="margin-top:12px;font-weight:600" onclick="closeModal();${scope === 'group' ? `setGroupReply('${messageId}')` : `setDmReply('${messageId}')`}">↩ Reply to Message</button>
-      ${isMine ? `<button class="btn-primary btn-full" style="margin-top:8px;background:var(--red);border:none" onclick="deleteMessage('${scope}','${primaryId}','${messageId}','${collection}')">Delete Message</button>` : ''}
-      <button class="btn-secondary btn-full" style="margin-top:8px" onclick="closeModal()">Cancel</button>
+      <div class="sheet-action-list">
+        <button type="button" class="sheet-action-row" onclick="closeModal();${scope === 'group' ? `setGroupReply('${messageId}')` : `setDmReply('${messageId}')`}">
+          <span class="sheet-action-icon is-indigo">${uiIcon('reply', 16)}</span>
+          <span class="sheet-action-copy"><strong>Reply</strong><small>Quote this message in chat</small></span>
+        </button>
+        ${editState.allowed ? `
+        <button type="button" class="sheet-action-row" onclick="openEditMessageModal('${scope}','${primaryId}','${messageId}','${collection}')">
+          <span class="sheet-action-icon is-sky">${uiIcon('edit', 16)}</span>
+          <span class="sheet-action-copy"><strong>Edit message</strong><small>${editState.remainingMin}m left to edit</small></span>
+        </button>` : (isMine && editState.reason === 'expired' ? `
+        <div class="sheet-action-row is-disabled">
+          <span class="sheet-action-icon">${uiIcon('clock', 16)}</span>
+          <span class="sheet-action-copy"><strong>Edit unavailable</strong><small>Messages can only be edited within 1 hour</small></span>
+        </div>` : '')}
+        ${hasCopyText ? `
+        <button type="button" class="sheet-action-row" onclick="copyChatMessageText('${scope}','${messageId}')">
+          <span class="sheet-action-icon">${uiIcon('copy', 16)}</span>
+          <span class="sheet-action-copy"><strong>Copy text</strong><small>Copy message to clipboard</small></span>
+        </button>` : ''}
+        ${isMine ? `
+        <button type="button" class="sheet-action-row is-danger" onclick="deleteMessage('${scope}','${primaryId}','${messageId}','${collection}')">
+          <span class="sheet-action-icon is-danger">${uiIcon('trash', 16)}</span>
+          <span class="sheet-action-copy"><strong>Delete message</strong><small>Remove for everyone in this chat</small></span>
+        </button>` : ''}
+      </div>
     </div>
   `);
 }
@@ -7548,6 +7701,8 @@ function enterApp(options = {}) {
   try { renderUnverifiedPreviewBanner(); } catch (_) { }
   try { updateOfflineStatusBanner(); } catch (_) { }
   try { maybeRenderPwaInstallBanner(); } catch (_) { }
+  seedShowcaseVerifiedUids();
+  syncLaunchShowcaseConfigFromCloud().catch(() => { });
   initNativeShell().catch(() => { });
   if (!_inAppBackInit) {
     // Fence: replace current history with app state, then push initial state
@@ -7632,20 +7787,122 @@ function listenForVerifiedUsers() {
 }
 
 let _usersCache = { data: [], expiresAt: 0 };
+// ─── Admin-Toggleable South African 2027 Launch Showcase Controller ──────────
+let _launchShowcaseCloudSynced = false;
+
+function isLaunchShowcaseActive() {
+  return !!(window.UNIBO_LAUNCH_SHOWCASE && window.UNIBO_LAUNCH_SHOWCASE.isEnabled());
+}
+
+function getShowcaseProfiles() {
+  return isLaunchShowcaseActive() ? (window.UNIBO_LAUNCH_SHOWCASE.profiles || []) : [];
+}
+
+function getShowcaseProfileById(uid = '') {
+  if (!uid || !isLaunchShowcaseActive()) return null;
+  return window.UNIBO_LAUNCH_SHOWCASE.getProfile(uid) || null;
+}
+
+function seedShowcaseVerifiedUids() {
+  if (!isLaunchShowcaseActive()) return;
+  getShowcaseProfiles().forEach(p => {
+    if (p?.id) {
+      VERIFIED_UIDS.add(p.id);
+      if (!_userContextCache[p.id]) _userContextCache[p.id] = { ...p };
+    }
+  });
+}
+
+async function syncLaunchShowcaseConfigFromCloud(force = false) {
+  seedShowcaseVerifiedUids();
+  if (_launchShowcaseCloudSynced && !force) return isLaunchShowcaseActive();
+  if (!navigator.onLine || window.UNIBO_OFFLINE_SDK_FALLBACK || typeof db === 'undefined' || !db?.collection) {
+    return isLaunchShowcaseActive();
+  }
+  try {
+    const doc = await db.collection('stats').doc('campus360_config').get();
+    if (doc.exists) {
+      const data = doc.data() || {};
+      if (typeof data.launchShowcaseEnabled === 'boolean') {
+        const prev = isLaunchShowcaseActive();
+        window.UNIBO_LAUNCH_SHOWCASE?.setLocalEnabled(data.launchShowcaseEnabled);
+        _launchShowcaseCloudSynced = true;
+        if (data.launchShowcaseEnabled) seedShowcaseVerifiedUids();
+        if (prev !== data.launchShowcaseEnabled) {
+          _usersCache = { data: [], expiresAt: 0 };
+          allExploreUsers = [];
+          _exploreUsersLastFetchedAt = 0;
+          _cachedListingsData = [];
+          allCampusEvents = [];
+          if (state.page === 'feed' && typeof triggerFeedInstantRefresh === 'function') {
+            triggerFeedInstantRefresh();
+          }
+        }
+      } else {
+        _launchShowcaseCloudSynced = true;
+      }
+    }
+  } catch (_) { }
+  return isLaunchShowcaseActive();
+}
+
+async function adminToggleLaunchShowcase(nextEnabled) {
+  if (!_isAdmin) return toast('Admin only');
+  const next = !!nextEnabled;
+  window.UNIBO_LAUNCH_SHOWCASE?.setLocalEnabled(next);
+  if (next) seedShowcaseVerifiedUids();
+  // Clear caches so change takes effect immediately across every tab
+  _usersCache = { data: [], expiresAt: 0 };
+  allExploreUsers = [];
+  _exploreUsersLastFetchedAt = 0;
+  _cachedListingsData = [];
+  allCampusEvents = [];
+  _postCommentsCache.clear();
+  try {
+    await db.collection('stats').doc('campus360_config').set({
+      launchShowcaseEnabled: next,
+      launchShowcaseUpdatedBy: state.user?.email || 'admin',
+      launchShowcaseUpdatedAt: FieldVal.serverTimestamp()
+    }, { merge: true });
+    toast(next ? 'Launch Showcase ON for all students' : 'Launch Showcase OFF — live data only');
+  } catch (e) {
+    console.warn('Could not persist launchShowcaseEnabled:', e);
+    toast(next ? 'Launch Showcase ON (local)' : 'Launch Showcase OFF (local)');
+  }
+  renderActiveAdminTab();
+  if (state.page === 'feed') {
+    _feedAllowImmediateApply = true;
+    renderFeed();
+  } else if (state.page === 'explore') {
+    renderExplore();
+  } else if (state.page === 'market') {
+    renderMarket();
+  } else if (state.page === 'chat' && (state.lastMsgTab || '') === 'groups') {
+    loadGroups();
+  }
+}
+window.adminToggleLaunchShowcase = adminToggleLaunchShowcase;
+
 let _usersCachePromise = null;
 
 async function getUsersCache(options = {}) {
   const force = !!options.force;
   const now = Date.now();
-  if (!force && now < _usersCache.expiresAt && _usersCache.data.length) return _usersCache.data;
+  const mergeShowcaseUsers = (list = []) => {
+    if (!isLaunchShowcaseActive()) return list;
+    const seen = new Set(list.map(u => u.id));
+    const extras = getShowcaseProfiles().filter(p => !seen.has(p.id));
+    return [...list, ...extras];
+  };
+  if (!force && now < _usersCache.expiresAt && _usersCache.data.length) return mergeShowcaseUsers(_usersCache.data);
   if (_usersCachePromise) return _usersCachePromise;
   _usersCachePromise = db.collection('users').get()
     .then(snap => {
       const users = snap.docs.map(d => ({ id: d.id, ...d.data() }));
       _usersCache = { data: users, expiresAt: Date.now() + 3 * 60 * 1000 };
-      return users;
+      return mergeShowcaseUsers(users);
     })
-    .catch(() => _usersCache.data || [])
+    .catch(() => mergeShowcaseUsers(_usersCache.data || []))
     .finally(() => { _usersCachePromise = null; });
   return _usersCachePromise;
 }
@@ -7760,7 +8017,15 @@ function uiIcon(name, size = 15) {
     door: '<path d="M18 20V6a2 2 0 0 0-2-2H8a2 2 0 0 0-2 2v14"/><path d="M2 20h20"/><path d="M14 12v.01"/>',
     grad: '<path d="M22 10v6M2 10l10-5 10 5-10 5z"/><path d="M6 12v5c3 3 9 3 12 0v-5"/>',
     bell: '<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>',
-    arrowRight: '<line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/>'
+    arrowRight: '<line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/>',
+    archive: '<polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="10" y1="12" x2="14" y2="12"/>',
+    trash: '<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>',
+    ban: '<circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/>',
+    user: '<path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>',
+    reply: '<polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/>',
+    copy: '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+    plus: '<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>',
+    tag: '<path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/>'
   };
   return `<svg class="ui-ic" width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true">${paths[name] || paths.sparkle}</svg>`;
 }
@@ -8363,6 +8628,11 @@ async function triggerFeedInstantRefresh(btn) {
   try {
     const snap = await db.collection('posts').orderBy('createdAt', 'desc').limit(80).get();
     let freshDocs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    if (isLaunchShowcaseActive() && window.UNIBO_LAUNCH_SHOWCASE) {
+      const seen = new Set(freshDocs.map(p => p.id));
+      const scPosts = window.UNIBO_LAUNCH_SHOWCASE.getPosts().filter(p => !seen.has(p.id));
+      freshDocs = [...freshDocs, ...scPosts];
+    }
     if (!freshDocs.length && isNwuDemoActive()) {
       freshDocs = getDemoFallbackPosts();
     }
@@ -9459,6 +9729,11 @@ function renderFeed() {
       const myFriends = state.profile.friends || [];
       const uid = state.user.uid;
       let allPosts = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+      if (isLaunchShowcaseActive() && window.UNIBO_LAUNCH_SHOWCASE) {
+        const seenIds = new Set(allPosts.map(p => p.id));
+        const scPosts = window.UNIBO_LAUNCH_SHOWCASE.getPosts().filter(p => !seenIds.has(p.id));
+        allPosts = [...allPosts, ...scPosts];
+      }
       if (!allPosts.length && isNwuDemoActive()) {
         allPosts = getDemoFallbackPosts();
       }
@@ -9828,6 +10103,12 @@ function renderStoriesRowFromSnap(snap) {
     if (!byUser[s.authorId]) byUser[s.authorId] = [];
     byUser[s.authorId].push(s);
   });
+  if (isLaunchShowcaseActive() && window.UNIBO_LAUNCH_SHOWCASE) {
+    (window.UNIBO_LAUNCH_SHOWCASE.getStories() || []).forEach(s => {
+      if (!byUser[s.authorId]) byUser[s.authorId] = [];
+      if (!byUser[s.authorId].some(x => x.id === s.id)) byUser[s.authorId].push(s);
+    });
+  }
 
   const uid = state.user.uid;
   const ordered = [];
@@ -10048,6 +10329,12 @@ async function viewStory(userId, focusStoryId = '') {
       if (!byUser[s.authorId]) byUser[s.authorId] = [];
       byUser[s.authorId].push(s);
     });
+    if (isLaunchShowcaseActive() && window.UNIBO_LAUNCH_SHOWCASE) {
+      (window.UNIBO_LAUNCH_SHOWCASE.getStories() || []).forEach(s => {
+        if (!byUser[s.authorId]) byUser[s.authorId] = [];
+        if (!byUser[s.authorId].some(x => x.id === s.id)) byUser[s.authorId].push(s);
+      });
+    }
 
     // Sort each author's stories in chronological order (oldest -> newest)
     Object.keys(byUser).forEach(uid => {
@@ -12367,6 +12654,14 @@ async function openComments(postId, options = {}) {
   const cached = _postCommentsCache.get(postId) || null;
   const knownPost = cached?.postData || (state.posts || []).find(p => p.id === postId) || null;
 
+  // Showcase posts serve rich coherent South African comments instantaneously in 0ms!
+  if (window.UNIBO_LAUNCH_SHOWCASE?.isShowcaseId?.(postId)) {
+    const scComments = window.UNIBO_LAUNCH_SHOWCASE.getCommentsForPost(postId);
+    setPostCommentsCache(postId, knownPost, scComments);
+    renderCommentsUI(knownPost, scComments, { updateListOnly: false });
+    return;
+  }
+
   // Instant 0ms open from cache — zero spinner when reopening comments!
   if (cached) {
     renderCommentsUI(knownPost, cached.comments, { updateListOnly: false });
@@ -12589,7 +12884,15 @@ async function postComment(postId) {
       replyTo: replyTo || null,
       createdAt: FieldVal.serverTimestamp()
     };
-    await commentRef.set(commentDoc);
+    const isShowcasePost = !!window.UNIBO_LAUNCH_SHOWCASE?.isShowcaseId?.(postId);
+    if (isShowcasePost) {
+      const scObj = { ...commentDoc, id: realCommentId, createdAt: { seconds: Math.floor(Date.now() / 1000) } };
+      window.UNIBO_LAUNCH_SHOWCASE.addInSessionComment(postId, scObj);
+      const nextCount = Number(postData?.commentsCount || 0) + 1;
+      window.UNIBO_LAUNCH_SHOWCASE.patchPost(postId, { commentsCount: nextCount });
+    } else {
+      await commentRef.set(commentDoc);
+    }
     // Keep session comments cache updated so reopening this post's comments is instant & fresh!
     const existingCache = _postCommentsCache.get(postId);
     const cachedObj = { ...commentDoc, id: realCommentId, createdAt: { seconds: Math.floor(Date.now() / 1000) } };
@@ -12599,14 +12902,16 @@ async function postComment(postId) {
     } else {
       setPostCommentsCache(postId, postData, [cachedObj]);
     }
-    shadowSyncComment(postId, realCommentId, {
-      authorId: state.user.uid,
-      authorName: displayName,
-      text: text || '',
-      createdAt: new Date().toISOString()
-    });
-    db.collection('posts').doc(postId).update({ commentsCount: FieldVal.increment(1) }).catch(() => { });
-    if (postData) addNotification(postData.authorId, 'comment', 'commented on your post', { postId }, { anonymous: commentAnon });
+    if (!isShowcasePost) {
+      shadowSyncComment(postId, realCommentId, {
+        authorId: state.user.uid,
+        authorName: displayName,
+        text: text || '',
+        createdAt: new Date().toISOString()
+      });
+      db.collection('posts').doc(postId).update({ commentsCount: FieldVal.increment(1) }).catch(() => { });
+      if (postData) addNotification(postData.authorId, 'comment', 'commented on your post', { postId }, { anonymous: commentAnon });
+    }
     state.posts = (state.posts || []).map(p => p.id === postId ? { ...p, commentsCount: Number(p.commentsCount || 0) + 1 } : p);
     refreshPostCardsUI(postId);
   } catch (e) { console.error(e); toast('Failed'); }
@@ -13512,6 +13817,13 @@ async function loadExploreUsers({ background = false } = {}) {
       .map(d => ({ id: d.id, ...d.data() }))
       .filter(u => u.id !== state.user.uid && !blockedUsers.has(u.id) && !blockedBy.has(u.id));
 
+    if (isLaunchShowcaseActive()) {
+      getShowcaseProfiles().forEach(su => {
+        if (!rawUsers.some(bu => bu.id === su.id)) {
+          rawUsers.push({ ...su });
+        }
+      });
+    }
     if (isNwuDemoActive() && typeof DEMO_STUDENT_PROFILES !== 'undefined') {
       const demoUsers = Object.values(DEMO_STUDENT_PROFILES);
       demoUsers.forEach(du => {
@@ -13525,21 +13837,26 @@ async function loadExploreUsers({ background = false } = {}) {
       .map(u => {
         const uModules = normalizeModules(u.modules || []);
         const shared = myModules.filter(m => uModules.includes(m));
+        const sharedInterests = getSharedInterests(state.profile, u);
         const nearby = getNearbySignal(state.profile, u);
         const nearbyScore = nearby.score;
         let proximity = 'far';
         if (shared.length > 0) proximity = 'module';
+        else if (sharedInterests.length > 0) proximity = 'interest';
         else if (nearbyScore > 0) proximity = 'nearby';
         else if (u.major === myMajor) proximity = 'course';
         const isFriend = myFriends.has(u.id);
+        const sameCohort2027 = isIncoming2027Student(state.profile) && isIncoming2027Student(u);
         const affinityScore = (shared.length * 20)
+          + (sharedInterests.length * 14)
           + (u.major === myMajor ? 18 : 0)
+          + (sameCohort2027 ? 16 : 0)
           + (u.year && myYear && u.year === myYear ? 6 : 0)
           + (nearbyScore * 8)
           + (u.status === 'online' ? 4 : 0)
           + (isFriend ? 14 : 0)
           + genderAffinityScore(state.profile, u);
-        return { ...u, isFriend, sharedModules: shared, proximity, nearbyScore, distanceKm: nearby.distanceKm, nearbySource: nearby.source, affinityScore };
+        return { ...u, isFriend, sharedModules: shared, sharedInterests, proximity, nearbyScore, distanceKm: nearby.distanceKm, nearbySource: nearby.source, affinityScore };
       })
       .sort((a, b) => b.affinityScore - a.affinityScore || (a.distanceKm || Infinity) - (b.distanceKm || Infinity));
     if (state.page !== 'explore') return;
@@ -15750,6 +16067,104 @@ function proximityCard(u) {
     </div>`;
 }
 
+const CAMPUS_INTEREST_OPTIONS = [
+  'Football', 'Fitness', 'Music & Amapiano', 'Coding & Tech', 'Study Groups',
+  'Gaming', 'Photography', 'Netball', 'Basketball', 'Rugby',
+  'Running', 'Gospel & Choir', 'Entrepreneurship', 'Fashion & Hair', 'Cooking & Food',
+  'Reading & Writing', 'Debate & Law', 'Movies & Anime', 'Dance', 'Hiking & Outdoors',
+  'Volunteering', 'Art & Design'
+];
+
+function normalizeInterests(raw = []) {
+  const arr = Array.isArray(raw) ? raw : String(raw || '').split(',');
+  const seen = new Set();
+  const out = [];
+  for (const item of arr) {
+    const clean = String(item || '').trim().replace(/\s+/g, ' ').slice(0, 28);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+
+function getSharedInterests(meProfile = {}, otherProfile = {}) {
+  const myList = normalizeInterests(meProfile?.interests || []);
+  const theirList = normalizeInterests(otherProfile?.interests || []);
+  if (!myList.length || !theirList.length) return [];
+  const myMap = new Map(myList.map(v => [v.toLowerCase(), v]));
+  return theirList.filter(v => myMap.has(v.toLowerCase()));
+}
+
+function isIncoming2027Student(profile = {}) {
+  if (!profile) return false;
+  if (Number(profile.intakeYear) === 2027) return true;
+  return /2027|incoming/i.test(String(profile.year || ''));
+}
+
+function buildStudentMatchSummary(meProfile = state.profile, otherProfile = {}) {
+  if (!meProfile || !otherProfile || otherProfile.id === meProfile.id || otherProfile.uid === state.user?.uid) return null;
+  const myMajor = String(meProfile.major || meProfile.course || '').trim();
+  const theirMajor = String(otherProfile.major || otherProfile.course || '').trim();
+  const sameCourse = !!myMajor && !!theirMajor && myMajor.toLowerCase() === theirMajor.toLowerCase();
+  const both2027 = isIncoming2027Student(meProfile) && isIncoming2027Student(otherProfile);
+  const sharedInterests = getSharedInterests(meProfile, otherProfile);
+  const myMods = normalizeModules(meProfile.modules || []);
+  const theirMods = normalizeModules(otherProfile.modules || []);
+  const sharedModules = myMods.filter(m => theirMods.includes(m));
+
+  if (!sameCourse && !both2027 && !sharedInterests.length && !sharedModules.length) return null;
+
+  const sentences = [];
+  if (sameCourse && both2027) {
+    sentences.push(`You're both starting ${theirMajor} in 2027.`);
+  } else if (sameCourse) {
+    sentences.push(`You're both studying ${theirMajor}.`);
+  } else if (both2027) {
+    sentences.push(`You're both incoming 2027 NWU first-years.`);
+  } else if (sharedModules.length) {
+    sentences.push(`You're both taking ${sharedModules.slice(0, 2).join(' and ')}.`);
+  }
+
+  if (sharedInterests.length >= 2) {
+    const firstTwo = sharedInterests.slice(0, 2).map(s => s.toLowerCase()).join(' and ');
+    sentences.push(`You both enjoy ${firstTwo}${sharedInterests.length > 2 ? ` (+${sharedInterests.length - 2} more)` : ''}.`);
+  } else if (sharedInterests.length === 1) {
+    sentences.push(`You both enjoy ${sharedInterests[0].toLowerCase()}.`);
+  } else if (sharedModules.length && (sameCourse || both2027)) {
+    sentences.push(`You share ${sharedModules.slice(0, 2).join(' and ')}.`);
+  }
+
+  const cta = (both2027 || isIncoming2027Student(otherProfile))
+    ? 'Say hello before classes start.'
+    : 'Say hello and connect on campus.';
+  sentences.push(cta);
+
+  return {
+    sameCourse,
+    both2027,
+    sharedInterests,
+    sharedModules,
+    sentences,
+    text: sentences.join(' ')
+  };
+}
+
+function renderStudentMatchCardHtml(match, { compact = false } = {}) {
+  if (!match || !match.sentences?.length) return '';
+  return `
+    <div class="student-match-banner ${compact ? 'is-compact' : ''}">
+      <div class="student-match-icon">${uiIcon('sparkle', 15)}</div>
+      <div class="student-match-copy">
+        <div class="student-match-kicker">${match.both2027 ? '2027 Classmate Match' : 'Campus Match'}</div>
+        <div class="student-match-text">${match.sentences.map(s => `<span>${esc(s)}</span>`).join(' ')}</div>
+      </div>
+    </div>`;
+}
+
 async function showUserPreview(uid) {
   if (!uid || uid === 'anonymous') return;
   if (state.user?.uid && uid !== state.user.uid && !isCurrentUserVerified()) {
@@ -15757,13 +16172,14 @@ async function showUserPreview(uid) {
     return;
   }
   const isMe = uid === state.user?.uid;
+  const showcaseProf = !isMe ? getShowcaseProfileById(uid) : null;
   const cachedFromCtx = _userContextCache[uid] || null;
   const cachedFromList = (Array.isArray(_usersCache?.data) ? _usersCache.data.find(u => u.id === uid) : null)
     || (Array.isArray(allExploreUsers) ? allExploreUsers.find(u => u.id === uid) : null)
     || null;
   const cachedUser = isMe
     ? state.profile
-    : (cachedFromList ? { ...(cachedFromCtx || {}), ...cachedFromList, id: uid } : (cachedFromCtx ? { ...cachedFromCtx, id: uid } : null));
+    : (showcaseProf ? { ...showcaseProf, id: uid } : (cachedFromList ? { ...(cachedFromCtx || {}), ...cachedFromList, id: uid } : (cachedFromCtx ? { ...cachedFromCtx, id: uid } : null)));
 
   const renderPreviewModal = (user) => {
     if (!user) return;
@@ -15771,6 +16187,9 @@ async function showUserPreview(uid) {
     const isPending = (state.profile?.sentRequests || []).includes(uid);
     const allowsAnon = allowAnonymousDMsFor(user);
     const modules = normalizeModules(user.modules || []);
+    const interests = normalizeInterests(user.interests || []);
+    const myInterestSet = new Set(normalizeInterests(state.profile?.interests || []).map(x => x.toLowerCase()));
+    const matchInfo = isMe ? null : buildStudentMatchSummary(state.profile, user);
     const myCoords = getUserCoords(state.profile);
     const theirCoords = getUserCoords(user);
     const distanceText = !isMe && myCoords && theirCoords ? formatDistanceText(distanceKmBetween(myCoords, theirCoords)) : '';
@@ -15799,7 +16218,16 @@ async function showUserPreview(uid) {
         <div style="font-size:19px;font-weight:700;margin-bottom:4px;display:flex;align-items:center;justify-content:center;gap:6px">${esc(user.displayName || 'Student')}${verifiedBadge(uid)}</div>
         <div style="font-size:13px;color:var(--text-secondary);margin-bottom:6px">${esc(user.major || user.course || 'NWU Student')}${user.university ? ' · ' + esc(user.university) : ''}${user.gender ? ' · ' + esc(user.gender) : ''}</div>
         ${detailChips.length ? `<div style="display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin:8px 0 12px">${detailChips.map(label => `<span style="display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-radius:999px;background:var(--bg-tertiary);font-size:12px;color:var(--text-secondary)">${label}</span>`).join('')}</div>` : ''}
+        ${matchInfo ? renderStudentMatchCardHtml(matchInfo) : ''}
         ${user.bio ? `<div style="background:var(--bg-tertiary);border-radius:14px;padding:12px 14px;margin-bottom:14px;text-align:left"><p style="font-size:13px;color:var(--text-primary);line-height:1.45;margin:0">${esc(user.bio)}</p></div>` : ''}
+        ${interests.length ? `
+          <div style="text-align:left;margin-bottom:14px">
+            <div style="font-size:11px;font-weight:700;color:var(--text-tertiary);text-transform:uppercase;letter-spacing:0.5px;margin-bottom:8px">Interests</div>
+            <div style="display:flex;flex-wrap:wrap;gap:6px">
+              ${interests.slice(0, 10).map(item => `<span class="interest-chip ${!isMe && myInterestSet.has(item.toLowerCase()) ? 'is-shared' : ''}">${esc(item)}</span>`).join('')}
+            </div>
+          </div>
+        ` : ''}
         ${modules.length ? `
           <div style="text-align:left;margin-bottom:16px">
             <div style="font-size:11px;font-weight:700;color:var(--text-tertiary);text-transform:uppercase;letter-spacing:0.5px;margin-bottom:8px">Enrolled Modules (${modules.length})</div>
@@ -15828,7 +16256,7 @@ async function showUserPreview(uid) {
     if (cachedUser) {
       renderPreviewModal(cachedUser);
     }
-    if (isMe || !navigator.onLine || window.UNIBO_OFFLINE_SDK_FALLBACK) {
+    if (isMe || showcaseProf || !navigator.onLine || window.UNIBO_OFFLINE_SDK_FALLBACK) {
       if (!cachedUser) toast('User profile unavailable offline');
       return;
     }
@@ -15862,9 +16290,10 @@ function renderListView(initialQuery = _exploreSearchQuery || window._radarSearc
       </div>
       <div class="filter-chips">
         <span class="chip active" data-f="all">All</span>
-        <span class="chip" data-f="nearby">Nearby</span>
+        <span class="chip" data-f="interest">Shared Interests</span>
         <span class="chip" data-f="module">Shared Modules</span>
         <span class="chip" data-f="course">Same Course</span>
+        <span class="chip" data-f="nearby">Nearby</span>
       </div>
       <div class="users-grid" id="explore-grid"></div>
     </div>
@@ -15933,6 +16362,7 @@ async function renderExploreGrid(query = '', filter = 'all') {
     }
   }
   if (filter === 'nearby') users = users.filter(u => u.proximity === 'nearby');
+  else if (filter === 'interest') users = users.filter(u => (u.sharedInterests?.length || getSharedInterests(state.profile, u).length) > 0);
   else if (filter === 'module') users = users.filter(u => u.sharedModules?.length > 0);
   else if (filter === 'course') users = users.filter(u => u.major === state.profile.major);
 
@@ -15945,10 +16375,13 @@ async function renderExploreGrid(query = '', filter = 'all') {
   const mySentSet = new Set(state.profile?.sentRequests || []);
   const myModsSet = new Set(normalizeModules(state.profile?.modules || []));
   grid.innerHTML = users.map(u => {
-    const tag = u.sharedModules?.length ? `${uiIcon('book', 12)} ${u.sharedModules.length} shared module${u.sharedModules.length === 1 ? '' : 's'}`
-      : u.proximity === 'nearby' ? `${uiIcon('pin', 12)} Nearby on campus`
-        : u.proximity === 'course' ? `${uiIcon('grad', 12)} Same degree`
-          : u.university ? `${uiIcon('grad', 12)} ${esc(u.university)}` : '';
+    const sharedInts = u.sharedInterests?.length ? u.sharedInterests : getSharedInterests(state.profile, u);
+    const matchObj = buildStudentMatchSummary(state.profile, u);
+    const tag = sharedInts.length ? `${uiIcon('sparkle', 12)} Shared: ${esc(sharedInts.slice(0, 2).join(', '))}`
+      : u.sharedModules?.length ? `${uiIcon('book', 12)} ${u.sharedModules.length} shared module${u.sharedModules.length === 1 ? '' : 's'}`
+        : u.proximity === 'nearby' ? `${uiIcon('pin', 12)} Nearby on campus`
+          : u.proximity === 'course' ? `${uiIcon('grad', 12)} Same degree`
+            : u.university ? `${uiIcon('grad', 12)} ${esc(u.university)}` : '';
     const isFriend = myFriendsSet.has(u.id);
     const isPending = mySentSet.has(u.id);
     const actionBtn = isFriend
@@ -15968,6 +16401,7 @@ async function renderExploreGrid(query = '', filter = 'all') {
         <div class="user-card-name">${esc(cleanName)}${verifiedBadge(u.id)}</div>
         <div class="user-card-uni">${esc(cleanMajor)}${u.year ? ` · ${esc(u.year)}` : ''}</div>
         ${(u.modules || []).length ? `<div class="user-card-modules">${(u.modules || []).slice(0, 3).map(m => `<span class="module-chip ${myModsSet.has(String(m).toUpperCase()) ? 'is-shared' : ''}">${esc(m)}</span>`).join('')}</div>` : ''}
+        ${matchObj && (matchObj.both2027 || matchObj.sharedInterests.length) ? `<div class="user-card-match-hint">${esc(matchObj.sentences[0])}</div>` : ''}
         ${tag ? `<div class="user-card-distance">${tag}</div>` : ''}
         ${actionBtn}
       </div>`;
@@ -16629,37 +17063,38 @@ function openCampusBuildingPopup(map, rawCode, lng, lat) {
     _activeBuildingPopup = null;
   }
   const bEventsNow = getEventsForVenue(code, lat, lng);
-  const aliasHtml = meta.aliases.length
-    ? `<div class="campus-map-popup-aliases">Also known as: <strong>${esc(meta.aliases.join(' · '))}</strong></div>`
-    : '';
-  const noteHtml = meta.note
-    ? `<div class="campus-map-popup-note">${esc(meta.note)}</div>`
+  const aliasPillsHtml = meta.aliases.length
+    ? `<div class="campus-map-popup-alias-pills">${meta.aliases.slice(0, 3).map(a => `<span class="campus-map-alias-chip">${esc(a)}</span>`).join('')}</div>`
     : '';
   const eventsHtml = bEventsNow.length ? `
     <div class="campus-map-popup-events">
       ${bEventsNow.slice(0, 3).map(e => `
         <div class="popup-event-card" onclick="closeModal();openEventDetail('${e.id}')">
-          <div class="popup-event-card-title">🎉 ${esc(e.title)}</div>
-          <div class="popup-event-card-meta">🕐 ${esc(e.date || '')} ${esc(e.time || '')} · ${(e.going || []).length} going</div>
+          <div class="popup-event-card-title">${uiIcon('calendar', 12)} ${esc(e.title)}</div>
+          <div class="popup-event-card-meta">${esc(e.date || '')} ${esc(e.time || '')} · ${(e.going || []).length} going</div>
         </div>
       `).join('')}
     </div>
   ` : '';
   const adminEditBtn = _isAdmin
-    ? `<button class="map-popup-btn admin-edit" onclick="openAdminBuildingLabelModal('${escJs(code)}')">✏️ Edit label</button>`
+    ? `<button class="map-popup-btn admin-edit" onclick="openAdminBuildingLabelModal('${escJs(code)}')" title="Edit building label">${uiIcon('edit', 13)} Edit</button>`
     : '';
-  _activeBuildingPopup = new maplibregl.Popup({ closeButton: true, offset: 14 })
+  _activeBuildingPopup = new maplibregl.Popup({ closeButton: true, offset: 14, maxWidth: '280px' })
     .setLngLat([lng, lat])
     .setHTML(`
-      <div class="campus-map-popup">
-        <div class="campus-map-popup-title">🏢 ${esc(meta.displayTitle)}</div>
-        ${aliasHtml}
-        ${noteHtml}
-        <div class="campus-map-popup-sub">${bEventsNow.length ? `🎉 ${bEventsNow.length} upcoming event${bEventsNow.length > 1 ? 's' : ''}` : 'NWU Mahikeng Campus building'}</div>
+      <div class="campus-map-popup is-refined">
+        <div class="campus-map-popup-head">
+          <span class="campus-map-popup-glyph">${uiIcon('building', 15)}</span>
+          <div class="campus-map-popup-head-copy">
+            <div class="campus-map-popup-title">${esc(meta.displayTitle)}</div>
+            <div class="campus-map-popup-sub">${bEventsNow.length ? `${bEventsNow.length} upcoming event${bEventsNow.length > 1 ? 's' : ''}` : 'NWU Mahikeng'}</div>
+          </div>
+        </div>
+        ${aliasPillsHtml}
         ${eventsHtml}
         <div class="campus-map-popup-actions">
-          <button class="map-popup-btn" onclick="routeToMapPointEncoded(${lat},${lng}, '${encodedTitle}')">Route here</button>
-          <button class="map-popup-btn secondary" onclick="closeModal();openCreateEventAtMapPointEncoded(${lat},${lng}, '${encodedTitle}')">+ Create event</button>
+          <button class="map-popup-btn" onclick="routeToMapPointEncoded(${lat},${lng}, '${encodedTitle}')">${uiIcon('route', 13)} Route</button>
+          <button class="map-popup-btn secondary" onclick="closeModal();openCreateEventAtMapPointEncoded(${lat},${lng}, '${encodedTitle}')">${uiIcon('plus', 13)} Event</button>
           ${adminEditBtn}
         </div>
       </div>`)
@@ -17314,6 +17749,11 @@ async function loadCampusEvents() {
   } catch (e) {
     console.error(e);
     allCampusEvents = [];
+  }
+  if (isLaunchShowcaseActive() && window.UNIBO_LAUNCH_SHOWCASE) {
+    const seen = new Set(allCampusEvents.map(ev => ev.id));
+    const scEvts = (window.UNIBO_LAUNCH_SHOWCASE.getEvents() || []).filter(ev => !seen.has(ev.id));
+    allCampusEvents = [...allCampusEvents, ...scEvts].sort((a, b) => eventStartTimeMs(a) - eventStartTimeMs(b));
   }
   return allCampusEvents;
 }
@@ -18017,8 +18457,18 @@ function getCuratedDemoListings() {
 
 async function loadListings(cat = 'all', query = '') {
   const grid = $('#listings-grid'); if (!grid) return;
-  if (!_cachedListingsData.length && isNwuDemoActive()) {
-    renderListingsGrid(getCuratedDemoListings(), cat, query);
+  const mergeShowcaseListings = (liveDocs = []) => {
+    let out = [...liveDocs];
+    if (isLaunchShowcaseActive() && window.UNIBO_LAUNCH_SHOWCASE) {
+      const seen = new Set(out.map(x => x.id));
+      out = [...out, ...(window.UNIBO_LAUNCH_SHOWCASE.getListings() || []).filter(x => !seen.has(x.id))];
+    } else if (!out.length && isNwuDemoActive()) {
+      out = getCuratedDemoListings();
+    }
+    return out;
+  };
+  if (!_cachedListingsData.length && (isLaunchShowcaseActive() || isNwuDemoActive())) {
+    renderListingsGrid(mergeShowcaseListings([]), cat, query);
   }
   if (!_listingsUnsub) {
     try {
@@ -18027,8 +18477,8 @@ async function loadListings(cat = 'all', query = '') {
         .limit(80)
         .onSnapshot(async snap => {
           const liveDocs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-          _cachedListingsData = liveDocs.length ? liveDocs : (isNwuDemoActive() ? getCuratedDemoListings() : []);
-          await ensureUserContextCache(_cachedListingsData.map(item => item.sellerId));
+          _cachedListingsData = mergeShowcaseListings(liveDocs);
+          await ensureUserContextCache(_cachedListingsData.map(item => item.sellerId).filter(id => !window.UNIBO_LAUNCH_SHOWCASE?.isShowcaseId?.(id)));
           const currentCat = document.querySelector('.category-tabs .chip.active')?.dataset.cat || cat;
           const currentQuery = $('#hustle-search')?.value.trim() || query;
           renderListingsGrid(_cachedListingsData, currentCat, currentQuery);
@@ -18039,8 +18489,8 @@ async function loadListings(cat = 'all', query = '') {
     } catch (e) {
       console.warn('Listings live listener error:', e);
     }
-  } else if (_cachedListingsData.length) {
-    renderListingsGrid(_cachedListingsData, cat, query);
+  } else {
+    renderListingsGrid(mergeShowcaseListings(_cachedListingsData.filter(x => !x.isShowcase)), cat, query);
   }
 }
 
@@ -18531,13 +18981,25 @@ function closeChatPlusMenus() {
 
 function ensureChatPlusMenu(menu, scope = 'dm') {
   const fileInput = scope === 'group' ? $('#gchat-file-input') : $('#chat-file-input');
-  if (!menu || menu.dataset.ready === '1') return;
+  if (!menu || menu.dataset.ready === '2') return;
   menu.innerHTML = `
-    <button type="button" class="chat-plus-option modern" data-act="upload"><span class="chat-plus-option-icon">🖼️</span><span>UPLOAD</span></button>
-    <button type="button" class="chat-plus-option modern" data-act="poll"><span class="chat-plus-option-icon">📊</span><span>POLL</span></button>
-    <button type="button" class="chat-plus-option modern" data-act="pin"><span class="chat-plus-option-icon">📍</span><span>PIN</span></button>
+    <button type="button" class="chat-plus-option modern is-media" data-act="upload">
+      <span class="chat-plus-option-icon is-indigo">${uiIcon('image', 18)}</span>
+      <span class="chat-plus-option-label">Media</span>
+      <span class="chat-plus-option-sub">Photo &amp; video</span>
+    </button>
+    <button type="button" class="chat-plus-option modern is-poll" data-act="poll">
+      <span class="chat-plus-option-icon is-sky">${uiIcon('poll', 18)}</span>
+      <span class="chat-plus-option-label">Poll</span>
+      <span class="chat-plus-option-sub">Ask &amp; vote</span>
+    </button>
+    <button type="button" class="chat-plus-option modern is-pin" data-act="pin">
+      <span class="chat-plus-option-icon is-emerald">${uiIcon('pin', 18)}</span>
+      <span class="chat-plus-option-label">Location</span>
+      <span class="chat-plus-option-sub">Drop a pin</span>
+    </button>
   `;
-  menu.dataset.ready = '1';
+  menu.dataset.ready = '2';
   menu.querySelectorAll('.chat-plus-option').forEach(btn => {
     btn.addEventListener('click', () => {
       const act = btn.dataset.act || '';
@@ -18627,6 +19089,10 @@ async function voteOnPoll(scope = 'post', primaryId = '', messageId = '', option
       document.querySelectorAll(`[data-poll-scope="${scope}"][data-poll-primary="${primaryId}"][data-poll-message="${messageId}"]`).forEach(el => {
         el.outerHTML = updatedHtml;
       });
+      if (scope === 'post' && window.UNIBO_LAUNCH_SHOWCASE?.isShowcaseId?.(primaryId)) {
+        window.UNIBO_LAUNCH_SHOWCASE.patchPost(primaryId, { poll: optimisticPoll });
+        return;
+      }
     }
 
     let ref = null;
@@ -18796,7 +19262,7 @@ function renderSingleGroupMessageHtml(m, { uid, groupId, collection, isLast }) {
       content += `<img src="${m.imageURL}" class="msg-image" onclick="viewImage('${m.imageURL}')">`;
     }
   }
-  if (!m.deleted && m.text) content += esc(m.text);
+  if (!m.deleted && m.text) content += `<span class="msg-text-body">${esc(m.text)}</span>`;
   const replyToSenderId = m.replyToSenderId || _gMsgLookup.get(m.replyToId || '')?.senderId;
   let replyDisplayName = 'Message';
   if (replyToSenderId === uid) {
@@ -18823,7 +19289,7 @@ function renderSingleGroupMessageHtml(m, { uid, groupId, collection, isLast }) {
         ${!isMe ? `<div class="gchat-sender" ${groupSenderPreviewAttr}>${esc((senderIdentity.name || '?').split(' ')[0] || '?')}</div>` : ''}
         ${m.replyToId && m.replyToText ? `<div class="msg-reply-snippet" onclick="jumpToMessage('${m.replyToId}','gchat-msgs')">↩ ${esc(replyDisplayName)}: ${esc(clampText(m.replyToText, 50))}</div>` : ''}
         ${content}
-        <div class="msg-time">${timeText}</div>
+        <div class="msg-time">${m.isEdited ? '<span class="msg-edited-tag">edited · </span>' : ''}${timeText}</div>
       </div>
       ${reactionSummary ? `<div class="msg-reaction-line" onclick="event.stopPropagation();openMessageReactionsModal('group','${groupId}','${m.id}','${collection}')">${reactionSummary}</div>` : ''}
     </div>
@@ -18920,7 +19386,11 @@ async function openGroupChat(groupId, collection = 'groups') {
             const existingRow = document.getElementById(`msg-${m.id}`);
             if (existingRow) {
               const timeEl = existingRow.querySelector('.msg-time');
-              if (timeEl) timeEl.textContent = m.createdAt ? timeAgo(m.createdAt) : '';
+              if (timeEl) timeEl.innerHTML = `${m.isEdited ? '<span class="msg-edited-tag">edited · </span>' : ''}${m.createdAt ? timeAgo(m.createdAt) : ''}`;
+              const textBody = existingRow.querySelector('.msg-text-body');
+              if (textBody && !m.deleted && typeof m.text === 'string' && textBody.textContent !== m.text) {
+                textBody.textContent = m.text;
+              }
               if ((m.audioURL || m.imageURL) && (existingRow.querySelector('.msg-sending-media') || existingRow.querySelector('img[src^="blob:"], video[src^="blob:"]'))) {
                 existingRow.outerHTML = renderSingleGroupMessageHtml(m, { uid, groupId, collection, isLast: true });
                 appendedAny = true;
@@ -19510,8 +19980,19 @@ async function loadAsgList(filter = 'my') {
       snap = await db.collection('assignmentGroups').where('status', '==', 'open').limit(50).get();
     }
     let groups = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    if (isLaunchShowcaseActive() && window.UNIBO_LAUNCH_SHOWCASE) {
+      const scGroups = (window.UNIBO_LAUNCH_SHOWCASE.getStudyGroups() || []).map(g => (
+        g._joinedInSession ? { ...g, members: Array.from(new Set([...(g.members || []), uid])) } : g
+      ));
+      const seen = new Set(groups.map(g => g.id));
+      scGroups.forEach(sg => {
+        if (seen.has(sg.id)) return;
+        if (filter === 'mine' && !(sg.members || []).includes(uid)) return;
+        groups.push(sg);
+      });
+    }
     if (filter === 'my') {
-      groups = groups.filter(g => myModules.includes(normalizeModules([g.moduleCode])[0] || ''));
+      groups = groups.filter(g => (g.isShowcase && g.moduleCode === 'NWU2027') || myModules.includes(normalizeModules([g.moduleCode])[0] || ''));
     }
     groups.sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
 
@@ -19644,6 +20125,46 @@ function openCreateModuleGroup() {
 
 async function openGroupDetail(groupId) {
   try {
+    if (window.UNIBO_LAUNCH_SHOWCASE?.isShowcaseId?.(groupId)) {
+      const scGroup = (window.UNIBO_LAUNCH_SHOWCASE.getStudyGroups() || []).find(x => x.id === groupId);
+      if (!scGroup) return toast('Group not found');
+      const uid = state.user?.uid || '';
+      const joined = !!scGroup._joinedInSession;
+      const memberIds = joined ? Array.from(new Set([...(scGroup.members || []), uid])) : (scGroup.members || []);
+      const membersHtml = memberIds.map(mid => {
+        const identity = getResolvedUserIdentity(mid, (scGroup.memberNames || {})[mid] || 'Student', (scGroup.memberPhotos || {})[mid] || null);
+        return `
+          <div class="asg-member" onclick="showUserPreview('${mid}')" style="cursor:pointer">
+            ${avatar(identity.name, identity.photo, 'avatar-md')}
+            <div class="asg-member-info">
+              <div class="asg-member-name">${esc(identity.name)}${verifiedBadge(mid)} ${mid === scGroup.createdBy ? '<span class="asg-host-tag">Host</span>' : ''}</div>
+            </div>
+          </div>`;
+      }).join('');
+      const sampleChatHtml = (scGroup.sampleMessages || []).map(msg => `
+        <div class="sc-sample-msg">
+          <strong>${esc(msg.senderName)}:</strong> <span>${esc(msg.text)}</span>
+        </div>`).join('');
+      openModal(`
+        <div class="modal-header">
+          <div>
+            <h2>${esc(scGroup.groupTitle || scGroup.moduleCode)}</h2>
+            <div style="font-size:12px;color:var(--text-secondary)">${esc(scGroup.moduleCode || '')} · ${memberIds.length}/${scGroup.maxSize || 30} members</div>
+          </div>
+          <button class="icon-btn" onclick="closeModal()">&times;</button>
+        </div>
+        <div class="modal-body" style="padding:16px 20px 22px;display:grid;gap:14px">
+          <p style="margin:0;font-size:13.5px;color:var(--text-secondary);line-height:1.45">${esc(scGroup.description || '')}</p>
+          ${sampleChatHtml ? `<div class="sc-sample-chat-box"><div style="font-size:11px;font-weight:700;color:var(--text-tertiary);text-transform:uppercase;margin-bottom:6px">Recent Squad Chat</div>${sampleChatHtml}</div>` : ''}
+          <div>
+            <div style="font-size:11px;font-weight:700;color:var(--text-tertiary);text-transform:uppercase;margin-bottom:8px">Members (${memberIds.length})</div>
+            ${membersHtml}
+          </div>
+          <button type="button" class="${joined ? 'btn-outline' : 'btn-primary'} btn-full" onclick="window.UNIBO_LAUNCH_SHOWCASE.markGroupJoined('${groupId}', ${joined ? 'false' : 'true'});toast('${joined ? 'Left squad' : 'Joined squad!'}');openGroupDetail('${groupId}');loadAsgList(document.querySelector('.asg-filter-row .chip.active')?.dataset.af || 'all')">${joined ? '✓ Joined · Tap to Leave' : 'Join Study Squad'}</button>
+        </div>
+      `);
+      return;
+    }
     const gDoc = await db.collection('assignmentGroups').doc(groupId).get();
     if (!gDoc.exists) return toast('Not found');
     const g = { id: gDoc.id, ...gDoc.data() };
@@ -22673,7 +23194,7 @@ function renderSingleDmMessageHtml(m, { uid, convoId, name, photo, isLast, dateS
         : `${reactionEmoji} ${esc(otherShort)} reacted`;
     content = `<div class="msg-system-pill msg-system-pill-reaction">${label}</div>${reference}`;
   } else if (!m.deleted && m.text && !m.text.startsWith('shared post::')) {
-    content += esc(m.text);
+    content += `<span class="msg-text-body">${esc(m.text)}</span>`;
   }
   const ts = m.createdAt || m.timestamp;
 
@@ -22730,7 +23251,7 @@ function renderSingleDmMessageHtml(m, { uid, convoId, name, photo, isLast, dateS
       <div class="msg-bubble ${isMe ? 'msg-sent' : 'msg-received'} ${newCls} ${bubbleSpecialCls}" data-message-id="${m.id}">
         ${m.replyToId && m.replyToText ? `<div class="msg-reply-snippet" onclick="jumpToMessage('${m.replyToId}','chat-msgs')">↩ ${esc(replyDisplayName)}: ${esc(clampText(m.replyToText, 50))}</div>` : ''}
         ${content}
-        <div class="msg-time">${ts ? chatTime(ts) : ''}${statusIcon}</div>
+        <div class="msg-time">${m.isEdited ? '<span class="msg-edited-tag">edited · </span>' : ''}${ts ? chatTime(ts) : ''}${statusIcon}</div>
       </div>
       ${reactionSummary ? `<div class="msg-reaction-line" onclick="event.stopPropagation();openMessageReactionsModal('dm','${convoId}','${m.id}')">${reactionSummary}</div>` : ''}
     </div>
@@ -22880,6 +23401,11 @@ async function openChat(convoId) {
                   continue;
                 }
                 const ts = m.createdAt || m.timestamp;
+                const textBody = row.querySelector('.msg-text-body');
+                if (textBody && !m.deleted && typeof m.text === 'string' && textBody.textContent !== m.text) {
+                  textBody.textContent = m.text;
+                }
+                const editedPrefix = m.isEdited ? '<span class="msg-edited-tag">edited · </span>' : '';
                 const timeEl = row.querySelector('.msg-time');
                 if (timeEl && m.senderId === uid) {
                   const st = m.status || 'sent';
@@ -22888,9 +23414,9 @@ async function openChat(convoId) {
                     : st === 'delivered'
                       ? '<span class="msg-status delivered" title="Delivered">✓✓</span>'
                       : '<span class="msg-status sent" title="Sent">✓</span>';
-                  timeEl.innerHTML = `${ts ? chatTime(ts) : ''}${icon}`;
-                } else if (timeEl && ts) {
-                  timeEl.textContent = chatTime(ts);
+                  timeEl.innerHTML = `${editedPrefix}${ts ? chatTime(ts) : ''}${icon}`;
+                } else if (timeEl && (ts || m.isEdited)) {
+                  timeEl.innerHTML = `${editedPrefix}${ts ? chatTime(ts) : ''}`;
                 }
                 const reactionLine = row.querySelector('.msg-reaction-line');
                 const newReactionHTML = renderReactionSummary(m.reactions || {}, [], 'msg-inline');
@@ -23309,14 +23835,43 @@ async function editContactNickname(targetUid, fallbackName = 'User') {
 
 function showConvoActions(convoId, displayName, otherUid) {
   const hasContactAlias = !!getContactNickname(otherUid);
+  const identity = otherUid ? getResolvedUserIdentity(otherUid, displayName || 'User', null) : { name: displayName || 'User', photo: null };
+  const isAnonChat = !otherUid || String(displayName || '').toLowerCase().includes('anonymous');
   openModal(`
-    <div class="modal-header"><h2>Chat Actions</h2><button class="icon-btn" onclick="closeModal()">&times;</button></div>
-    <div class="modal-body" style="padding:16px">
-      <p style="margin-bottom:16px;color:var(--text-secondary);font-size:13px">Manage conversation with <strong>${esc(displayName)}</strong></p>
-      <button class="btn-outline btn-full" style="margin-bottom:8px" onclick="editContactNickname('${otherUid}')">${hasContactAlias ? '✎ Edit Contact Name' : '✎ Set Contact Name'}</button>
-      <button class="btn-outline btn-full" style="margin-bottom:8px" onclick="archiveConvo('${convoId}')">📦 Archive Chat</button>
-      <button class="btn-outline btn-full" style="margin-bottom:8px" onclick="deleteConvo('${convoId}')">🗑️ Delete Chat</button>
-      <button class="btn-danger btn-full" onclick="blockUserFromChat('${otherUid}','${escJs(displayName)}','${convoId}')">🚫 Block User</button>
+    <div class="modal-header">
+      <div class="convo-sheet-head">
+        ${isAnonChat ? '<div class="avatar-sm anon-avatar">👻</div>' : avatar(identity.name || displayName, identity.photo, 'avatar-sm')}
+        <div>
+          <h2 style="font-size:15.5px;margin:0">${esc(displayName)}</h2>
+          <div style="font-size:11.5px;color:var(--text-secondary)">Conversation options</div>
+        </div>
+      </div>
+      <button class="icon-btn" onclick="closeModal()" aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body action-sheet-body">
+      <div class="sheet-action-list">
+        ${!isAnonChat ? `
+        <button type="button" class="sheet-action-row" onclick="closeModal();showUserPreview('${otherUid}')">
+          <span class="sheet-action-icon is-indigo">${uiIcon('user', 16)}</span>
+          <span class="sheet-action-copy"><strong>View Profile</strong><small>Preview student info, modules &amp; interests</small></span>
+        </button>` : ''}
+        <button type="button" class="sheet-action-row" onclick="closeModal();editContactNickname('${otherUid}','${escJs(displayName)}')">
+          <span class="sheet-action-icon is-sky">${uiIcon('edit', 16)}</span>
+          <span class="sheet-action-copy"><strong>${hasContactAlias ? 'Edit Nickname' : 'Rename Contact'}</strong><small>Only visible to you in your chats</small></span>
+        </button>
+        <button type="button" class="sheet-action-row" onclick="archiveConvo('${convoId}')">
+          <span class="sheet-action-icon is-amber">${uiIcon('archive', 16)}</span>
+          <span class="sheet-action-copy"><strong>Archive Chat</strong><small>Move out of your main inbox</small></span>
+        </button>
+        <button type="button" class="sheet-action-row is-danger" onclick="deleteConvo('${convoId}')">
+          <span class="sheet-action-icon is-danger">${uiIcon('trash', 16)}</span>
+          <span class="sheet-action-copy"><strong>Delete Chat</strong><small>Remove this conversation</small></span>
+        </button>
+        <button type="button" class="sheet-action-row is-danger" onclick="blockUserFromChat('${otherUid}','${escJs(displayName)}','${convoId}')">
+          <span class="sheet-action-icon is-danger">${uiIcon('ban', 16)}</span>
+          <span class="sheet-action-copy"><strong>Block User</strong><small>Stop messages &amp; hide profile</small></span>
+        </button>
+      </div>
     </div>
   `);
 }
@@ -23642,7 +24197,10 @@ async function openProfile(uid) {
     $('#prof-top-name').textContent = profileDisplayName;
 
     const modules = user.modules || [];
+    const interests = normalizeInterests(user.interests || []);
     const myModulesSet = new Set(normalizeModules(state.profile?.modules || []));
+    const myInterestsSet = new Set(normalizeInterests(state.profile?.interests || []).map(x => x.toLowerCase()));
+    const profileMatch = isMe ? null : buildStudentMatchSummary(state.profile, user);
     const showFriendCount = user.showFriendsCount !== false && isMe;
     const resolvedProfilePhoto = resolveDisplayPhotoUrl(user.photoURL);
     const avatarClickAttr = isMe
@@ -23673,6 +24231,8 @@ async function openProfile(uid) {
           ${user.gender ? `<span class="profile-badge">${esc(user.gender)}</span>` : ''}
         </div>
         ${user.bio ? `<p class="profile-bio">${esc(user.bio)}</p>` : ''}
+        ${profileMatch ? renderStudentMatchCardHtml(profileMatch) : ''}
+        ${interests.length ? `<div class="profile-interests-row">${interests.map(item => `<span class="interest-chip ${!isMe && myInterestsSet.has(item.toLowerCase()) ? 'is-shared' : ''}">${esc(item)}</span>`).join('')}</div>` : ''}
         ${modules.length ? `<div class="profile-modules">${modules.map(m => `<span class="module-chip module-chip-academic ${!isMe && myModulesSet.has(String(m).toUpperCase()) ? 'is-shared' : ''} clickable" onclick="openModuleFeed('${escJs(m)}')">${uiIcon('book', 11)} ${esc(m)}</span>`).join('')}</div>` : ''}
 
         <div class="profile-stats">
@@ -23755,12 +24315,17 @@ async function openProfile(uid) {
   };
 
   // Instant 0ms render from local state/cache before any network roundtrip!
+  const showcaseUser = !isMe ? getShowcaseProfileById(uid) : null;
   const cachedUser = isMe
     ? state.profile
-    : (typeof DEMO_STUDENT_PROFILES !== 'undefined' && DEMO_STUDENT_PROFILES[uid])
-      ? DEMO_STUDENT_PROFILES[uid]
-      : (_userContextCache[uid] && !_userContextCache[uid].pending ? _userContextCache[uid] : null);
-  const cachedLocalPosts = (state.posts || []).filter(p => p && p.authorId === uid && (isMe || !p.isAnonymous));
+    : showcaseUser
+      ? showcaseUser
+      : (typeof DEMO_STUDENT_PROFILES !== 'undefined' && DEMO_STUDENT_PROFILES[uid])
+        ? DEMO_STUDENT_PROFILES[uid]
+        : (_userContextCache[uid] && !_userContextCache[uid].pending ? _userContextCache[uid] : null);
+  const cachedLocalPosts = showcaseUser && window.UNIBO_LAUNCH_SHOWCASE
+    ? window.UNIBO_LAUNCH_SHOWCASE.getPosts().filter(p => p.authorId === uid && !p.isAnonymous)
+    : (state.posts || []).filter(p => p && p.authorId === uid && (isMe || !p.isAnonymous));
 
   if (cachedUser) {
     paintProfileView(cachedUser, cachedLocalPosts);
@@ -23771,7 +24336,7 @@ async function openProfile(uid) {
 
   try {
     let user = cachedUser;
-    if (!isMe && !(typeof DEMO_STUDENT_PROFILES !== 'undefined' && DEMO_STUDENT_PROFILES[uid])) {
+    if (!isMe && !showcaseUser && !(typeof DEMO_STUDENT_PROFILES !== 'undefined' && DEMO_STUDENT_PROFILES[uid])) {
       if (navigator.onLine && !window.UNIBO_OFFLINE_SDK_FALLBACK) {
         const doc = await db.collection('users').doc(uid).get();
         if (!doc.exists && !user) throw new Error('Not found');
@@ -23788,7 +24353,9 @@ async function openProfile(uid) {
 
     let posts = cachedLocalPosts;
     try {
-      if (typeof DEMO_STUDENT_PROFILES !== 'undefined' && DEMO_STUDENT_PROFILES[uid]) {
+      if (showcaseUser && window.UNIBO_LAUNCH_SHOWCASE) {
+        posts = window.UNIBO_LAUNCH_SHOWCASE.getPosts().filter(p => p.authorId === uid && !p.isAnonymous);
+      } else if (typeof DEMO_STUDENT_PROFILES !== 'undefined' && DEMO_STUDENT_PROFILES[uid]) {
         posts = DEMO_STUDENT_PROFILES[uid].demoPosts || [];
       } else if (isNwuDemoActive() && isMe) {
         posts = user.demoPosts || [];
@@ -24341,6 +24908,7 @@ function editProfile(initialTab = 'profile') {
   }
   const p = state.profile || {};
   let currentModules = [...normalizeModules(p.modules || [])];
+  let currentInterests = [...normalizeInterests(p.interests || [])];
   let currentMajor = (p.major || p.course || '').trim();
   let currentYear = p.year || 'Year 1';
   let currentSemesterFilter = getCurrentCampusSemester();
@@ -24408,6 +24976,19 @@ function editProfile(initialTab = 'profile') {
           </div>
 
           <div class="form-group">
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+              <label style="margin:0">Interests &amp; Hobbies</label>
+              <span id="edit-interests-counter" style="font-size:11.5px;color:var(--text-tertiary)">${currentInterests.length}/12</span>
+            </div>
+            <div class="edit-mod-bubbles-tray" id="edit-interests-selected" style="margin-bottom:8px"></div>
+            <div class="edit-mod-input-row" style="margin-bottom:8px">
+              <input type="text" id="edit-interest-input" placeholder="Add custom interest (e.g. Chess, Running)" maxlength="28" autocomplete="off">
+              <button type="button" class="btn-outline" id="edit-interest-add-btn">+ Add</button>
+            </div>
+            <div class="edit-interests-picker" id="edit-interests-picker"></div>
+          </div>
+
+          <div class="form-group">
             <label for="edit-address">Residence / Campus</label>
             <input type="text" id="edit-address" value="${esc(p.address || '')}" placeholder="e.g. Patria Res, Mahikeng Campus">
           </div>
@@ -24444,6 +25025,7 @@ function editProfile(initialTab = 'profile') {
           <div class="form-group">
             <label for="edit-year">Year of Study</label>
             <select id="edit-year">
+              <option value="Incoming 2027" ${(currentYear === 'Incoming 2027' || /2027|incoming/i.test(currentYear)) ? 'selected' : ''}>Incoming 2027 (First-Year)</option>
               <option value="Year 1" ${(!currentYear || currentYear === 'Year 1' || currentYear === '1st Year') ? 'selected' : ''}>Year 1 (1st Year)</option>
               <option value="Year 2" ${(currentYear === 'Year 2' || currentYear === '2nd Year') ? 'selected' : ''}>Year 2 (2nd Year)</option>
               <option value="Year 3" ${(currentYear === 'Year 3' || currentYear === '3rd Year') ? 'selected' : ''}>Year 3 (3rd Year)</option>
@@ -24534,6 +25116,72 @@ function editProfile(initialTab = 'profile') {
       </div>
     </div>
   `);
+
+  // Interactive Interests Picker Logic
+  const updateInterestsUI = () => {
+    const selWrap = $('#edit-interests-selected');
+    const pickerWrap = $('#edit-interests-picker');
+    const counter = $('#edit-interests-counter');
+    if (counter) counter.textContent = `${currentInterests.length}/12`;
+    if (selWrap) {
+      if (!currentInterests.length) {
+        selWrap.innerHTML = '<div class="edit-mod-empty">Pick interests below to match with classmates who share your vibe.</div>';
+      } else {
+        selWrap.innerHTML = currentInterests.map(item => `
+          <div class="edit-mod-bubble" data-interest="${esc(item)}">
+            <span class="edit-mod-bubble-code">${esc(item)}</span>
+            <button type="button" class="edit-mod-bubble-del" data-interest="${esc(item)}" aria-label="Remove ${esc(item)}">&times;</button>
+          </div>
+        `).join('');
+        selWrap.querySelectorAll('.edit-mod-bubble-del').forEach(btn => {
+          btn.onclick = (e) => {
+            e.stopPropagation();
+            const val = (btn.dataset.interest || '').toLowerCase();
+            currentInterests = currentInterests.filter(i => i.toLowerCase() !== val);
+            updateInterestsUI();
+          };
+        });
+      }
+    }
+    if (pickerWrap) {
+      const selectedLower = new Set(currentInterests.map(i => i.toLowerCase()));
+      pickerWrap.innerHTML = CAMPUS_INTEREST_OPTIONS.map(opt => {
+        const active = selectedLower.has(opt.toLowerCase());
+        return `<button type="button" class="edit-mod-pill ${active ? 'active' : ''}" data-interest="${esc(opt)}">${active ? '✓ ' : '+ '}${esc(opt)}</button>`;
+      }).join('');
+      pickerWrap.querySelectorAll('.edit-mod-pill').forEach(btn => {
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          const val = btn.dataset.interest || '';
+          const exists = currentInterests.some(i => i.toLowerCase() === val.toLowerCase());
+          if (exists) {
+            currentInterests = currentInterests.filter(i => i.toLowerCase() !== val.toLowerCase());
+          } else if (currentInterests.length < 12) {
+            currentInterests = normalizeInterests([...currentInterests, val]);
+          } else {
+            toast('Max 12 interests');
+            return;
+          }
+          updateInterestsUI();
+        };
+      });
+    }
+  };
+  updateInterestsUI();
+  const addCustomInterest = () => {
+    const inp = $('#edit-interest-input');
+    const val = (inp?.value || '').trim();
+    if (!val) return;
+    if (currentInterests.length >= 12) return toast('Max 12 interests');
+    currentInterests = normalizeInterests([...currentInterests, val]);
+    if (inp) inp.value = '';
+    updateInterestsUI();
+  };
+  const intAddBtn = $('#edit-interest-add-btn');
+  if (intAddBtn) intAddBtn.onclick = addCustomInterest;
+  $('#edit-interest-input')?.addEventListener('keydown', e => {
+    if (e.key === 'Enter') { e.preventDefault(); addCustomInterest(); }
+  });
 
   // Interactive Module Bubbles & Filter Options Logic
   const updateModulesUI = () => {
@@ -24873,9 +25521,11 @@ function editProfile(initialTab = 'profile') {
     const bio = $('#edit-bio').value.trim();
     const address = $('#edit-address')?.value.trim() || '';
     const modules = normalizeModules(currentModules);
+    const interests = normalizeInterests(currentInterests);
     const gender = ($('#edit-gender')?.value || '').trim();
     const major = ($('#edit-major')?.value || currentMajor || '').trim();
     const year = $('#edit-year')?.value || currentYear || 'Year 1';
+    const intakeYear = /2027|incoming/i.test(year) ? 2027 : null;
     if (!name) return toast('Name required');
 
     const allowAutoFill = $('#edit-autofill')?.checked !== false;
@@ -24887,7 +25537,7 @@ function editProfile(initialTab = 'profile') {
     if (!anonIdentity) anonIdentity = buildDefaultAnonIdentity(state.user.uid, state.profile?.firstName || '');
     anonIdentity = clampText(anonIdentity, 32);
     const identityChanged = normalizeIdentityValue(anonIdentity) !== normalizeIdentityValue(currentAnonIdentity);
-    const updates = { displayName: name, bio, modules, address, gender, major, course: major, year, allowAutoFill, allowAnonymousMessages, anonIdentity, locationSharingEnabled };
+    const updates = { displayName: name, bio, modules, interests, address, gender, major, course: major, year, intakeYear, allowAutoFill, allowAnonymousMessages, anonIdentity, locationSharingEnabled };
     if (!locationSharingEnabled) {
       updates.geoLat = null;
       updates.geoLng = null;
@@ -25906,6 +26556,24 @@ function renderAdminOverviewTab(stage) {
       <div class="admin-stat-card" onclick="switchAdminTab('moderation')" style="cursor:pointer"><div class="admin-stat-num">${s.listings.length}</div><div class="admin-stat-label">Hustle Items</div></div>
       <div class="admin-stat-card" onclick="switchAdminTab('residences')" style="cursor:pointer"><div class="admin-stat-num">${resOverrideCount}</div><div class="admin-stat-label">Res Updates</div></div>
       <div class="admin-stat-card" onclick="switchAdminTab('calendar')" style="cursor:pointer"><div class="admin-stat-num">${calCount}</div><div class="admin-stat-label">Cal Milestones</div></div>
+    </div>
+
+    <div class="admin-section admin-showcase-card">
+      <div class="admin-showcase-head">
+        <div>
+          <h4 style="margin:0 0 3px">🚀 Launch Showcase (SA 2027 Demo Mode)</h4>
+          <p class="admin-help" style="margin:0">Populate Feed, Student Hustle, Events, Groups, Stories &amp; Explore with realistic South African &amp; isiZulu 2027 campus content so new signups never see an empty app.</p>
+        </div>
+        <span class="admin-showcase-pill ${isLaunchShowcaseActive() ? 'is-on' : 'is-off'}">${isLaunchShowcaseActive() ? 'LIVE · ON' : 'OFF'}</span>
+      </div>
+      ${window.UNIBO_LAUNCH_SHOWCASE ? (() => {
+        const sc = window.UNIBO_LAUNCH_SHOWCASE.getSummaryCounts();
+        return `<div class="admin-showcase-meta">${sc.profiles} SA profiles · ${sc.posts} Eng/isiZulu posts &amp; polls · ${sc.listings} Hustle listings · ${sc.events} events · ${sc.groups} squads · ${sc.stories} stories</div>`;
+      })() : ''}
+      <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
+        <button type="button" class="${isLaunchShowcaseActive() ? 'btn-outline' : 'btn-primary'}" style="flex:1" onclick="adminToggleLaunchShowcase(${isLaunchShowcaseActive() ? 'false' : 'true'})">${isLaunchShowcaseActive() ? 'Turn OFF Launch Showcase' : 'Turn ON Launch Showcase'}</button>
+        <button type="button" class="btn-outline" onclick="closeModal();openAdminMapLabelsDirectory()">${uiIcon('map', 14)} Map Labels</button>
+      </div>
     </div>
 
     <div class="admin-section">
