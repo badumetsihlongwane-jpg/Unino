@@ -16409,12 +16409,7 @@ function renderRadarMap(moduleUsers, nearbyUsers, courseUsers, otherUsers, event
           updateMapDestinationPanel(_pendingMapDestination);
         }
 
-        if (!routeOnlyMode) {
-          CAMPUS_LOCATIONS.forEach(loc => {
-            const evts = eventsByLoc[loc.id] || [];
-            attachMapLibreMarker(loc.lng, loc.lat, createMapLibreMarkerHTML('pin', { emoji: loc.emoji, hasEvents: evts.length > 0, count: evts.length, label: loc.name, floating: true }), () => openLocationDetail(loc.id));
-          });
-        }
+        // Emoji campus-location pins removed from the radar: building code badges (A3, A5…) already mark every building and show event counts
 
         const canRevealStudents = isCurrentUserVerified();
         const usersToPlot = (routeOnlyMode || !locSharingOn || !canRevealStudents) ? [] : [...moduleUsers, ...nearbyUsers, ...courseUsers, ...otherUsers];
@@ -16521,7 +16516,7 @@ function renderRadarMap(moduleUsers, nearbyUsers, courseUsers, otherUsers, event
         } catch (_) { }
 
         if (_mapLibreMap !== mapRef) return;
-        try { mountCampusLocationLabels(mapRef); } catch (_) { }
+        // Named campus text labels disabled — duplicated the building code badges
         mountCampusGeoJsonLayers(mapRef).catch(() => { });
         if (typeof _pendingRadarPlotFn === 'function') {
           const fn = _pendingRadarPlotFn;
@@ -17122,7 +17117,8 @@ function getCampusBuildingMeta(rawCode = '') {
     : String(aliasesRaw || '').split(',').map(a => a.trim()).filter(Boolean);
   const note = String(overrides.note !== undefined ? overrides.note : (defaults.note || '')).trim();
   const customBadge = String(overrides.mapBadge !== undefined ? overrides.mapBadge : (defaults.mapBadge || '')).trim();
-  const mapBadge = customBadge || (name ? `${code} · ${name}` : (code === 'D1-Pool' ? 'D1 · Pool' : (code === 'D2-Courts' ? 'D2 · Courts' : code)));
+  // Map badge stays the plain building code (old look); friendly names live in popups/search only
+  const mapBadge = customBadge || (code === 'D1-Pool' ? 'D1 · Pool' : (code === 'D2-Courts' ? 'D2 · Courts' : code));
   const displayTitle = name ? `${code} · ${name}` : mapBadge;
   const priority = Number(overrides.priority || defaults.priority || CAMPUS_BUILDING_BASE_PRIORITY[code] || (name ? 90 : 50));
   const searchText = [code, name, ...aliases, note].filter(Boolean).join(' ');
@@ -17677,7 +17673,7 @@ async function refreshCampusBuildingBadges(map) {
     const bEvents = getEventsForVenue(code, lat, lng);
     const hasEvts = bEvents.length > 0;
     const hasAlias = !!meta.name;
-    const badgeHTML = `<div class="building-map-badge ${hasEvts ? 'has-events' : ''} ${hasAlias ? 'has-alias' : ''}" data-name="${esc(code)}" title="${esc(meta.searchText)}">${esc(meta.mapBadge)}${hasEvts ? ` <span class="badge-event-pill">🎉 ${bEvents.length}</span>` : ''}</div>`;
+    const badgeHTML = `<div class="building-map-badge ${hasEvts ? 'has-events' : ''}" data-name="${esc(code)}" title="${esc(meta.searchText)}">${esc(meta.mapBadge)}${hasEvts ? ` <span class="badge-event-pill">🎉 ${bEvents.length}</span>` : ''}</div>`;
 
     const marker = attachCampusBuildingMarker(map, lng, lat, badgeHTML, () => {
       openCampusBuildingPopup(map, code, lng, lat);

@@ -5214,9 +5214,6 @@ body {
 }
 
 @media (display-mode: standalone) {
-  #hdr {
-    padding-top: max(10px, env(safe-area-inset-top)) !important;
-  }
   #nav {
     padding-bottom: max(8px, env(safe-area-inset-bottom)) !important;
   }
@@ -6309,12 +6306,8 @@ textarea,
 }
 
 /* ── iOS Safe-Area, Full-Screen PWA & Anti-Auto-Zoom Parity ── */
+/* Top safe-area is already applied once by .screen (var(--app-safe-top)); don't pad headers again */
 @supports (padding-top: env(safe-area-inset-top)) {
-  #hdr,
-  .chat-hdr,
-  .prof-hdr {
-    padding-top: max(10px, env(safe-area-inset-top));
-  }
   #bnav {
     padding-bottom: max(8px, env(safe-area-inset-bottom));
   }
