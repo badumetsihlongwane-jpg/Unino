@@ -74,12 +74,20 @@ jobs:
             'Content-Type': 'application/json'
           };
 
+          const healthRespBefore = await fetch('https://69dd474c000ed9db9d03.fra.appwrite.run/').catch(() => null);
+          const healthBefore = healthRespBefore ? await healthRespBefore.json().catch(() => ({})) : {};
+
           const listResp = await fetch(`${endpoint}/functions/${encodeURIComponent(functionId)}/variables`, {
             method: 'GET',
             headers
           });
           if (!listResp.ok) {
             const detail = await listResp.text().catch(() => '');
+            if ((listResp.status === 401 || listResp.status === 403) && healthBefore?.azureProfilePicturesReady && healthBefore?.azureMediaReady) {
+              console.log(`Bridge is already configured with Azure Storage (${JSON.stringify({ azureProfilePicturesReady: healthBefore.azureProfilePicturesReady, azureMediaReady: healthBefore.azureMediaReady })}).`);
+              console.log(`Skipping remote variable write because APPWRITE_API_KEY returned HTTP ${listResp.status} (needs functions.read/functions.write scope if you want CI to overwrite vars).`);
+              process.exit(0);
+            }
             console.error(`Failed to list Appwrite function variables (HTTP ${listResp.status}): ${detail.slice(0, 200)}`);
             process.exit(1);
           }
