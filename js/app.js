@@ -5080,6 +5080,7 @@ async function uploadMediaToAzure(file, folder = 'general') {
   const safeFileName = (uploadFile.name || `${cleanFolder}_${Date.now()}.${ext}`).replace(/[^a-zA-Z0-9._-]/g, '_');
   const base = getAppwriteBridgeBaseUrl();
   const fileBytes = Number(uploadFile.size || 0);
+  window._lastAzureUploadError = '';
 
   const tryProxyUpload = async () => {
     const dataUrl = await blobToDataUrl(uploadFile);
@@ -5093,6 +5094,7 @@ async function uploadMediaToAzure(file, folder = 'general') {
     if (proxyResp.ok && proxyJson?.result?.mediaUrl) {
       return proxyJson.result.mediaUrl;
     }
+    window._lastAzureUploadError = `proxy ${proxyResp.status}: ${proxyJson?.error || 'failed'}`;
     console.warn('Azure proxy upload failed:', proxyResp.status, proxyJson?.error || '');
     return null;
   };
@@ -5103,11 +5105,12 @@ async function uploadMediaToAzure(file, folder = 'general') {
       const proxyUrl = await tryProxyUpload();
       if (proxyUrl) return proxyUrl;
     } catch (eProxy) {
+      window._lastAzureUploadError = `proxy error: ${eProxy?.message || eProxy}`;
       console.warn('Azure fast proxy upload error, trying direct SAS PUT:', eProxy?.message || eProxy);
     }
   }
 
-  // Primary Large-File Path 2: Authenticated 15-min write-SAS direct PUT to Azure Blob Storage (up to 100MB videos)
+  // Primary Large-File Path 2: Authenticated 15-min write-SAS direct PUT to Azure Blob Storage (up to 100MB videos / 25MB 360° HD)
   try {
     const sasResp = await postToAppwriteBridge(`${base}/media/upload-url`, {
       folder: cleanFolder,
@@ -5130,11 +5133,15 @@ async function uploadMediaToAzure(file, folder = 'general') {
       if (putResp.ok || putResp.status === 201) {
         return sasJson.result.mediaUrl;
       }
-      console.warn('Azure direct PUT status:', putResp.status, await putResp.text().catch(() => ''));
+      const putText = await putResp.text().catch(() => '');
+      window._lastAzureUploadError = `Azure PUT ${putResp.status}: ${putText.slice(0, 120)}`;
+      console.warn('Azure direct PUT status:', putResp.status, putText);
     } else {
+      window._lastAzureUploadError = `SAS ${sasResp.status}: ${sasJson?.error || 'denied'}`;
       console.warn('Azure SAS request failed:', sasResp.status, sasJson?.error || '');
     }
   } catch (e) {
+    window._lastAzureUploadError = `Azure direct PUT error: ${e?.message || e}`;
     console.warn('Azure direct upload failed, checking proxy fallback:', e?.message || e);
   }
 
@@ -5144,6 +5151,7 @@ async function uploadMediaToAzure(file, folder = 'general') {
       const proxyUrl = await tryProxyUpload();
       if (proxyUrl) return proxyUrl;
     } catch (e2) {
+      window._lastAzureUploadError = `proxy fallback error: ${e2?.message || e2}`;
       console.error('Azure proxy fallback error:', e2?.message || e2);
     }
   }
@@ -14657,17 +14665,25 @@ async function saveCampus360Config(cfg) {
   _campus360ConfigCache = cfg;
   try { localStorage.setItem('unibo_campus360_config', JSON.stringify(cfg)); } catch (_) { }
   if (!_isAdmin) return { savedLocalOnly: true };
-  try {
-    await db.collection('stats').doc('campus360_config').set({
-      scenes: cfg.scenes || {},
-      updatedBy: state.user?.uid || 'admin',
-      updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-    }, { merge: true });
-    return { savedRemote: true };
-  } catch (e) {
-    console.warn('Could not save 360 config to Firestore:', e);
-    return { savedLocalOnly: true, error: e?.message || String(e) };
+  const payload = {
+    scenes: cfg.scenes || {},
+    updatedBy: state.user?.uid || 'admin',
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+  };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await db.collection('stats').doc('campus360_config').set(payload, { merge: true });
+      return { savedRemote: true };
+    } catch (e) {
+      if (attempt === 0) {
+        await new Promise(r => setTimeout(r, 900));
+        continue;
+      }
+      console.warn('Could not save 360 config to Firestore:', e);
+      return { savedLocalOnly: true, error: e?.message || String(e) };
+    }
   }
+  return { savedLocalOnly: true };
 }
 
 function createWebGLEquirectRenderer(canvas) {
@@ -15184,6 +15200,7 @@ async function openCampus360Viewer(encodedFocus = '', options = {}) {
       savedSceneHdUrl,
       `${CAMPUS_360_HD_AZURE_BASE}${scene.hdFile}`,
       `${CAMPUS_360_HD_AZURE_BASE}${scene.id}_hd.jpg`,
+      `${CAMPUS_360_HD_AZURE_BASE}${scene.id}_hd.png`,
       `assets/tour360_hd/${scene.hdFile}`
     ].filter(Boolean)));
     let hdLoadedForScene = false;
@@ -15495,17 +15512,34 @@ async function openCampus360Viewer(encodedFocus = '', options = {}) {
       const files = Array.from(r2UploadInput.files || []);
       if (!files.length) return;
       if (!auth.currentUser) return toast('Sign in as admin to upload 360° HD media');
+      const normalizeSceneKey = str => String(str || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+      const matchSceneForFile = (fileName) => {
+        const raw = String(fileName || '').toLowerCase();
+        const norm = normalizeSceneKey(raw.replace(/\.[a-z0-9]+$/i, '').replace(/_?(hd|preview|360)$/i, ''));
+        return CAMPUS_360_SCENES.find(s =>
+          raw === s.hdFile.toLowerCase()
+          || raw === s.previewFile.toLowerCase()
+          || raw.includes(s.id.toLowerCase())
+          || norm === normalizeSceneKey(s.id)
+          || norm === normalizeSceneKey(s.name)
+          || (norm.length >= 4 && normalizeSceneKey(s.id).includes(norm))
+          || (norm.length >= 4 && norm.includes(normalizeSceneKey(s.name)))
+        ) || (files.length === 1 ? getScene() : null);
+      };
       try {
         toast(`Uploading ${files.length} 360° HD file${files.length > 1 ? 's' : ''} to Azure…`);
         let okCount = 0;
         let activeUploadedUrl = '';
+        let matchedNames = [];
         for (const file of files) {
           const rawName = String(file.name || '').toLowerCase();
           const mime = String(file.type || '').split(';')[0].trim().toLowerCase();
-          const ext = mime === 'image/png' ? 'png' : (mime === 'image/jpeg' || mime === 'image/jpg' || /\.jpe?g$/i.test(rawName)) ? 'jpg' : 'webp';
-          const matchedScene = CAMPUS_360_SCENES.find(s =>
-            rawName === s.hdFile.toLowerCase() || rawName.includes(s.id.toLowerCase())
-          ) || (files.length === 1 ? getScene() : null);
+          const ext = mime === 'image/png' || /\.png$/i.test(rawName)
+            ? 'png'
+            : (mime === 'image/jpeg' || mime === 'image/jpg' || /\.jpe?g$/i.test(rawName))
+              ? 'jpg'
+              : 'webp';
+          const matchedScene = matchSceneForFile(rawName);
           const targetName = matchedScene ? `${matchedScene.id}_hd.${ext}` : file.name;
           const uploadObj = (targetName && targetName !== file.name)
             ? new File([file], targetName, { type: file.type || (ext === 'jpg' ? 'image/jpeg' : ext === 'png' ? 'image/png' : 'image/webp') })
@@ -15516,23 +15550,34 @@ async function openCampus360Viewer(encodedFocus = '', options = {}) {
             if (matchedScene) {
               cfg.scenes[matchedScene.id] = cfg.scenes[matchedScene.id] || { northOffset: 0, showAutoGeo: true, pins: {} };
               cfg.scenes[matchedScene.id].hdUrl = uploadedUrl;
+              matchedNames.push(matchedScene.name);
               if (matchedScene.id === activeSceneId) activeUploadedUrl = uploadedUrl;
             }
           }
         }
         r2UploadInput.value = '';
         if (okCount > 0) {
-          await saveCampus360Config(cfg).catch(() => { });
-          toast(okCount === files.length
-            ? `Uploaded ${okCount} HD 360° file${okCount > 1 ? 's' : ''} to Azure & published live!`
-            : `Uploaded ${okCount}/${files.length} HD 360° files to Azure`);
-          stage._upgradeToHd?.(true, activeUploadedUrl || String(getSceneCfg()?.hdUrl || ''));
+          if (activeUploadedUrl) {
+            stage._upgradeToHd?.(true, activeUploadedUrl);
+          }
+          const saveRes = await saveCampus360Config(cfg);
+          if (!activeUploadedUrl) {
+            stage._upgradeToHd?.(true, String(getSceneCfg()?.hdUrl || ''));
+          }
+          if (saveRes?.savedRemote) {
+            toast(matchedNames.length
+              ? `HD 360° live on Azure for ${matchedNames.slice(0, 2).join(', ')}${matchedNames.length > 2 ? ` +${matchedNames.length - 2}` : ''}!`
+              : `Uploaded ${okCount}/${files.length} HD 360° file${okCount > 1 ? 's' : ''} to Azure!`);
+          } else {
+            toast(`Uploaded to Azure, but Firestore sync failed (${saveRes?.error || 'check admin login'}) — tap Save Live to retry.`);
+          }
         } else {
-          toast('Azure 360° upload failed — verify admin login & file size (<= 25MB WebP / 12MB JPEG)');
+          const detail = window._lastAzureUploadError ? ` (${window._lastAzureUploadError})` : '';
+          toast(`Azure 360° upload failed${detail}`);
         }
       } catch (e) {
         console.error(e);
-        toast('Azure 360° upload failed');
+        toast(`Azure 360° upload failed: ${e?.message || e}`);
       }
     };
   }
@@ -16444,9 +16489,9 @@ function renderRadarMap(moduleUsers, nearbyUsers, courseUsers, otherUsers, event
               minzoom: 15,
               filter: ['!=', ['get', 'hide_3d'], true],
               paint: {
-                'fill-extrusion-color': ['interpolate', ['linear'], ['coalesce', ['get', 'render_height'], 0], 0, '#d9d3c9', 60, '#c7b8a0', 120, '#b89e7a', 240, '#8f6f47'],
-                'fill-extrusion-height': ['interpolate', ['linear'], ['zoom'], 15, 0, 16, ['coalesce', ['get', 'render_height'], 0]],
-                'fill-extrusion-base': ['interpolate', ['linear'], ['zoom'], 15, 0, 16, ['coalesce', ['get', 'render_min_height'], 0]],
+                'fill-extrusion-color': ['interpolate', ['linear'], ['to-number', ['get', 'render_height'], 0], 0, '#d9d3c9', 60, '#c7b8a0', 120, '#b89e7a', 240, '#8f6f47'],
+                'fill-extrusion-height': ['interpolate', ['linear'], ['zoom'], 15, 0, 16, ['to-number', ['get', 'render_height'], 0]],
+                'fill-extrusion-base': ['interpolate', ['linear'], ['zoom'], 15, 0, 16, ['to-number', ['get', 'render_min_height'], 0]],
                 'fill-extrusion-opacity': 0.9
               }
             }, labelLayerId);
@@ -17507,6 +17552,7 @@ function mountCampusLocationLabels(map) {
     minzoom: 15,
     layout: {
       'text-field': ['get', 'name'],
+      'text-font': ['Noto Sans Regular'],
       'text-size': ['interpolate', ['linear'], ['zoom'], 15, 10, 18, 14],
       'text-anchor': 'center',
       'text-allow-overlap': true,
@@ -28969,7 +29015,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 minzoom: 15,
                 paint: {
                   'fill-extrusion-color': '#d9d3c9',
-                  'fill-extrusion-height': ['interpolate', ['linear'], ['zoom'], 15, 0, 16, ['coalesce', ['get', 'render_height'], 0]],
+                  'fill-extrusion-height': ['interpolate', ['linear'], ['zoom'], 15, 0, 16, ['to-number', ['get', 'render_height'], 0]],
                   'fill-extrusion-opacity': 0.6
                 }
               });

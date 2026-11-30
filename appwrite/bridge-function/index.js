@@ -10,7 +10,7 @@ import {
 } from 'node-appwrite';
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8' };
-const FUNCTION_VERSION = '2026-11-30-azure-apk-360-v16';
+const FUNCTION_VERSION = '2026-11-30-azure-apk-360-v17';
 const GITHUB_APK_RELEASE_API = 'https://api.github.com/repos/badumetsihlongwane-jpg/Unino/releases/tags/latest';
 const GITHUB_APK_DIRECT_URL = 'https://github.com/badumetsihlongwane-jpg/Unino/releases/latest/download/Unibo.apk';
 const AZURE_APK_BLOB_NAME = 'releases/Unibo-latest.apk';
@@ -731,7 +731,7 @@ async function ensureAzureBlobServiceCorsForUploads(cfg) {
       '  <Cors>',
       '    <CorsRule>',
       '      <AllowedOrigins>*</AllowedOrigins>',
-      '      <AllowedMethods>GET,HEAD,OPTIONS,PUT</AllowedMethods>',
+      '      <AllowedMethods>GET,HEAD,OPTIONS,PUT,POST</AllowedMethods>',
       '      <MaxAgeInSeconds>86400</MaxAgeInSeconds>',
       '      <ExposedHeaders>*</ExposedHeaders>',
       '      <AllowedHeaders>*</AllowedHeaders>',
@@ -832,10 +832,16 @@ async function createAzureMediaUploadSas(auth, { folder = 'general', contentType
 
   let blobName = '';
   let mediaUrl = '';
+  let proxyUrl = '';
   if (cleanFolder === 'tour360') {
     const safeFile = String(fileName || `scene_${Date.now()}.${spec.ext}`).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 96);
     blobName = `tour360/${safeFile}`;
-    mediaUrl = `${DEFAULT_BRIDGE_PUBLIC_URL}/media/tour360/${encodeURIComponent(safeFile)}`;
+    // Direct 5-year signed Azure Blob URL avoids Appwrite Function response size caps for 5-25MB HD panoramas
+    mediaUrl = generateAzureBlobSasUrl(cfg, cfg.mediaContainer, blobName, {
+      permissions: 'r',
+      ttlSeconds: 5 * 365 * 24 * 3600
+    });
+    proxyUrl = `${DEFAULT_BRIDGE_PUBLIC_URL}/media/tour360/${encodeURIComponent(safeFile)}`;
   } else {
     const rand = crypto.randomBytes(4).toString('hex');
     blobName = `${cleanFolder}/${safeUid}/${Date.now()}_${rand}.${spec.ext}`;
@@ -861,6 +867,7 @@ async function createAzureMediaUploadSas(auth, { folder = 'general', contentType
     kind: spec.kind,
     uploadUrl,
     mediaUrl,
+    ...(proxyUrl ? { proxyUrl } : {}),
     corsReady: !!corsCheck?.ready,
     ...(corsCheck?.ready ? {} : { corsDetail: corsCheck?.detail || `status-${corsCheck?.status || 'unknown'}` }),
     expiresInSeconds: 900
@@ -899,10 +906,15 @@ async function uploadMediaViaAzureProxy(auth, { folder = 'general', contentType 
 
   let blobName = '';
   let mediaUrl = '';
+  let proxyUrl = '';
   if (cleanFolder === 'tour360') {
     const safeFile = String(fileName || `scene_${Date.now()}.${spec.ext}`).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 96);
     blobName = `tour360/${safeFile}`;
-    mediaUrl = `${DEFAULT_BRIDGE_PUBLIC_URL}/media/tour360/${encodeURIComponent(safeFile)}`;
+    mediaUrl = generateAzureBlobSasUrl(cfg, cfg.mediaContainer, blobName, {
+      permissions: 'r',
+      ttlSeconds: 5 * 365 * 24 * 3600
+    });
+    proxyUrl = `${DEFAULT_BRIDGE_PUBLIC_URL}/media/tour360/${encodeURIComponent(safeFile)}`;
   } else {
     const rand = crypto.randomBytes(4).toString('hex');
     blobName = `${cleanFolder}/${safeUid}/${Date.now()}_${rand}.${spec.ext}`;
@@ -936,6 +948,7 @@ async function uploadMediaViaAzureProxy(auth, { folder = 'general', contentType 
     folder: cleanFolder,
     blobName,
     mediaUrl,
+    ...(proxyUrl ? { proxyUrl } : {}),
     contentType: spec.mime,
     kind: spec.kind,
     sizeBytes: buf.length
@@ -1131,23 +1144,25 @@ async function serveAzureTour360Proxy(req, res, fileName = '') {
   const cfg = getAzureBlobConfig();
   if (!cfg.ready) return json(req, res, 503, { ok: false, error: 'missing-azure-storage-config' });
   try {
-    const blobPath = `/${cfg.mediaContainer}/tour360/${clean}`;
-    const resp = await fetch(`${cfg.blobHost}${blobPath}`, {
-      method: 'GET',
-      headers: signAzureSharedKey(cfg, 'GET', blobPath)
+    const blobName = `tour360/${clean}`;
+    const blobPath = `/${cfg.mediaContainer}/${blobName}`;
+    // Lightweight HEAD check + 302 redirect to direct Azure Read-SAS URL (supports up to 100MB HD panoramas with zero Appwrite body size cap)
+    const headResp = await fetch(`${cfg.blobHost}${blobPath}`, {
+      method: 'HEAD',
+      headers: signAzureSharedKey(cfg, 'HEAD', blobPath)
     });
-    if (!resp.ok) {
-      return json(req, res, resp.status === 404 ? 404 : 502, { ok: false, error: 'tour360-fetch-failed', status: resp.status });
+    if (!headResp.ok) {
+      return json(req, res, headResp.status === 404 ? 404 : 502, { ok: false, error: 'tour360-fetch-failed', status: headResp.status });
     }
-    const buf = Buffer.from(await resp.arrayBuffer());
-    const ct = String(resp.headers.get('content-type') || 'image/webp').split(';')[0].trim() || 'image/webp';
-    const headers = {
-      'content-type': ct,
-      'cache-control': 'public, max-age=31536000, immutable',
+    const sasUrl = generateAzureBlobSasUrl(cfg, cfg.mediaContainer, blobName, {
+      permissions: 'r',
+      ttlSeconds: 24 * 3600
+    });
+    return res.send('', 302, {
+      Location: sasUrl,
+      'Cache-Control': 'public, max-age=3600',
       ...corsHeaders(req)
-    };
-    if (typeof res.binary === 'function') return res.binary(buf, 200, headers);
-    return res.send(buf, 200, headers);
+    });
   } catch (e) {
     return json(req, res, 502, { ok: false, error: 'tour360-proxy-error', detail: String(e?.message || e).slice(0, 120) });
   }
