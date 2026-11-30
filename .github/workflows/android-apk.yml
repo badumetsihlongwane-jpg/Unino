@@ -80,9 +80,10 @@ jobs:
 
       - name: Upload APK directly to Azure Blob Storage (when configured)
         run: |
-          node - <<'EOF'
-          const fs = require('node:fs');
-          const crypto = require('node:crypto');
+          node --input-type=module - <<'EOF'
+          import fs from 'node:fs';
+          import crypto from 'node:crypto';
+
           const conn = String(process.env.AZURE_STORAGE_CONNECTION_STRING || '').trim();
           const parsed = {};
           for (const part of conn.split(';')) {
@@ -96,49 +97,59 @@ jobs:
             console.log('Azure secrets not set in GitHub Actions; Appwrite Bridge /download/apk will auto-sync the release to Azure.');
             process.exit(0);
           }
+
           const container = 'app-media';
           const blobName = 'releases/Unibo-latest.apk';
           const blobHost = `https://${accountName}.blob.${endpointSuffix}`;
           const sha = String(process.env.GITHUB_SHA || '').slice(0, 7) || 'latest';
+          const syncedAt = new Date().toISOString();
           const buf = fs.readFileSync('Unibo.apk');
+
           const sign = (method, pathAndQuery, hdrs = {}, len = '') => {
             const h = { 'x-ms-date': new Date().toUTCString(), 'x-ms-version': '2023-11-03', ...hdrs };
-            const canonH = Object.keys(h).filter(k => k.toLowerCase().startsWith('x-ms-'))
+            const canonH = Object.keys(h)
+              .filter(k => k.toLowerCase().startsWith('x-ms-'))
               .map(k => [k.toLowerCase(), String(h[k]).trim()])
               .sort((a, b) => a[0].localeCompare(b[0]))
-              .map(([k, v]) => `\n${k}:${v}`).join('');
+              .map(([k, v]) => `${k}:${v}\n`)
+              .join('');
             const u = new URL(`${blobHost}${pathAndQuery}`);
             const params = Array.from(u.searchParams.entries())
               .map(([k, v]) => [k.toLowerCase(), v])
               .sort((a, b) => a[0].localeCompare(b[0]))
-              .map(([k, v]) => `\n${k}:${v}`).join('');
+              .map(([k, v]) => `\n${k}:${v}`)
+              .join('');
             const ct = h['Content-Type'] || '';
-            const cl = len ? String(len) : '';
-            const sts = `${method}\n\n\n${cl}\n\n${ct}\n\n\n\n\n\n\n${canonH.slice(1)}\n/${accountName}${u.pathname}${params}`;
+            const cl = (len === 0 || len === '0' || len === '') ? '' : String(len);
+            const sts = `${method.toUpperCase()}\n\n\n${cl}\n\n${ct}\n\n\n\n\n\n\n${canonH}/${accountName}${u.pathname}${params}`;
             const sig = crypto.createHmac('sha256', Buffer.from(accountKey, 'base64')).update(sts, 'utf8').digest('base64');
             return { ...h, Authorization: `SharedKey ${accountName}:${sig}` };
           };
-          (async () => {
-            const cPath = `/${container}?restype=container`;
-            await fetch(`${blobHost}${cPath}`, { method: 'PUT', headers: sign('PUT', cPath) }).catch(() => {});
-            const bPath = `/${container}/${blobName}`;
-            const put = await fetch(`${blobHost}${bPath}`, {
-              method: 'PUT',
-              headers: sign('PUT', bPath, {
-                'x-ms-blob-type': 'BlockBlob',
-                'x-ms-blob-content-disposition': 'attachment; filename="Unibo.apk"',
-                'x-ms-blob-cache-control': 'public, max-age=300',
-                'x-ms-meta-release-sha': sha,
-                'x-ms-meta-synced-at': new Date().toISOString(),
-                'Content-Type': 'application/vnd.android.package-archive',
-                'Content-Length': String(buf.length)
-              }, buf.length),
-              body: buf
-            });
-            if (!put.ok) {
-              console.error('Azure APK upload failed:', put.status, await put.text().catch(() => ''));
-              process.exit(1);
-            }
-            console.log(`Uploaded Unibo.apk (${buf.length} bytes, sha=${sha}) directly to Azure Blob Storage: ${container}/${blobName}`);
-          })();
+
+          const cPath = `/${container}?restype=container`;
+          const cPut = await fetch(`${blobHost}${cPath}`, { method: 'PUT', headers: sign('PUT', cPath) }).catch(() => null);
+          if (cPut && !cPut.ok && cPut.status !== 409) {
+            console.warn('Container check returned HTTP', cPut.status, await cPut.text().catch(() => ''));
+          }
+
+          const bPath = `/${container}/${blobName}`;
+          const put = await fetch(`${blobHost}${bPath}`, {
+            method: 'PUT',
+            headers: sign('PUT', bPath, {
+              'x-ms-blob-type': 'BlockBlob',
+              'x-ms-blob-content-disposition': 'attachment; filename="Unibo.apk"',
+              'x-ms-blob-cache-control': 'public, max-age=300',
+              'x-ms-meta-release_sha': sha,
+              'x-ms-meta-release_stamp': syncedAt,
+              'x-ms-meta-synced_at': syncedAt,
+              'Content-Type': 'application/vnd.android.package-archive',
+              'Content-Length': String(buf.length)
+            }, buf.length),
+            body: buf
+          });
+          if (!put.ok && put.status !== 201) {
+            console.error('Azure APK upload failed:', put.status, await put.text().catch(() => ''));
+            process.exit(1);
+          }
+          console.log(`Uploaded Unibo.apk (${buf.length} bytes, sha=${sha}) directly to Azure Blob Storage: ${container}/${blobName}`);
           EOF

@@ -10,7 +10,7 @@ import {
 } from 'node-appwrite';
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8' };
-const FUNCTION_VERSION = '2026-11-29-azure-apk-360-v15';
+const FUNCTION_VERSION = '2026-11-30-azure-apk-360-v16';
 const GITHUB_APK_RELEASE_API = 'https://api.github.com/repos/badumetsihlongwane-jpg/Unino/releases/tags/latest';
 const GITHUB_APK_DIRECT_URL = 'https://github.com/badumetsihlongwane-jpg/Unino/releases/latest/download/Unibo.apk';
 const AZURE_APK_BLOB_NAME = 'releases/Unibo-latest.apk';
@@ -1005,7 +1005,13 @@ async function ensureLatestApkInAzure(cfg, { forceCheck = false } = {}) {
       });
       if (headResp.ok) {
         azureExists = true;
-        azureStamp = String(headResp.headers.get('x-ms-meta-release-stamp') || headResp.headers.get('x-ms-meta-release-sha') || '').trim();
+        azureStamp = String(
+          headResp.headers.get('x-ms-meta-release_stamp')
+          || headResp.headers.get('x-ms-meta-release_sha')
+          || headResp.headers.get('x-ms-meta-release-stamp')
+          || headResp.headers.get('x-ms-meta-release-sha')
+          || ''
+        ).trim();
         azureSize = Number(headResp.headers.get('content-length') || 0);
       } else {
         azureExists = false;
@@ -1056,8 +1062,8 @@ async function ensureLatestApkInAzure(cfg, { forceCheck = false } = {}) {
               'x-ms-blob-type': 'BlockBlob',
               'x-ms-blob-content-disposition': 'attachment; filename="Unibo.apk"',
               'x-ms-blob-cache-control': 'public, max-age=300',
-              'x-ms-meta-release-stamp': stampToSave,
-              'x-ms-meta-synced-at': new Date().toISOString(),
+              'x-ms-meta-release_stamp': stampToSave,
+              'x-ms-meta-synced_at': new Date().toISOString(),
               'Content-Type': 'application/vnd.android.package-archive',
               'Content-Length': String(buf.length)
             }, buf.length),
