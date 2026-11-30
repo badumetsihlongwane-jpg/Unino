@@ -14766,8 +14766,22 @@ function createWebGLEquirectRenderer(canvas) {
   return {
     setImage(img) {
       try {
+        // Downscale 8K HD panoramas on GPUs whose MAX_TEXTURE_SIZE is smaller (older phones = 4096)
+        let source = img;
+        const maxTex = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 4096;
+        const srcW = img.naturalWidth || img.width || 0;
+        const srcH = img.naturalHeight || img.height || 0;
+        if (srcW > maxTex || srcH > maxTex) {
+          const scale = Math.min(maxTex / srcW, maxTex / srcH);
+          const c = document.createElement('canvas');
+          c.width = Math.max(1, Math.floor(srcW * scale));
+          c.height = Math.max(1, Math.floor(srcH * scale));
+          c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+          source = c;
+        }
         gl.bindTexture(gl.TEXTURE_2D, tex);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+        if (gl.getError() !== gl.NO_ERROR) throw new Error('texImage2D failed');
         hasTexture = true;
         return true;
       } catch (e) {
@@ -15512,19 +15526,27 @@ async function openCampus360Viewer(encodedFocus = '', options = {}) {
       const files = Array.from(r2UploadInput.files || []);
       if (!files.length) return;
       if (!auth.currentUser) return toast('Sign in as admin to upload 360° HD media');
+      if (files.some(f => /^[0-5]\.(jpe?g|png|webp)$/i.test(String(f.name || '')))) {
+        r2UploadInput.value = '';
+        return toast('Those are raw cube faces (0–5.jpg). Upload the stitched <scene>_hd.webp files instead.');
+      }
       const normalizeSceneKey = str => String(str || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
       const matchSceneForFile = (fileName) => {
         const raw = String(fileName || '').toLowerCase();
-        const norm = normalizeSceneKey(raw.replace(/\.[a-z0-9]+$/i, '').replace(/_?(hd|preview|360)$/i, ''));
-        return CAMPUS_360_SCENES.find(s =>
+        const base = raw.replace(/\.[a-z0-9]+$/i, '');
+        // Raw cubemap faces (0.jpg..5.jpg) are NOT panoramas — they must be stitched first
+        if (/^[0-5]$/.test(base)) return null;
+        const norm = normalizeSceneKey(base.replace(/_?(hd|preview|360)$/i, ''));
+        // 1) exact filename / exact id / exact name — longest ids first so north_eastern_* never collides with north_east_*
+        const byIdLen = [...CAMPUS_360_SCENES].sort((a, b) => b.id.length - a.id.length);
+        const exact = byIdLen.find(s =>
           raw === s.hdFile.toLowerCase()
           || raw === s.previewFile.toLowerCase()
-          || raw.includes(s.id.toLowerCase())
           || norm === normalizeSceneKey(s.id)
           || norm === normalizeSceneKey(s.name)
-          || (norm.length >= 4 && normalizeSceneKey(s.id).includes(norm))
-          || (norm.length >= 4 && norm.includes(normalizeSceneKey(s.name)))
-        ) || (files.length === 1 ? getScene() : null);
+        ) || byIdLen.find(s => normalizeSceneKey(raw).startsWith(normalizeSceneKey(s.id)));
+        if (exact) return exact;
+        return files.length === 1 ? getScene() : null;
       };
       try {
         toast(`Uploading ${files.length} 360° HD file${files.length > 1 ? 's' : ''} to Azure…`);
