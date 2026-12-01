@@ -2275,9 +2275,12 @@ function isLocationSharingEnabled(profile = state.profile) {
 
 function getUserCoords(profile = {}) {
   if (!isLocationSharingEnabled(profile)) return null;
-  const lat = Number(profile?.geoLat);
-  const lng = Number(profile?.geoLng);
-  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  const rawLat = profile?.geoLat;
+  const rawLng = profile?.geoLng;
+  if (rawLat === null || rawLat === undefined || rawLat === '' || rawLng === null || rawLng === undefined || rawLng === '') return null;
+  const lat = Number(rawLat);
+  const lng = Number(rawLng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || (Math.abs(lat) < 0.0001 && Math.abs(lng) < 0.0001)) return null;
   return { lat, lng };
 }
 
@@ -2328,14 +2331,25 @@ function getNearbySignal(meProfile = {}, otherProfile = {}) {
 }
 
 const NWU_MAHIKENG_CENTER = { lat: -25.8266, lng: 25.6095 };
+let _radarMapViewMode = 'location'; // 'location' | 'campus'
+let _lastFreshGpsAt = 0;
 
 function getRadarCenterCoords() {
   const userCoords = getUserCoords(state.profile);
-  // Keep Campus Map anchored to NWU Mahikeng Campus on open unless the student is near MC (<= 15 km)
-  if (userCoords && distanceKmBetween(userCoords, NWU_MAHIKENG_CENTER) <= 15) {
-    return userCoords;
-  }
+  // Always honor the user's real GPS location when available; only fall back to NWU Mahikeng Campus when no GPS is saved
+  if (userCoords) return userCoords;
   return { ...NWU_MAHIKENG_CENTER };
+}
+
+function updateMapViewSwitchButtons(mode = _radarMapViewMode) {
+  const hasRealGps = !!getUserCoords(state.profile);
+  const effectiveMode = mode === 'campus' || !hasRealGps ? 'campus' : 'location';
+  document.querySelectorAll('.map-campus-btn').forEach(btn => {
+    btn.classList.toggle('is-active', effectiveMode === 'campus');
+  });
+  document.querySelectorAll('.map-recenter-btn').forEach(btn => {
+    btn.classList.toggle('is-active', effectiveMode === 'location');
+  });
 }
 
 function getLocationPromptKey(uid = '') {
@@ -2377,7 +2391,7 @@ async function toggleLocationSharing(enabled) {
 }
 
 async function saveCurrentGpsLocation(options = {}) {
-  const { silent = false, enabling = false } = options;
+  const { silent = false, enabling = false, forceFresh = false } = options;
   if (!state.user || !navigator.geolocation) {
     if (!silent) toast('GPS location is not available on this device');
     return null;
@@ -2391,8 +2405,8 @@ async function saveCurrentGpsLocation(options = {}) {
     const coords = await new Promise((resolve, reject) => {
       navigator.geolocation.getCurrentPosition(resolve, reject, {
         enableHighAccuracy: true,
-        maximumAge: 60000,
-        timeout: 10000
+        maximumAge: forceFresh ? 0 : 30000,
+        timeout: 12000
       });
     });
     const lat = Number(coords.coords.latitude.toFixed(6));
@@ -2401,30 +2415,58 @@ async function saveCurrentGpsLocation(options = {}) {
       const dist = distanceKmBetween({ lat, lng }, { lat: loc.lat, lng: loc.lng });
       return !best || dist < best.distanceKm ? { ...loc, distanceKm: dist } : best;
     }, null);
+    const campusAddressFallback = (nearestCampus && nearestCampus.distanceKm <= 3) ? nearestCampus.name : '';
     const updates = {
       geoLat: lat,
       geoLng: lng,
       geoSource: 'gps',
       locationSharingEnabled: true,
       geoUpdatedAt: FieldVal.serverTimestamp(),
-      address: state.profile?.address || nearestCampus?.name || ''
+      address: state.profile?.address || campusAddressFallback
     };
     await db.collection('users').doc(state.user.uid).update(updates);
     Object.assign(state.profile, {
       ...updates,
       geoUpdatedAt: new Date()
     });
+    _lastFreshGpsAt = Date.now();
+    _radarMapViewMode = 'location';
     localStorage.setItem(getLocationPromptKey(state.user.uid), 'granted');
     const statusEl = $('#gps-location-status');
     if (statusEl) statusEl.textContent = `GPS saved: ${lat}, ${lng}`;
-    if (state.page === 'explore') loadExploreUsers();
-    if (!silent) toast('Location saved. Unibo will not track you continuously.');
+    if (state.page === 'explore') {
+      if (typeof window._reapplyRadarFilter === 'function') window._reapplyRadarFilter();
+      loadExploreUsers();
+    }
+    if (!silent) toast('Location updated to your current GPS.');
     return { lat, lng };
   } catch (err) {
     if (await recoverInvalidSession(err, 'GPS save failed')) return null;
     console.error(err);
     if (!silent) openLocationHelpModal(getLocationErrorMessage(err));
     return null;
+  }
+}
+
+function focusMapOnCampus() {
+  _radarMapViewMode = 'campus';
+  updateMapViewSwitchButtons('campus');
+  if (_mapLibreMap && typeof _mapLibreMap.flyTo === 'function') {
+    _mapLibreMap.flyTo({
+      center: [NWU_MAHIKENG_CENTER.lng, NWU_MAHIKENG_CENTER.lat],
+      zoom: 16.6,
+      pitch: 48,
+      bearing: -17.6,
+      speed: 1.4
+    });
+    if (_radarMapStyleLoaded && (!_campusBuildingMarkers || !_campusBuildingMarkers.length)) {
+      mountCampusGeoJsonLayers(_mapLibreMap).catch(() => { });
+    } else if (typeof _scheduleCampusBadgeDeclutter === 'function') {
+      setTimeout(() => { try { _scheduleCampusBadgeDeclutter(); } catch (_) { } }, 280);
+    }
+    syncRadarOverlayToUser();
+  } else if (_leafletMap && typeof _leafletMap.flyTo === 'function') {
+    _leafletMap.flyTo([NWU_MAHIKENG_CENTER.lat, NWU_MAHIKENG_CENTER.lng], 16);
   }
 }
 
@@ -2435,15 +2477,38 @@ async function recenterMapToUserLocation() {
   }
   const btns = document.querySelectorAll('.map-recenter-btn');
   btns.forEach(b => b.classList.add('loading'));
+  const wasCampusMode = _radarMapViewMode === 'campus';
+  _radarMapViewMode = 'location';
+  updateMapViewSwitchButtons('location');
+
+  const flyToPoint = (pt) => {
+    if (!pt || !Number.isFinite(pt.lat) || !Number.isFinite(pt.lng)) return;
+    if (_mapLibreMap && typeof _mapLibreMap.flyTo === 'function') {
+      _mapLibreMap.flyTo({ center: [pt.lng, pt.lat], zoom: 16.8, pitch: 42, speed: 1.35 });
+    } else if (_leafletMap && typeof _leafletMap.flyTo === 'function') {
+      _leafletMap.flyTo([pt.lat, pt.lng], 16.5);
+    }
+  };
+
   try {
-    const coords = await saveCurrentGpsLocation({ silent: false });
-    const finalCoords = coords || getUserCoords(state.profile);
-    if (finalCoords && Number.isFinite(finalCoords.lat) && Number.isFinite(finalCoords.lng)) {
-      if (_mapLibreMap && typeof _mapLibreMap.flyTo === 'function') {
-        _mapLibreMap.flyTo({ center: [finalCoords.lng, finalCoords.lat], zoom: 17.5, speed: 1.2 });
-      } else if (_leafletMap && typeof _leafletMap.flyTo === 'function') {
-        _leafletMap.flyTo([finalCoords.lat, finalCoords.lng], 17);
+    const savedCoords = getUserCoords(state.profile);
+    const hasRecentFix = !!savedCoords && (Date.now() - _lastFreshGpsAt) < 45000;
+    if (wasCampusMode && hasRecentFix) {
+      flyToPoint(savedCoords);
+      syncRadarOverlayToUser();
+      const freshCoords = await saveCurrentGpsLocation({ silent: true, forceFresh: true });
+      if (freshCoords && distanceKmBetween(savedCoords, freshCoords) > 0.03) {
+        flyToPoint(freshCoords);
       }
+      return;
+    }
+    const coords = await saveCurrentGpsLocation({ silent: false, forceFresh: true });
+    const finalCoords = coords || getUserCoords(state.profile);
+    if (finalCoords) {
+      if (typeof window._reapplyRadarFilter === 'function') window._reapplyRadarFilter();
+      flyToPoint(finalCoords);
+      syncRadarOverlayToUser();
+      updateMapViewSwitchButtons('location');
     }
   } catch (e) {
     console.warn('recenter error', e);
@@ -15829,7 +15894,6 @@ function renderRadarView() {
       <button type="button" class="radar-quick-btn" onclick="openCampus360Viewer()">${uiIcon('eye360', 14)} 360° Tour</button>
       <button type="button" class="radar-quick-btn" onclick="openResidencesView()">${uiIcon('building', 14)} Residences (650)</button>
       <button type="button" class="radar-quick-btn" onclick="openCreateEvent()">${uiIcon('pin', 14)} Pin Event</button>
-      <button type="button" class="radar-quick-btn" onclick="recenterMapToUserLocation()">${uiIcon('locate', 14)} My GPS</button>
       ${_isAdmin ? `<button type="button" class="radar-quick-btn is-admin-btn" onclick="openAdminMapLabelsDirectory()">✏️ Map Labels</button>` : ''}
     </div>
     <div class="radar-map-wrap">
@@ -15840,12 +15904,18 @@ function renderRadarView() {
         <div class="radar-ring r1"></div>
         <div class="radar-sweep-anim"></div>
       </div>
-      <button type="button" class="map-recenter-btn" onclick="recenterMapToUserLocation()" title="My Location" aria-label="Update location to current">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-          <circle cx="12" cy="12" r="3"></circle>
-          <path d="M12 2v3m0 14v3M2 12h3m14 0h3"></path>
-        </svg>
-      </button>
+      <div class="map-view-controls">
+        <button type="button" class="map-campus-btn" onclick="focusMapOnCampus()" title="Go to NWU Campus" aria-label="Go to NWU Campus">
+          ${uiIcon('building', 15)}
+          <span>Campus</span>
+        </button>
+        <button type="button" class="map-recenter-btn" onclick="recenterMapToUserLocation()" title="My Location" aria-label="Update location to current">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M12 2v3m0 14v3M2 12h3m14 0h3"></path>
+          </svg>
+        </button>
+      </div>
     </div>
     <div id="map-route-panel" class="map-route-panel" style="display:none"></div>
     <div id="radar-dynamic"></div>
@@ -16352,11 +16422,15 @@ function syncRadarOverlayToUser() {
   const overlay = document.getElementById('radar-overlay');
   const wrap = document.querySelector('.radar-map-wrap');
   if (!overlay || !wrap) return;
+  const myCoords = getUserCoords(state.profile);
+  if (!isLocationSharingEnabled(state.profile) || !myCoords) {
+    overlay.style.visibility = 'hidden';
+    return;
+  }
   const rect = wrap.getBoundingClientRect();
   let x = Math.round(rect.width / 2);
   let y = Math.round(rect.height / 2);
-  const myCoords = getUserCoords(state.profile) || getRadarCenterCoords();
-  if (_mapLibreMap && typeof _mapLibreMap.project === 'function' && Number.isFinite(myCoords?.lat) && Number.isFinite(myCoords?.lng)) {
+  if (_mapLibreMap && typeof _mapLibreMap.project === 'function') {
     try {
       const projected = _mapLibreMap.project([myCoords.lng, myCoords.lat]);
       const canvasRect = _mapLibreMap.getCanvas()?.getBoundingClientRect?.();
@@ -16366,8 +16440,12 @@ function syncRadarOverlayToUser() {
       }
     } catch (_) { }
   }
-  overlay.style.left = `${x}px`;
-  overlay.style.top = `${y}px`;
+  const outOfView = x < -180 || x > rect.width + 180 || y < -180 || y > rect.height + 180;
+  overlay.style.visibility = outOfView ? 'hidden' : 'visible';
+  if (!outOfView) {
+    overlay.style.left = `${x}px`;
+    overlay.style.top = `${y}px`;
+  }
 }
 
 function setRadarRouteFilterState(active = false) {
@@ -16383,7 +16461,11 @@ function renderRadarMap(moduleUsers, nearbyUsers, courseUsers, otherUsers, event
     if (!el) return;
     clearActiveMapRoute({ clearPending: false });
 
-    const center = getRadarCenterCoords();
+    const myCoords = getUserCoords(state.profile);
+    const center = _radarMapViewMode === 'campus'
+      ? { ...NWU_MAHIKENG_CENTER }
+      : (myCoords || { ...NWU_MAHIKENG_CENTER });
+    updateMapViewSwitchButtons(_radarMapViewMode);
     const routeOnlyMode = !!_pendingMapRoute;
     setRadarRouteFilterState(routeOnlyMode);
 
@@ -16392,8 +16474,10 @@ function renderRadarMap(moduleUsers, nearbyUsers, courseUsers, otherUsers, event
         if (_mapLibreMap !== mapRef) return;
         clearRadarMapMarkers();
         const locSharingOn = isLocationSharingEnabled(state.profile);
-        if (locSharingOn) {
-          attachMapLibreMarker(center.lng, center.lat, createMapLibreMarkerHTML('me'));
+        const liveMyCoords = getUserCoords(state.profile);
+        // Only place the user's own avatar marker at their true GPS coordinates — never falsely at campus
+        if (locSharingOn && liveMyCoords) {
+          attachMapLibreMarker(liveMyCoords.lng, liveMyCoords.lat, createMapLibreMarkerHTML('me'));
         }
         syncRadarOverlayToUser();
 
@@ -16413,13 +16497,14 @@ function renderRadarMap(moduleUsers, nearbyUsers, courseUsers, otherUsers, event
 
         const canRevealStudents = isCurrentUserVerified();
         const usersToPlot = (routeOnlyMode || !locSharingOn || !canRevealStudents) ? [] : [...moduleUsers, ...nearbyUsers, ...courseUsers, ...otherUsers];
-        const occupiedPoints = [{ lat: center.lat, lng: center.lng }];
+        const occupiedPoints = liveMyCoords ? [{ lat: liveMyCoords.lat, lng: liveMyCoords.lng }] : [];
         usersToPlot.forEach(u => {
           const coords = getUserCoords(u);
           if (!coords) return;
-          const distanceKm = distanceKmBetween(center, coords);
-          if (distanceKm > 25) return;
-          const displayPoint = resolveMapPoint(coords, occupiedPoints, center);
+          const nearCampus = distanceKmBetween(NWU_MAHIKENG_CENTER, coords) <= 25;
+          const nearMe = liveMyCoords ? distanceKmBetween(liveMyCoords, coords) <= 25 : false;
+          if (!nearCampus && !nearMe) return;
+          const displayPoint = resolveMapPoint(coords, occupiedPoints, liveMyCoords || null);
           const cls = u.proximity === 'module' ? 'pin-module' : (u.proximity === 'nearby' || u.proximity === 'course') ? 'pin-campus' : 'pin-far';
           attachMapLibreMarker(displayPoint.lng, displayPoint.lat, createMapLibreMarkerHTML('user', { photoURL: u.photoURL, label: u.displayName, cls: `${cls} pin-exact` }), () => showUserPreview(u.id));
         });
@@ -16695,8 +16780,11 @@ async function showUserPreview(uid) {
     if (!user) return;
     const isFriend = (state.profile?.friends || []).includes(uid);
     const isPending = (state.profile?.sentRequests || []).includes(uid);
+    const theyRequested = !isMe && !isFriend && (state.profile?.friendRequests || []).some(r => r.uid === uid);
     const allowsAnon = allowAnonymousDMsFor(user);
     const modules = normalizeModules(user.modules || []);
+    const myModuleSet = new Set(normalizeModules(state.profile?.modules || []).map(x => x.toUpperCase()));
+    const sharedModules = !isMe ? modules.filter(m => myModuleSet.has(m.toUpperCase())) : [];
     const interests = normalizeInterests(user.interests || []);
     const myInterestSet = new Set(normalizeInterests(state.profile?.interests || []).map(x => x.toLowerCase()));
     const matchInfo = isMe ? null : buildStudentMatchSummary(state.profile, user);
@@ -16705,16 +16793,20 @@ async function showUserPreview(uid) {
     const distanceText = !isMe && myCoords && theirCoords ? formatDistanceText(distanceKmBetween(myCoords, theirCoords)) : '';
     const statusLabel = user.status === 'online' ? 'Online' : (user.status === 'study' ? 'Studying' : '');
     const subParts = [user.major || user.course || 'NWU Student', user.year || ''].filter(Boolean);
-    const metaParts = [
-      statusLabel ? (user.status === 'online' ? `🟢 ${statusLabel}` : `📚 ${statusLabel}`) : '',
-      user.university || '',
-      distanceText ? `🧭 ${distanceText}` : ''
-    ].filter(Boolean);
+    const friendCount = Array.isArray(user.friends) ? user.friends.length : 0;
+    const quickPills = [
+      distanceText ? { icon: 'compass', text: distanceText } : null,
+      sharedModules.length ? { icon: 'sparkle', text: `${sharedModules.length} shared module${sharedModules.length > 1 ? 's' : ''}`, accent: true } : null,
+      user.university ? { icon: 'building', text: user.university } : null,
+      !sharedModules.length && modules.length ? { icon: 'book', text: `${modules.length} module${modules.length > 1 ? 's' : ''}` } : null,
+      friendCount > 0 ? { icon: 'users', text: `${friendCount} friend${friendCount > 1 ? 's' : ''}` } : null
+    ].filter(Boolean).slice(0, 3);
     const resolvedPhoto = resolveDisplayPhotoUrl(user.photoURL);
     const inSameDmChat = !!_activeChatConvoId && window._activeChatPartner?.uid === uid && document.getElementById('chat-view')?.classList.contains('active');
     const avatarClickAction = isMe
       ? `onclick="closeModal();openOwnProfilePhotoSheet()" title="View or change your profile picture"`
       : (resolvedPhoto ? `onclick="viewImage('${escJs(resolvedPhoto)}')" title="Tap to view full photo"` : '');
+    const accentHex = typeof colorFor === 'function' ? colorFor(user.displayName || uid) : '#5B52E0';
 
     const hasModulesTab = isMe || modules.length > 0;
     const activeTab = (preserveTab && hasModulesTab && _activeUserPreviewTab === 'modules') ? 'modules' : 'overview';
@@ -16723,6 +16815,14 @@ async function showUserPreview(uid) {
     const overviewHtml = `
       ${matchInfo ? renderStudentMatchCardHtml(matchInfo, { compact: true }) : ''}
       ${user.bio ? `<div class="user-preview-bio">${esc(user.bio)}</div>` : ''}
+      ${sharedModules.length ? `
+        <div class="user-preview-section">
+          <div class="user-preview-section-label">Shared Classes</div>
+          <div class="user-preview-chips">
+            ${sharedModules.slice(0, 8).map(m => `<button type="button" class="module-chip clickable is-shared" onclick="closeModal();openModuleFeed('${escJs(m)}')" title="View discussions for ${esc(m)}">${esc(m)}</button>`).join('')}
+          </div>
+        </div>
+      ` : ''}
       ${interests.length ? `
         <div class="user-preview-section">
           <div class="user-preview-section-label">Interests</div>
@@ -16731,8 +16831,7 @@ async function showUserPreview(uid) {
           </div>
         </div>
       ` : ''}
-      ${!matchInfo && !user.bio && !interests.length ? `<div class="user-preview-empty">${isMe ? 'Add a short bio or interests in Edit Profile so classmates can connect.' : 'No bio or interests added yet.'}</div>` : ''}
-      ${metaParts.length ? `<div class="user-preview-meta-strip">${metaParts.map(p => `<span>${esc(p)}</span>`).join('')}</div>` : ''}
+      ${!matchInfo && !user.bio && !interests.length && !sharedModules.length ? `<div class="user-preview-empty">${isMe ? 'Add a short bio or interests in Edit Profile so classmates can connect.' : 'No bio or interests added yet.'}</div>` : ''}
     `;
 
     const modulesHtml = `
@@ -16752,7 +16851,7 @@ async function showUserPreview(uid) {
           <div class="user-preview-chips">
             ${modules.slice(0, 14).map(m => isMe
               ? `<button type="button" class="module-chip clickable" onclick="closeModal();openTimetableModal('${uid}','${escJs(m)}')" title="View timetable for ${esc(m)}">${esc(m)}</button>`
-              : `<button type="button" class="module-chip clickable" onclick="closeModal();openModuleFeed('${escJs(m)}')" title="View discussions for ${esc(m)}">${esc(m)}</button>`
+              : `<button type="button" class="module-chip clickable ${myModuleSet.has(m.toUpperCase()) ? 'is-shared' : ''}" onclick="closeModal();openModuleFeed('${escJs(m)}')" title="View discussions for ${esc(m)}">${esc(m)}</button>`
             ).join('')}
             ${modules.length > 14 ? `<span class="module-chip" style="opacity:0.65">+${modules.length - 14} more</span>` : ''}
           </div>
@@ -16760,33 +16859,43 @@ async function showUserPreview(uid) {
       ` : `<div class="user-preview-empty">${isMe ? 'No modules added yet. Add yours in Edit Profile → Academics.' : 'No modules listed yet.'}</div>`}
     `;
 
+    const actionsHtml = isMe
+      ? `<button type="button" class="btn-primary btn-sm" onclick="closeModal();openEditProfile()">${uiIcon('edit', 14)} Edit Profile</button>
+         <button type="button" class="btn-outline btn-sm" onclick="closeModal();openProfile('${uid}')">Full Profile ${uiIcon('arrowRight', 13)}</button>`
+      : `${!inSameDmChat && isFriend ? `<button type="button" class="btn-primary btn-sm" onclick="closeModal();startChat('${uid}','${escJs(user.displayName || 'Student')}','${escJs(user.photoURL || '')}')">${uiIcon('message', 14)} Message</button>` : ''}
+         ${theyRequested ? `<button type="button" class="btn-primary btn-sm" onclick="acceptFriendRequest('${uid}','${escJs(user.displayName || 'Student')}','${escJs(user.photoURL || '')}');closeModal()">${uiIcon('check', 14)} Accept Friend</button>` : ''}
+         ${!isFriend && !isPending && !theyRequested ? `<button type="button" class="btn-primary btn-sm" onclick="closeModal();sendFriendRequest('${uid}','${escJs(user.displayName || 'Student')}','${escJs(user.photoURL || '')}')">${uiIcon('user', 14)} Add Friend</button>` : ''}
+         ${!isFriend && isPending ? `<button type="button" class="btn-outline btn-sm" disabled style="opacity:0.7">${uiIcon('clock', 13)} Requested</button>` : ''}
+         ${!inSameDmChat && !isFriend && allowsAnon ? `<button type="button" class="btn-outline btn-sm anon-msg-btn" onclick="closeModal();startAnonChat('${uid}','${escJs(user.displayName || 'Student')}','${escJs(user.photoURL || '')}', true)">${uiIcon('ghost', 14)} Whisper</button>` : ''}
+         <button type="button" class="btn-secondary btn-sm" onclick="closeModal();openProfile('${uid}')">Full Profile ${uiIcon('arrowRight', 13)}</button>`;
+
     openModal(`
-      <div class="modal-header user-preview-header" data-preview-uid="${esc(uid)}">
-        <h2>${isMe ? 'Your Profile' : 'Student Profile'}</h2>
-        <button class="icon-btn" onclick="closeModal()" aria-label="Close">&times;</button>
+      <div class="modal-header user-preview-banner" data-preview-uid="${esc(uid)}" style="--up-accent:${esc(accentHex)}">
+        <div class="user-preview-banner-left">
+          ${statusLabel
+            ? `<span class="user-preview-status-pill is-${user.status === 'online' ? 'online' : 'study'}"><span class="up-status-dot"></span>${esc(statusLabel)}</span>`
+            : `<span class="user-preview-status-pill is-neutral">${isMe ? 'Your Profile' : (isFriend ? 'Friend' : 'Campus Profile')}</span>`}
+        </div>
+        <button type="button" class="user-preview-close" onclick="closeModal()" aria-label="Close">&times;</button>
       </div>
       <div class="modal-body user-preview-modal">
         <div class="user-preview-hero">
           <div class="user-preview-avatar-wrap" style="cursor:${(isMe || resolvedPhoto) ? 'pointer' : 'default'}" ${avatarClickAction}>
-            ${avatar(user.displayName || 'Student', user.photoURL, 'avatar-lg')}
-            ${(isMe || resolvedPhoto) ? `<span class="user-preview-avatar-badge" title="${isMe ? 'Edit photo' : 'View photo'}">${isMe ? uiIcon('edit', 11) : uiIcon('search', 11)}</span>` : ''}
+            ${avatar(user.displayName || 'Student', user.photoURL, 'avatar-xl')}
+            ${(isMe || resolvedPhoto) ? `<span class="user-preview-avatar-badge" title="${isMe ? 'Edit photo' : 'View full photo'}">${isMe ? uiIcon('edit', 12) : uiIcon('search', 12)}</span>` : ''}
           </div>
           <div class="user-preview-identity">
             <div class="user-preview-name">${esc(user.displayName || 'Student')}${verifiedBadge(uid)}</div>
             <div class="user-preview-sub">${esc(subParts.join(' · '))}</div>
           </div>
+          ${quickPills.length ? `
+            <div class="user-preview-pills">
+              ${quickPills.map(p => `<span class="user-preview-pill ${p.accent ? 'is-accent' : ''}">${uiIcon(p.icon, 12)}<span>${esc(p.text)}</span></span>`).join('')}
+            </div>
+          ` : ''}
         </div>
 
-        <div class="user-preview-actions-row">
-          ${isMe
-            ? `<button type="button" class="btn-primary btn-sm" onclick="closeModal();openEditProfile()">Edit Profile</button>
-               <button type="button" class="btn-outline btn-sm" onclick="closeModal();openProfile('${uid}')">Full Profile →</button>`
-            : `${!inSameDmChat && isFriend ? `<button type="button" class="btn-primary btn-sm" onclick="closeModal();startChat('${uid}','${escJs(user.displayName || 'Student')}','${escJs(user.photoURL || '')}')">Message</button>` : ''}
-               ${!inSameDmChat && !isFriend && allowsAnon ? `<button type="button" class="btn-outline btn-sm anon-msg-btn" onclick="closeModal();startAnonChat('${uid}','${escJs(user.displayName || 'Student')}','${escJs(user.photoURL || '')}', true)">${uiIcon('ghost', 13)} Whisper</button>` : ''}
-               ${!isFriend && !isPending ? `<button type="button" class="btn-outline btn-sm" onclick="closeModal();sendFriendRequest('${uid}','${escJs(user.displayName || 'Student')}','${escJs(user.photoURL || '')}')">Add Friend</button>` : (!isFriend && isPending ? `<button type="button" class="btn-outline btn-sm" disabled style="opacity:0.65">Requested</button>` : '')}
-               <button type="button" class="btn-secondary btn-sm" onclick="closeModal();openProfile('${uid}')">Profile →</button>`
-          }
-        </div>
+        <div class="user-preview-actions-row">${actionsHtml}</div>
 
         ${hasModulesTab ? `
           <div class="edit-tabs-bar user-preview-tabs" role="tablist">
@@ -17702,11 +17811,9 @@ async function mountCampusGeoJsonLayers(map) {
   const isFirstMount = !map.getSource('campus-geojson');
   if (isFirstMount) {
     const extent = getCampusExtent(geojson);
-    const curCenter = typeof map.getCenter === 'function' ? map.getCenter() : null;
-    const farFromMc = curCenter
-      ? distanceKmBetween({ lat: curCenter.lat, lng: curCenter.lng }, NWU_MAHIKENG_CENTER) > 2.5
-      : false;
-    if (extent && !_pendingMapRoute && !_pendingRadarPinnedPoint && farFromMc) {
+    const hasUserGps = !!getUserCoords(state.profile);
+    // Only auto-fit to campus bounds on initial load when the user has no saved GPS (or explicitly chose Campus view)
+    if (extent && !_pendingMapRoute && !_pendingRadarPinnedPoint && (!hasUserGps || _radarMapViewMode === 'campus')) {
       map.fitBounds(extent.bounds, { padding: 20, maxZoom: 16.8, duration: 0 });
     }
     map.addSource('campus-geojson', { type: 'geojson', data: geojson });
@@ -18010,8 +18117,8 @@ async function drawPendingMapRouteOnCurrentMap() {
   }
   clearActiveMapRoute({ clearPending: false });
   const start = _pendingMapRoute.source === 'campus'
-    ? getRadarCenterCoords()
-    : (getUserCoords(state.profile) || getRadarCenterCoords());
+    ? { ...NWU_MAHIKENG_CENTER }
+    : (getUserCoords(state.profile) || { ...NWU_MAHIKENG_CENTER });
   const route = await buildBestRoute(start, _pendingMapRoute.target);
   if (!_pendingMapRoute) return;
   if ((mapLibreRef && _mapLibreMap !== mapLibreRef) || (leafletRef && _leafletMap !== leafletRef)) {
@@ -18334,12 +18441,18 @@ function renderCampusMapView() {
       </div>
       <div style="position:relative">
         <div id="leaflet-map" style="width:100%;height:300px;border-radius:var(--radius);overflow:hidden;margin-bottom:16px;z-index:0"></div>
-        <button type="button" class="map-recenter-btn" onclick="recenterMapToUserLocation()" title="My Location" aria-label="Update location to current">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="12" r="3"></circle>
-            <path d="M12 2v3m0 14v3M2 12h3m14 0h3"></path>
-          </svg>
-        </button>
+        <div class="map-view-controls">
+          <button type="button" class="map-campus-btn" onclick="focusMapOnCampus()" title="Go to NWU Campus" aria-label="Go to NWU Campus">
+            ${uiIcon('building', 15)}
+            <span>Campus</span>
+          </button>
+          <button type="button" class="map-recenter-btn" onclick="recenterMapToUserLocation()" title="My Location" aria-label="Update location to current">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="3"></circle>
+              <path d="M12 2v3m0 14v3M2 12h3m14 0h3"></path>
+            </svg>
+          </button>
+        </div>
       </div>
       <div id="map-route-panel" class="map-route-panel" style="display:none"></div>
 
@@ -18463,31 +18576,17 @@ function initLeafletMap(eventsByLoc) {
     } catch (_) { }
   });
 
-  const myMapPhoto = resolveDisplayPhotoUrl(state.profile.photoURL);
-  const myIcon = L.divIcon({
-    className: 'leaflet-user-pin',
-    html: `<div class="map-user-pin map-me-pin">${myMapPhoto ? `<img src="${myMapPhoto}">` : `<span>${initials(state.profile.displayName)}</span>`}</div>`,
-    iconSize: [36, 36],
-    iconAnchor: [18, 18]
-  });
-  L.marker([myCoords.lat, myCoords.lng], { icon: myIcon }).addTo(_leafletMap).bindPopup('<b>You</b>');
-
-  // Campus location pins
-  CAMPUS_LOCATIONS.forEach(loc => {
-    const evts = eventsByLoc[loc.id] || [];
-    const hasEvents = evts.length > 0;
-    const icon = L.divIcon({
-      className: 'leaflet-emoji-pin',
-      html: `<div class="map-pin-wrap ${hasEvents ? 'has-events' : ''}">
-        <span class="map-pin-emoji">${loc.emoji}</span>
-        ${hasEvents ? `<span class="map-pin-count">${evts.length}</span>` : ''}
-      </div>`,
+  const myRealCoords = getUserCoords(state.profile);
+  if (myRealCoords) {
+    const myMapPhoto = resolveDisplayPhotoUrl(state.profile.photoURL);
+    const myIcon = L.divIcon({
+      className: 'leaflet-user-pin',
+      html: `<div class="map-user-pin map-me-pin">${myMapPhoto ? `<img src="${myMapPhoto}">` : `<span>${initials(state.profile.displayName)}</span>`}</div>`,
       iconSize: [36, 36],
-      iconAnchor: [18, 36]
+      iconAnchor: [18, 18]
     });
-    const marker = L.marker([loc.lat, loc.lng], { icon }).addTo(_leafletMap);
-    marker.bindPopup(`<div class="map-popup-card"><b>${loc.emoji} ${loc.name}</b>${hasEvents ? `<br><small>${evts.length} event${evts.length > 1 ? 's' : ''}</small>` : ''}<div class="map-popup-actions"><button class="map-popup-btn" onclick="routeToCampusLocation('${loc.id}')">Route here</button><button class="map-popup-btn secondary" onclick="openLocationDetail('${loc.id}')">Details</button></div></div>`);
-  });
+    L.marker([myRealCoords.lat, myRealCoords.lng], { icon: myIcon }).addTo(_leafletMap).bindPopup('<b>You</b>');
+  }
 
   // User pins - show friends on map
   allExploreUsers.forEach(u => {
@@ -29771,7 +29870,7 @@ document.addEventListener('DOMContentLoaded', () => {
     setDmReply, clearDmReply, setGroupReply, clearGroupReply,
     setCommentAnonChoice, editAnonNickname, editContactNickname,
     toggleCommentReplies,
-    saveCurrentGpsLocation, recenterMapToUserLocation, clearAppCache,
+    saveCurrentGpsLocation, recenterMapToUserLocation, focusMapOnCampus, clearAppCache,
     openCreateEvent, openEventDetail, openLocationDetail, toggleEventGoing, deleteEvent,
     switchToExploreList,
     startAnonChat, removeEventImage, showUserPreview, openModuleFeed, openTagFeed, openAnonPostActions,
