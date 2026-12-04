@@ -51,7 +51,7 @@ async function verifyFirebaseToken(idToken, apiKey) {
   const data = await resp.json();
   const user = data?.users?.[0];
   if (!user?.localId) throw new Error('User not found in token');
-  return { uid: user.localId, email: user.email || '' };
+  return { uid: user.localId, email: user.email || '', emailVerified: Boolean(user.emailVerified) };
 }
 
 function extractBearer(header) {
@@ -101,23 +101,35 @@ export default {
         });
       }
 
-      // Enforce path ownership: Key format is typically Images/{userId}/... or {userId}/...
+      // Reject path traversal & enforce strict path ownership: Key format must be Images/{userId}/... or {userId}/...
+      if (!key || key.includes('..') || key.includes('\\')) {
+        return new Response('Bad Request: Invalid object key', {
+          status: 400,
+          headers: { ...CORS_HEADERS, 'Content-Type': 'text/plain' }
+        });
+      }
       const segments = key.split('/').filter(Boolean);
       const pathOwnerUid = (segments[0] === 'Images' ? segments[1] : segments[0]) || '';
-      const isAdmin = (authUser.email || '').toLowerCase() === ADMIN_EMAIL.toLowerCase();
+      const isAdmin = authUser.emailVerified && (authUser.email || '').toLowerCase() === ADMIN_EMAIL.toLowerCase();
 
-      // If the path includes a user ID, only that user or an admin can upload/delete
-      if (pathOwnerUid && pathOwnerUid !== authUser.uid && !isAdmin) {
+      // Require non-empty path owner matching authenticated UID (or verified admin)
+      if ((!pathOwnerUid || pathOwnerUid !== authUser.uid) && !isAdmin) {
         return new Response('Forbidden: Cannot modify files belonging to another user', {
           status: 403,
           headers: { ...CORS_HEADERS, 'Content-Type': 'text/plain' }
         });
       }
 
-      // Upload file
+      // Upload file (cap at 25MB)
       if (request.method === 'PUT') {
         try {
           const body = await request.arrayBuffer();
+          if (body.byteLength === 0 || body.byteLength > 25 * 1024 * 1024) {
+            return new Response('Payload Too Large or Empty (max 25MB)', {
+              status: 413,
+              headers: { ...CORS_HEADERS, 'Content-Type': 'text/plain' }
+            });
+          }
           await bucket.put(key, body, {
             httpMetadata: {
               contentType: request.headers.get('Content-Type') || 'application/octet-stream',

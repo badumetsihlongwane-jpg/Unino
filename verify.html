@@ -265,7 +265,7 @@
       function safeAppUrl() {
         try {
           const u = new URL(continueUrl);
-          if (u.hostname === 'unibo.social' || u.hostname.endsWith('.unibo.social')) return u.toString();
+          if (u.protocol === 'https:' && (u.hostname === 'unibo.social' || u.hostname.endsWith('.unibo.social'))) return u.toString();
         } catch (_) {}
         return 'https://unibo.social/';
       }
@@ -303,6 +303,11 @@
           </div>
           <a class="btn btn-primary" href="https://unibo.social/">Open Unibo</a>
         `;
+        return;
+      }
+
+      if (window.UNIBO_OFFLINE_SDK_FALLBACK || !auth || typeof auth.applyActionCode !== 'function') {
+        renderError('Connection Required', 'Unable to reach Firebase Auth right now. Please check your internet connection and reload this verification link.');
         return;
       }
 

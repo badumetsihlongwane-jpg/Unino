@@ -29,10 +29,14 @@ android/build/
 android/app/google-services.json
 android/app/google-services.json.firebase/
 
-# Celcat Timetable Captures & Heavy Local Assets
+# Celcat Timetable Captures, Sensitive Exports & Heavy Local Assets
 celcat_capture/
 data/whatsapp_chrome_profile/
 data/landlord_sent_log.json
+data/firestore_backup*.json
+data/landlord_campaign*.csv
+data/landlord_blast_dashboard*.html
+*.pdf
 NWU_Full_Tour/
 assets/tour360_hd/
 __pycache__/

@@ -2,13 +2,14 @@
 
 ## Security Architecture Summary
 
-- **Authentication:** All user sessions are authenticated via Firebase Authentication (`@mynwu.ac.za` student email verification). Server-side bridge endpoints (`appwrite/bridge-function`) verify the caller's Firebase ID token (`Authorization: Bearer <idToken>`) via Firebase Identity Toolkit before performing privileged actions.
-- **Profile Picture Storage (Azure Blob Storage):**
-  - The `profile-pictures` container uses private access (`AllowBlobPublicAccess = false`).
-  - Uploads are validated server-side for MIME type, JPEG/PNG/WebP magic bytes, and a 2 MB size cap.
+- **Authentication:** All student sessions are authenticated via Firebase Authentication (`@mynwu.ac.za` student email verification). Server-side bridge endpoints (`appwrite/bridge-function`) verify the caller's Firebase ID token (`Authorization: Bearer <idToken>`) strictly against the server-pinned `unino-b215f` Firebase project (never accepting client-supplied API key overrides) and enforce `@mynwu.ac.za` / verified-admin checks plus sliding-window rate limits.
+- **Profile Picture & Media Storage (Azure Blob Storage):**
+  - The `profile-pictures` and `app-media` containers use private access (`AllowBlobPublicAccess = false`).
+  - Uploads are validated server-side for MIME type, binary magic bytes, and size limits, with explicit CORS origin allowlists.
   - Deletions and replacements enforce strict `${auth.uid}/` path ownership and reject path traversal (`..`, `\`).
-  - Clients receive short-scope read-only HTTPS Blob SAS URLs (`sp=r`, `spr=https`); account keys and connection strings are never exposed to the browser or mobile bundle.
-- **Firestore Access Control:** Rules in `firestore.rules` enforce user ownership on profiles, notifications, and conversations, and restrict `stats/campus360_config`, `stats/campus_announcement`, and `timetables/*` writes to verified administrators.
+  - Clients receive read-only HTTPS Blob SAS URLs (`sp=r`, `spr=https`); account keys and connection strings are never exposed to the browser or mobile bundle.
+- **Landlord Residence Portal (`landlord.html`):** Preserves zero-login WhatsApp-link updates while routing photo uploads through the rate-limited, magic-byte-validated `/landlord/residence-photo` Azure route (with optional HMAC link token validation via `LANDLORD_LINK_SECRET`), blocking unauthenticated deletes, and enforcing schema validation in `firestore.rules`.
+- **Firestore Access Control:** Rules in `firestore.rules` enforce verified-student and suspension checks, strict self-only membership/reaction/poll/RSVP mutations, immutable DM `participants`, owner checks on groups/events/posts, and admin-only writes on `stats/*`, `appConfig/*`, and `timetables/*`.
 - **HTTP Security Headers:** Firebase Hosting (`firebase.json`) enforces `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, and `Referrer-Policy: strict-origin-when-cross-origin`.
 
 ## Credential Hygiene

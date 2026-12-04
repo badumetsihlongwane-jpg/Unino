@@ -1,6 +1,6 @@
 // Unibo PWA Service Worker — Offline-first app shell, 360° tour/buildings/timetable cache & persistent avatar cache
-const SW_SHELL_CACHE = 'unibo-shell-v12';
-const SW_ASSET_CACHE = 'unibo-assets-v2';
+const SW_SHELL_CACHE = 'unibo-shell-v13';
+const SW_ASSET_CACHE = 'unibo-assets-v3';
 const SW_AVATAR_CACHE = 'unibo-avatars-v1';
 const MAX_AVATAR_CACHE_ENTRIES = 180;
 
@@ -12,10 +12,10 @@ const PRECACHE_URLS = [
   './unino-icon.png',
   './favicon.png',
   './css/styles.css?v=83',
-  './css/unibo-redesign.css?v=15',
-  './js/firebase-config.js?v=68',
+  './css/unibo-redesign.css?v=16',
+  './js/firebase-config.js?v=69',
   './js/launch-showcase.js?v=2',
-  './js/app.js?v=102',
+  './js/app.js?v=103',
   './NWUCAMP.geojson',
   './data/campus360_default_config.json',
   './data/approved_residences.json',
@@ -161,12 +161,34 @@ self.addEventListener('fetch', event => {
     return;
   }
 
-  // 4. App shell documents (index.html, js/app.js, css/*): Stale-While-Revalidate so app boots instantly
+  // 4. HTML navigations (index.html, landlord.html, verify.html): Network-First so deploys take effect immediately,
+  //    falling back to cache when offline or slow.
+  if (req.mode === 'navigate') {
+    event.respondWith(
+      caches.open(SW_SHELL_CACHE).then(async cache => {
+        try {
+          const fresh = await fetch(req);
+          if (fresh && fresh.ok) {
+            cache.put(req, fresh.clone()).catch(() => {});
+            return fresh;
+          }
+        } catch (_) {}
+        const exactCached = await cache.match(req);
+        if (exactCached) return exactCached;
+        if (url.pathname === '/' || url.pathname.endsWith('/index.html')) {
+          return (await cache.match('./index.html')) || (await cache.match('./')) || new Response('Offline', { status: 503 });
+        }
+        return new Response('Offline', { status: 503 });
+      })
+    );
+    return;
+  }
+
+  // 5. Versioned app shell assets (js/*, css/*): Stale-While-Revalidate so app boots instantly
   //    even offline or on flaky campus Wi-Fi, while staying fresh in the background.
   event.respondWith(
     caches.open(SW_SHELL_CACHE).then(async cache => {
-      const cached = await cache.match(req)
-        || (req.mode === 'navigate' ? (await cache.match('./index.html') || await cache.match('./')) : null);
+      const cached = await cache.match(req);
       const netPromise = fetch(req).then(resp => {
         if (resp && resp.ok) cache.put(req, resp.clone()).catch(() => {});
         return resp;
@@ -178,9 +200,6 @@ self.addEventListener('fetch', event => {
       }
       const fresh = await netPromise;
       if (fresh) return fresh;
-      if (req.mode === 'navigate') {
-        return (await cache.match('./index.html')) || (await cache.match('./')) || new Response('Offline', { status: 503 });
-      }
       return new Response('', { status: 504 });
     })
   );
@@ -205,13 +224,23 @@ self.addEventListener('push', event => {
 });
 
 self.addEventListener('notificationclick', event => {
+  const extra = (event.notification && event.notification.data && typeof event.notification.data === 'object')
+    ? event.notification.data
+    : {};
   event.notification.close();
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(clientList => {
       for (const client of clientList) {
-        if ('focus' in client) return client.focus();
+        if ('focus' in client) {
+          try { client.postMessage({ type: 'UNIBO_NOTIFICATION_OPEN', extra }); } catch (_) {}
+          return client.focus();
+        }
       }
-      if (self.clients.openWindow) return self.clients.openWindow('/');
+      if (self.clients.openWindow) {
+        const hasExtra = Object.keys(extra).length > 0;
+        const target = hasExtra ? `/?notif_payload=${encodeURIComponent(JSON.stringify(extra))}` : '/';
+        return self.clients.openWindow(target);
+      }
     })
   );
 });

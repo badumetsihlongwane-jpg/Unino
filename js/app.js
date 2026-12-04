@@ -686,33 +686,33 @@ function shouldMirrorToAppwrite() {
   return !!state.profile?.appwritePrimary;
 }
 
-async function postToAppwriteBridge(url, payload) {
+async function postToAppwriteBridge(url, payload, timeoutMs = 30000) {
   if (!auth.currentUser) throw new Error('missing-auth-user');
-  const mergedPayload = {
-    ...(payload || {}),
-    firebaseApiKey: window.UNINO_FIREBASE_WEB_API_KEY || ''
+  const mergedPayload = { ...(payload || {}) };
+  const doFetch = async (token) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify(mergedPayload),
+        signal: controller.signal
+      });
+    } finally {
+      clearTimeout(timer);
+    }
   };
   let idToken = await auth.currentUser.getIdToken();
-  let resp = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${idToken}`
-    },
-    body: JSON.stringify(mergedPayload)
-  });
+  let resp = await doFetch(idToken);
   if (resp.status !== 401) return resp;
 
   // Retry once with a forced-refresh token to avoid stale-session 401s.
   idToken = await auth.currentUser.getIdToken(true);
-  resp = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${idToken}`
-    },
-    body: JSON.stringify(mergedPayload)
-  });
+  resp = await doFetch(idToken);
   return resp;
 }
 
@@ -1562,6 +1562,7 @@ function queueNativeFcmTokenHint(token = '') {
   if (!hinted || hinted.length < 20) return;
   _nativePendingFcmToken = hinted;
   _nativePushToken = hinted;
+  _nativePushReady = true;
   try { localStorage.setItem('unino-cached-fcm-token', hinted); } catch (_) { }
   if (state.user?.uid) {
     savePushTokenForCurrentUser(hinted).catch(err => {
@@ -1689,6 +1690,13 @@ function handleAppBackAction(options = {}) {
   const appPlugin = getCapacitorPlugin('App');
 
   if (!state.user) {
+    const signupForm = $('#signup-form');
+    if (signupForm?.classList.contains('active')) {
+      const step3 = document.querySelector('.signup-step-pane[data-signup-step="3"].active');
+      const step2 = document.querySelector('.signup-step-pane[data-signup-step="2"].active');
+      if (step3) { $('#s-prev-3')?.click(); return true; }
+      if (step2) { $('#s-prev-2')?.click(); return true; }
+    }
     if (allowExit && isNativeApp()) {
       appPlugin?.exitApp?.();
       return true;
@@ -4035,7 +4043,9 @@ let _commentAnonChoice = null;
 
 function initials(n) {
   if (!n) return '?';
-  const p = n.trim().split(/\s+/);
+  const clean = String(n).replace(/[<>"'&\\]/g, '').trim();
+  if (!clean) return '?';
+  const p = clean.split(/\s+/);
   return (p[0][0] + (p[1] ? p[1][0] : '')).toUpperCase();
 }
 
@@ -4198,14 +4208,15 @@ function warmAvatarCache(urls = []) {
 function avatar(name, photo, cls = 'avatar-sm') {
   const bg = colorFor(name);
   const remote = normalizeAvatarRemoteUrl(photo);
-  const resolved = resolveDisplayPhotoUrl(photo);
+  const resolved = safeHttpUrl(resolveDisplayPhotoUrl(photo), { allowMediaData: true });
+  const init = initials(name);
   if (resolved) {
     if (remote && isCacheableRemoteAvatar(remote) && !_avatarObjectUrlMap.has(remote)) {
       warmAvatarCache([remote]);
     }
-    return `<div class="${cls}" style="background:${bg}"><img src="${resolved}" alt="" loading="lazy" decoding="async" onerror="this.remove();this.parentElement.textContent='${initials(name)}'"></div>`;
+    return `<div class="${esc(cls)}" style="background:${bg}"><img src="${esc(resolved)}" alt="" loading="lazy" decoding="async" onerror="this.remove();this.parentElement.textContent='${escJs(init)}'"></div>`;
   }
-  return `<div class="${cls}" style="background:${bg}">${initials(name)}</div>`;
+  return `<div class="${esc(cls)}" style="background:${bg}">${esc(init)}</div>`;
 }
 
 function toDateObj(ts) {
@@ -4269,29 +4280,36 @@ function esc(s) {
   return String(s)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
-}
-
-function escAttr(s) {
-  if (s == null) return '';
-  return String(s)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+function escAttr(s) {
+  return esc(s);
 }
 
 function escJs(s = '') {
   return String(s == null ? '' : s)
     .replace(/\\/g, '\\\\')
     .replace(/'/g, "\\'")
-    .replace(/"/g, '\\"')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
     .replace(/\u2028/g, ' ')
     .replace(/\u2029/g, ' ')
     .replace(/\r?\n/g, ' ');
 }
 const escJsString = escJs;
+
+function safeHttpUrl(raw = '', { allowMediaData = false, allowRelative = false } = {}) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (/^https?:\/\//i.test(s)) return s;
+  if (allowMediaData && (/^blob:/i.test(s) || /^data:image\/(?:jpeg|jpg|png|webp|gif|avif);base64,[A-Za-z0-9+/=\s]+$/i.test(s))) return s;
+  if (allowRelative && /^(?:assets\/|data\/|new_logo|unino-icon|favicon)/i.test(s)) return s;
+  return '';
+}
 
 function isStudentEmail(email = '') {
   const e = (email || '').trim().toLowerCase();
@@ -4614,6 +4632,27 @@ async function openTagFeed(tag) {
   `);
 }
 
+async function openAnonPostActionsByPost(postId) {
+  if (!postId) return;
+  let post = getLocalPostById ? getLocalPostById(postId) : null;
+  if (!post) {
+    const snap = await db.collection('posts').doc(postId).get().catch(() => null);
+    if (snap?.exists) post = { id: snap.id, ...snap.data() };
+  }
+  if (!post?.authorId) return toast('Post unavailable');
+  return openAnonPostActions(post.authorId, postId);
+}
+window.openAnonPostActionsByPost = openAnonPostActionsByPost;
+
+async function openAnonCommentActions(postId, commentId) {
+  if (!postId || !commentId) return;
+  const snap = await db.collection('posts').doc(postId).collection('comments').doc(commentId).get().catch(() => null);
+  const c = snap?.exists ? snap.data() : null;
+  if (!c?.authorId) return toast('Comment unavailable');
+  return openAnonPostActions(c.authorId, null);
+}
+window.openAnonCommentActions = openAnonCommentActions;
+
 async function openAnonPostActions(uid, postId = null) {
   if (!uid || uid === state.user.uid) return toast("That's you!");
   try {
@@ -4631,10 +4670,17 @@ async function openAnonPostActions(uid, postId = null) {
           <p style="color:var(--text-secondary);font-size:13px">${postId ? 'Reply anonymously to this post. Both identities stay hidden until reveal.' : 'Start a private anonymous chat. Both sides stay hidden until reveal.'}</p>
         </div>
       </div>
-      <button class="btn-primary btn-full" onclick="closeModal();startAnonChat('${uid}', null, null, false, ${postId ? `'${postId}'` : 'null'})">Send Anonymous ${postId ? 'Reply' : 'Message'}</button>
+      <button class="btn-primary btn-full" id="anon-action-confirm-btn">Send Anonymous ${postId ? 'Reply' : 'Message'}</button>
       <button class="btn-secondary btn-full" style="margin-top:10px" onclick="closeModal()">Cancel</button>
     </div>
   `);
+  const confirmBtn = $('#anon-action-confirm-btn');
+  if (confirmBtn) {
+    confirmBtn.onclick = () => {
+      closeModal();
+      startAnonChat(uid, null, null, false, postId || null);
+    };
+  }
 }
 
 async function notifyRelevantModuleUsers(moduleTags = [], text = '', postId, isAnon = false) {
@@ -5128,9 +5174,9 @@ async function uploadMediaToAzure(file, folder = 'general') {
     return null;
   }
 
-  // Auto-compress oversized non-GIF, non-360° images (> 1.4MB) so posts/chat photos upload snappily
+  // Auto-compress non-GIF, non-360° images (> 350KB) so posts/chat photos upload rapidly on mobile networks
   const rawMime = String(file.type || '').split(';')[0].trim().toLowerCase();
-  if (rawMime.startsWith('image/') && rawMime !== 'image/gif' && cleanFolder !== 'tour360' && file.size > 1.4 * 1024 * 1024) {
+  if (rawMime.startsWith('image/') && rawMime !== 'image/gif' && cleanFolder !== 'tour360' && file.size > 350 * 1024) {
     try {
       const compressedDataUrl = await compress(file, 1440, 0.82);
       const compBlob = await (await fetch(compressedDataUrl)).blob();
@@ -5138,6 +5184,11 @@ async function uploadMediaToAzure(file, folder = 'general') {
         uploadFile = new File([compBlob], (file.name || 'photo.jpg').replace(/\.[^.]+$/, '') + '.jpg', { type: 'image/jpeg' });
       }
     } catch (_) { }
+  }
+  // Pre-validate client video cap (100MB server limit) before attempting upload
+  if (rawMime.startsWith('video/') && file.size > 100 * 1024 * 1024) {
+    toast('Video exceeds 100 MB limit — please trim or compress it first.');
+    return null;
   }
 
   const contentType = String(uploadFile.type || file.type || (cleanFolder === 'voice' ? 'audio/webm' : 'application/octet-stream')).split(';')[0].trim();
@@ -5185,6 +5236,8 @@ async function uploadMediaToAzure(file, folder = 'general') {
     });
     const sasJson = await sasResp.json().catch(() => null);
     if (sasResp.ok && sasJson?.result?.uploadUrl && sasJson?.result?.mediaUrl) {
+      const putController = new AbortController();
+      const putTimer = setTimeout(() => putController.abort(), 90000);
       const putResp = await fetch(sasJson.result.uploadUrl, {
         method: 'PUT',
         headers: {
@@ -5193,8 +5246,9 @@ async function uploadMediaToAzure(file, folder = 'general') {
           'Content-Type': sasJson.result.contentType || contentType
         },
         body: uploadFile,
-        mode: 'cors'
-      });
+        mode: 'cors',
+        signal: putController.signal
+      }).finally(() => clearTimeout(putTimer));
       if (putResp.ok || putResp.status === 201) {
         return sasJson.result.mediaUrl;
       }
@@ -5221,11 +5275,8 @@ async function uploadMediaToAzure(file, folder = 'general') {
     }
   }
 
-  // Offline / last-resort image thumbnail fallback (keeps post creation resilient)
-  if (contentType.startsWith('image/') && cleanFolder !== 'tour360') {
-    console.warn('Azure media unavailable, falling back to compressed thumbnail');
-    return await compress(uploadFile, 720, 0.65);
-  }
+  // Do NOT silently stuff raw base64 images into Firestore documents (risks 1 MiB doc cap & bloats realtime feeds)
+  console.error('Azure media upload failed:', window._lastAzureUploadError || 'unavailable');
   toast('Media upload failed — please check your connection and try again.');
   return null;
 }
@@ -5275,23 +5326,26 @@ function isVideoURL(url) {
 function formatContent(text) {
   if (!text) return '';
   let html = esc(text);
-  // Markdown-style links: [label](url) → clickable link
-  html = html.replace(/\[([^\]]{1,80})\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => {
-    return `<a href="${url}" target="_blank" rel="noopener" class="post-link">${label}</a>`;
+  // Markdown-style links: [label](url) → clickable link (strictly validated http/https URLs)
+  html = html.replace(/\[([^\]]{1,80})\]\((https?:\/\/[^\s)&"<>]+)\)/g, (_, label, rawUrl) => {
+    const cleanUrl = safeHttpUrl(rawUrl.replace(/&amp;/g, '&'));
+    if (!cleanUrl) return label;
+    return `<a href="${esc(cleanUrl)}" target="_blank" rel="noopener noreferrer" class="post-link">${label}</a>`;
   });
   // Auto-linkify bare URLs (skip already-linked ones)
-  html = html.replace(/(^|[^"=])(https?:\/\/[^\s<"]+)/g, (match, pre, url) => {
-    const clean = url.replace(/[.,;:!?)]+$/, '');
+  html = html.replace(/(^|[^"=])(https?:\/\/[^\s<"&]+)/g, (match, pre, url) => {
+    const clean = safeHttpUrl(url.replace(/[.,;:!?)]+$/, ''));
+    if (!clean) return match;
     const display = clean.length > 40 ? clean.slice(0, 37) + '...' : clean;
-    return `${pre}<a href="${clean}" target="_blank" rel="noopener" class="post-link">${display}</a>`;
+    return `${pre}<a href="${esc(clean)}" target="_blank" rel="noopener noreferrer" class="post-link">${esc(display)}</a>`;
   });
   // Hashtags
   html = html.replace(/#(\w+)/g, (_, rawTag) => {
     const tag = (rawTag || '').toUpperCase();
     if (/^[A-Z]{3,5}\d{3}$/.test(tag)) {
-      return `<span class="hashtag module-hashtag" onclick="openModuleFeed('${tag}')">#${tag}</span>`;
+      return `<span class="hashtag module-hashtag" onclick="openModuleFeed('${escJs(tag)}')">#${esc(tag)}</span>`;
     }
-    return `<span class="hashtag" onclick="openTagFeed('${rawTag.toLowerCase()}')">#${rawTag}</span>`;
+    return `<span class="hashtag" onclick="openTagFeed('${escJs(rawTag.toLowerCase())}')">#${esc(rawTag)}</span>`;
   });
   // Mentions
   html = html.replace(/(^|\s)@([A-Za-z][A-Za-z0-9._-]{1,31})\b/g, (_, lead, handle) => {
@@ -6703,12 +6757,13 @@ function initAuth() {
     btn.textContent = 'Checking...';
     try {
       await auth.currentUser.reload();
-      const isSimulated = sessionStorage.getItem('unibo_simulate_unverified') === 'true';
-      if (auth.currentUser.emailVerified || isSimulated) {
+      await auth.currentUser.getIdToken(true).catch(() => {});
+      const profSnap = await db.collection('users').doc(auth.currentUser.uid).get().catch(() => null);
+      const manualOk = !!(profSnap?.exists && profSnap.data()?.manualVerified);
+      if (auth.currentUser.emailVerified || manualOk) {
         sessionStorage.removeItem('unibo_simulate_unverified');
         toast('Email verified! Welcome to Unibo.');
         db.collection('users').doc(auth.currentUser.uid).update({
-          isVerified: true,
           emailVerifiedAt: FieldVal.serverTimestamp()
         }).catch(() => { });
         state.user = auth.currentUser;
@@ -6947,8 +7002,12 @@ function initAuth() {
       }
     }, { passive: true });
 
+    let lastFiredAt = 0;
     const fireSelection = e => {
       if (!hasMoved) {
+        const now = Date.now();
+        if (now - lastFiredAt < 350) return;
+        lastFiredAt = now;
         if (e && e.cancelable) e.preventDefault();
         onSelect(e);
       }
@@ -6961,6 +7020,8 @@ function initAuth() {
   // ─── Setup Course Suggestions and Interactive Modules Flow ───
   function setupSignupCourseAndModuleFlow() {
     const majorInput = $('#s-major');
+    if (majorInput?.dataset?.signupFlowBound === '1') return;
+    if (majorInput) majorInput.dataset.signupFlowBound = '1';
     const majorDropdown = $('#s-major-suggestions');
     const yearSelect = $('#s-year');
     const bubblesWrap = $('#s-mod-bubbles-wrap');
@@ -7441,14 +7502,9 @@ function initAuth() {
       const displayName = `${fname} ${lname}`;
       const anonIdentity = buildDefaultAnonIdentity(uid, fname);
 
-      // Auto-send verification link to NWU student inbox
-      try {
-        await sendAuthVerificationEmail(cred.user);
-      } catch (verErr) {
-        console.warn('sendEmailVerification error:', verErr);
-      }
-
-      await db.collection('users').doc(uid).set({
+      // Write Firestore profile FIRST (omitting restricted verification fields disallowed by firestore.rules)
+      // so onAuthStateChanged reads the complete profile instead of racing to a blank skeleton.
+      const newProfileDoc = {
         displayName, firstName: fname, lastName: lname,
         email, university: uni, major, year, modules, address, gender,
         orientation,
@@ -7459,16 +7515,24 @@ function initAuth() {
         appwritePrimary: true,
         appwriteMigrationSource: 'cutover-new-users',
         appwriteJoinedAt: FieldVal.serverTimestamp(),
-        isVerified: false,
-        manualVerified: false,
         joinedAt: FieldVal.serverTimestamp(), friends: []
-      });
+      };
+      await db.collection('users').doc(uid).set(newProfileDoc);
+      state.profile = { ...newProfileDoc, id: uid };
+      saveOfflineProfileSnapshot(cred.user, state.profile);
+
+      // Auto-send verification link to NWU student inbox
+      try {
+        await sendAuthVerificationEmail(cred.user);
+      } catch (verErr) {
+        console.warn('sendEmailVerification error:', verErr);
+      }
+
       shadowSyncUserProfile(uid, { displayName, email, photoURL: '', major, university: uni });
-      await cred.user.updateProfile({ displayName });
+      await cred.user.updateProfile({ displayName }).catch(() => {});
       toast('Account created! A verification link was sent to your NWU email.');
       _signupModules = [];
       setSignupStep(1);
-      db.collection('stats').doc('global').set({ totalUsers: FieldVal.increment(1) }, { merge: true }).catch(() => { });
       btn.disabled = false; btn.textContent = '🚀 Complete Sign Up';
     } catch (err) {
       toast(friendlyErr(err.code));
@@ -7483,9 +7547,9 @@ function initAuth() {
   if (signupAddressInput && signupAddressSuggestions) {
     const staticAddressHints = [
       ...CAMPUS_LOCATIONS.map(l => l.name),
-      'Potch Main Campus', 'Cachet Park', 'Bult', 'Die Bult', 'Mohadin',
-      'Student Village', 'Res Halls', 'Library Side', 'Engineering Block',
-      'Main Gate', 'North Gate', 'South Gate'
+      'Kgama Res', 'Sol Plaatje Res', 'Hopeville Res', 'Sedibeng Res', 'Khayelitsha Res',
+      'Unit 2 Mmabatho', 'Unit 3 Mmabatho', 'Unit 5 Mmabatho', 'Unit 6 Mmabatho', 'Unit 8 Mmabatho',
+      'Danville', 'Golf View', 'Riviera Park', 'Mahikeng Main Gate', 'Block A'
     ];
     const addressHints = Array.from(new Set(staticAddressHints));
 
@@ -7706,8 +7770,17 @@ function initAuth() {
       if (generalNotifUnsub) { generalNotifUnsub(); generalNotifUnsub = null; }
       if (_unreadDMSub) { _unreadDMSub(); _unreadDMSub = null; }
       if (_onlineCountSub) { _onlineCountSub(); _onlineCountSub = null; }
+      if (typeof _feedPostsUnsub === 'function') { _feedPostsUnsub(); _feedPostsUnsub = null; }
+      if (typeof _dmListUnsub === 'function') { _dmListUnsub(); _dmListUnsub = null; }
+      if (typeof chatUnsub === 'function') { chatUnsub(); chatUnsub = null; }
+      if (typeof gchatUnsub === 'function') { gchatUnsub(); gchatUnsub = null; }
+      if (typeof _chatPeerStatusUnsub === 'function') { _chatPeerStatusUnsub(); _chatPeerStatusUnsub = null; }
+      if (typeof _anonUnsub === 'function') { _anonUnsub(); _anonUnsub = null; }
+      if (typeof stopLiveListeners === 'function') stopLiveListeners();
       if (_onlineCountTimer) { clearInterval(_onlineCountTimer); _onlineCountTimer = null; }
       if (_presenceTimer) { clearInterval(_presenceTimer); _presenceTimer = null; }
+      if (typeof _trendingRailTimer !== 'undefined' && _trendingRailTimer) { clearInterval(_trendingRailTimer); _trendingRailTimer = null; }
+      if (typeof _voiceInterval !== 'undefined' && _voiceInterval) { clearInterval(_voiceInterval); _voiceInterval = null; }
       VERIFIED_UIDS.clear();
       _asgPendingAlerts = [];
       _dmUnreadCount = 0;
@@ -7745,10 +7818,11 @@ function friendlyErr(code) {
 function checkForAppUpdate() {
   db.collection('appConfig').doc('version').get().then(snap => {
     if (!snap.exists) return;
-    const data = snap.data();
-    const latest = data.version || 0;
+    const data = snap.data() || {};
+    const latest = Number(data.version || 0);
     if (latest <= APP_VERSION) return;
-    const link = data.downloadUrl || '';
+    const rawLink = data.downloadUrl || 'https://69dd474c000ed9db9d03.fra.appwrite.run/download/apk';
+    const link = safeHttpUrl(rawLink);
     const label = data.downloadLabel || 'Download Update';
     const msg = data.message || 'A new version of Unibo is available.';
     // Show banner
@@ -7756,9 +7830,9 @@ function checkForAppUpdate() {
     if (banner) banner.remove();
     banner = document.createElement('div');
     banner.id = 'update-banner';
-    banner.innerHTML = `<span>${msg}</span>` +
-      (link ? `<a href="${encodeURI(link)}" target="_blank" rel="noopener">${label}</a>` : '') +
-      `<button onclick="this.parentElement.remove()">&times;</button>`;
+    banner.innerHTML = `<span>${esc(msg)}</span>` +
+      (link ? `<a href="${esc(link)}" rel="noopener noreferrer">${esc(label)}</a>` : '') +
+      `<button type="button" aria-label="Dismiss update banner" onclick="this.parentElement.remove()">&times;</button>`;
     document.body.appendChild(banner);
   }).catch(() => { });
 }
@@ -7861,7 +7935,6 @@ async function refreshCurrentUserVerification(btnEl = null) {
       }
       state.isPreviewUnverified = false;
       db.collection('users').doc(user.uid).update({
-        isVerified: true,
         emailVerifiedAt: FieldVal.serverTimestamp()
       }).catch(() => { });
       closeModal();
@@ -8254,7 +8327,7 @@ async function getUsersCache(options = {}) {
   };
   if (!force && now < _usersCache.expiresAt && _usersCache.data.length) return mergeShowcaseUsers(_usersCache.data);
   if (_usersCachePromise) return _usersCachePromise;
-  _usersCachePromise = db.collection('users').get()
+  _usersCachePromise = db.collection('users').limit(150).get()
     .then(snap => {
       const users = snap.docs.map(d => ({ id: d.id, ...d.data() }));
       _usersCache = { data: users, expiresAt: Date.now() + 3 * 60 * 1000 };
@@ -9068,7 +9141,7 @@ function bindFeedCollapsibleChrome() {
 }
 
 function setupNav() {
-  const navPages = ['feed', 'explore', 'timetable', 'hustle', 'chat'];
+  const navPages = ['feed', 'explore', 'hustle', 'chat'];
   const nav = document.getElementById('nav');
   bindFeedCollapsibleChrome();
 
@@ -10082,8 +10155,9 @@ function renderFeed() {
     return;
   }
 
+  if (typeof _feedPostsUnsub === 'function') { _feedPostsUnsub(); _feedPostsUnsub = null; }
   _feedLiveListenerActive = true;
-  // Real-time posts
+  // Real-time posts (scoped unsubscribe so switching tabs never stacks duplicate listeners or kills feed!)
   const u = db.collection('posts').orderBy('createdAt', 'desc').limit(80)
     .onSnapshot(async snap => {
       const myFriends = state.profile.friends || [];
@@ -10276,7 +10350,7 @@ function renderFeed() {
         recoverInvalidSession(err, 'Feed listener denied').catch(() => { });
       }
     });
-  state.unsubs.push(u);
+  _feedPostsUnsub = u;
 }
 
 // ─── Discover: People tab ────────────────────────
@@ -10506,7 +10580,7 @@ function loadStories() {
   }
 
   if (!_storiesUnsub) {
-    const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    const cutoff = new Date();
     try {
       _storiesUnsub = db.collection('stories')
         .where('expiresAt', '>', cutoff)
@@ -10816,8 +10890,9 @@ function showStoryFrame() {
     content.style.background = story.bgColor || '#6C5CE7';
   }
 
-  // Mark as viewed
-  if (!(story.viewedBy || []).includes(state.user.uid)) {
+  // Mark as viewed (skip synthetic showcase stories)
+  const isShowcaseStory = !!(window.UNIBO_LAUNCH_SHOWCASE?.isShowcaseId?.(story.id));
+  if (!isShowcaseStory && !(story.viewedBy || []).includes(state.user.uid)) {
     db.collection('stories').doc(story.id).update({ viewedBy: FieldVal.arrayUnion(state.user.uid) }).catch(() => { });
   }
 
@@ -10835,20 +10910,29 @@ function showStoryFrame() {
     if (!isMyStory) {
       replyBar.style.display = 'flex';
       replyInput.value = '';
-      if (replySend) {
+      const syncStoryActionBtn = () => {
+        if (!replySend) return;
+        const hasText = Boolean(replyInput.value.trim());
         replySend.type = 'button';
-        replySend.innerHTML = '❤';
-        replySend.title = 'Like story';
-      }
+        replySend.textContent = hasText ? 'Send' : '❤';
+        replySend.title = hasText ? 'Send story reply' : 'Like story';
+        replySend.setAttribute('aria-label', hasText ? 'Send story reply' : 'Like story');
+      };
+      syncStoryActionBtn();
+      replyInput.oninput = syncStoryActionBtn;
       replyInput.onfocus = () => pauseStoryViewer();
       replyInput.onblur = () => { if (!storyViewerData.paused) resumeStoryViewer(storyViewerData.remainingMs || autoAdvanceMs); };
       const doReply = () => {
         const text = replyInput.value.trim();
         if (!text) return;
         replyInput.value = '';
+        syncStoryActionBtn();
         sendStoryReply(story, text);
       };
-      replySend.onclick = () => toggleStoryLike(story);
+      replySend.onclick = () => {
+        if (replyInput.value.trim()) doReply();
+        else toggleStoryLike(story);
+      };
       replyInput.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); doReply(); } };
     } else {
       replyBar.style.display = 'none';
@@ -11362,27 +11446,27 @@ function renderSinglePostCardHtml(post, videoPlayersOut = [], idPrefix = 'feed')
         </div>` : ''}
         <div class="post-header">
           ${post.isAnonymous
-      ? `<div class="avatar-md anon-avatar" onclick="event.stopPropagation();openAnonPostActions('${post.authorId}', '${post.id}')" style="cursor:pointer">${uiIcon('ghost', 18)}</div>`
-      : `<div class="feed-author-avatar avatar-preview-trigger" data-author-id="${post.authorId}" data-author-name="${esc(displayAuthorName)}" onclick="event.stopPropagation();showUserPreview('${post.authorId}')" style="cursor:pointer" title="View profile preview">${avatar(displayAuthorName, displayAuthorPhoto, 'avatar-md')}</div>`}
+      ? `<div class="avatar-md anon-avatar" onclick="event.stopPropagation();openAnonPostActionsByPost('${escJs(post.id)}')" style="cursor:pointer">${uiIcon('ghost', 18)}</div>`
+      : `<div class="feed-author-avatar avatar-preview-trigger" data-author-id="${esc(post.authorId)}" data-author-name="${esc(displayAuthorName)}" onclick="event.stopPropagation();showUserPreview('${escJs(post.authorId)}')" style="cursor:pointer" title="View profile preview">${avatar(displayAuthorName, displayAuthorPhoto, 'avatar-md')}</div>`}
           <div class="post-header-info">
-            <div class="post-author-name" ${post.isAnonymous ? `onclick="event.stopPropagation();openAnonPostActions('${post.authorId}', '${post.id}')" style="cursor:pointer"` : `onclick="event.stopPropagation();showUserPreview('${post.authorId}')" style="cursor:pointer"`}>${post.isAnonymous ? `${esc(getAnonymousLabelForPost(post))} <span class="anon-whisper-pill">Whisper</span>` : esc(displayAuthorName) + verifiedBadge(post.authorId)}</div>
+            <div class="post-author-name" ${post.isAnonymous ? `onclick="event.stopPropagation();openAnonPostActionsByPost('${escJs(post.id)}')" style="cursor:pointer"` : `onclick="event.stopPropagation();showUserPreview('${escJs(post.authorId)}')" style="cursor:pointer"`}>${post.isAnonymous ? `${esc(getAnonymousLabelForPost(post))} <span class="anon-whisper-pill">Whisper</span>` : esc(displayAuthorName) + verifiedBadge(post.authorId)}</div>
             <div class="post-meta">${visIcon} <span>${metaParts.join(' · ')}</span></div>
           </div>
-          ${!post.isAnonymous && post.authorId === state.user.uid ? `<button class="icon-btn post-more-btn" onclick="showPostOptions('${post.id}')" title="Options" style="margin-left:auto;font-size:18px;color:var(--text-tertiary)">⋯</button>` : ''}
+          ${post.authorId === state.user.uid || _isAdmin ? `<button class="icon-btn post-more-btn" onclick="showPostOptions('${escJs(post.id)}')" title="Options" aria-label="Post options" style="margin-left:auto;font-size:18px;color:var(--text-tertiary)">⋯</button>` : ''}
         </div>
         ${post.content ? renderExpandablePostContent(post.content, `${idPrefix}-${post.id}`, idPrefix === 'viewer' ? 1200 : 180) : ''}
         ${renderPostModuleTags(post.moduleTags || [])}
         ${renderPostHashTags(getPostHashTags(post).filter(tag => !(post.moduleTags || []).includes(tag.toUpperCase())))}
         ${renderPostContextTags(post)}
         ${post.poll ? renderInteractivePoll(post.poll, 'post', post.id, '') : ''}
-        ${!post.repostOf && hasImage ? `<div class="post-media-wrap"><img src="${mediaURL}" class="post-image" loading="lazy" decoding="async" onclick="viewImage('${mediaURL}')"></div>` : ''}
+        ${!post.repostOf && hasImage && safeHttpUrl(mediaURL, { allowMediaData: true }) ? `<div class="post-media-wrap"><img src="${esc(safeHttpUrl(mediaURL, { allowMediaData: true }))}" alt="Post attachment" class="post-image" loading="lazy" decoding="async" onclick="viewImage('${escJs(safeHttpUrl(mediaURL, { allowMediaData: true }))}')"></div>` : ''}
         ${hasCollage ? renderCollage(post.imageURLs) : ''}
         ${!post.repostOf && hasVideo && videoPlayerData ? videoPlayerData.html : ''}
         ${post.repostOf ? renderQuoteEmbed(post.repostOf, { repostStyle: true }) : ''}
         <div class="post-engagement">
           <div class="post-stats">${renderPostStatsMarkup(post)}</div>
           <div class="post-actions">
-            ${canAnonMessage ? `<button class="post-action anon-inline-action" onclick="openAnonPostActions('${post.authorId}', '${post.id}')">${uiIcon('ghost', 15)} Whisper</button>` : ''}
+            ${canAnonMessage ? `<button class="post-action anon-inline-action" onclick="openAnonPostActionsByPost('${escJs(post.id)}')">${uiIcon('ghost', 15)} Whisper</button>` : ''}
             <button class="post-action post-like-action ${liked ? 'liked' : ''} ${myReaction && myReaction !== '❤️' ? 'reacted' : ''}" data-post-id="${post.id}" data-source="${idPrefix}" onclick="toggleLike('${post.id}')">${renderPostLikeMarkup(post)}</button>
             <button class="post-action" onclick="openComments('${post.id}')">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
@@ -11818,10 +11902,16 @@ function subscribeLiveStreams() {
     });
 }
 
+let _liveSignalUnsubs = [];
+let _feedPostsUnsub = null;
+let _dmListUnsub = null;
+
 function stopLiveListeners() {
   if (_liveUnsub) { _liveUnsub(); _liveUnsub = null; }
   if (_liveCommentsUnsub) { _liveCommentsUnsub(); _liveCommentsUnsub = null; }
   if (_liveReactionsUnsub) { _liveReactionsUnsub(); _liveReactionsUnsub = null; }
+  _liveSignalUnsubs.forEach(fn => { try { fn(); } catch (_) {} });
+  _liveSignalUnsubs = [];
   if (_liveViewerHeartbeat) { clearInterval(_liveViewerHeartbeat); _liveViewerHeartbeat = null; }
   if (_liveViewerCountTimer) { clearInterval(_liveViewerCountTimer); _liveViewerCountTimer = null; }
 }
@@ -12183,7 +12273,7 @@ const ICE_SERVERS = [{ urls: 'stun:stun.l.google.com:19302' }, { urls: 'stun:stu
 
 // HOST: listen for viewer offers
 function listenForViewerOffers(streamId) {
-  db.collection('liveStreams').doc(streamId).collection('signals')
+  const offerUnsub = db.collection('liveStreams').doc(streamId).collection('signals')
     .where('type', '==', 'offer')
     .onSnapshot(snap => {
       snap.docChanges().forEach(async change => {
@@ -12227,7 +12317,7 @@ function listenForViewerOffers(streamId) {
         } catch (e) { console.error('Host signaling error:', e); }
 
         // Listen for viewer ICE candidates
-        db.collection('liveStreams').doc(streamId).collection('signals')
+        const viewerIceUnsub = db.collection('liveStreams').doc(streamId).collection('signals')
           .where('type', '==', 'viewer-ice')
           .where('targetUid', '==', 'host')
           .onSnapshot(iceSnap => {
@@ -12240,8 +12330,10 @@ function listenForViewerOffers(streamId) {
               } catch (e) { /* ignore late candidates */ }
             });
           });
+        _liveSignalUnsubs.push(viewerIceUnsub);
       });
     });
+  _liveSignalUnsubs.push(offerUnsub);
 }
 
 // VIEWER: send offer to host
@@ -12322,7 +12414,7 @@ async function connectToHost(streamId) {
 
 
     // Listen for host answer — skip docs older than this session (stale rejoin signals)
-    db.collection('liveStreams').doc(streamId).collection('signals')
+    const answerUnsub = db.collection('liveStreams').doc(streamId).collection('signals')
       .where('type', '==', 'answer')
       .where('targetUid', '==', uid)
       .onSnapshot(snap => {
@@ -12336,9 +12428,10 @@ async function connectToHost(streamId) {
           } catch (e) { console.error('Viewer answer error:', e); }
         });
       });
+    _liveSignalUnsubs.push(answerUnsub);
 
     // Listen for host ICE candidates — skip stale docs from prior sessions
-    db.collection('liveStreams').doc(streamId).collection('signals')
+    const hostIceUnsub = db.collection('liveStreams').doc(streamId).collection('signals')
       .where('type', '==', 'host-ice')
       .where('targetUid', '==', uid)
       .onSnapshot(snap => {
@@ -12352,6 +12445,7 @@ async function connectToHost(streamId) {
           } catch (e) { /* ignore */ }
         });
       });
+    _liveSignalUnsubs.push(hostIceUnsub);
   } catch (e) {
     console.error('Viewer offer error:', e);
     toast('Could not connect to stream');
@@ -12886,13 +12980,14 @@ async function openComments(postId, options = {}) {
       const targetDisplayName = target ? (targetHidden ? 'Anonymous' : (target.authorName || 'User')) : '';
       const replyTargetTag = target ? `<span class="comment-reply-arrow">▸</span><span class="comment-reply-target">${esc(target.authorId === state.user.uid ? 'you' : targetDisplayName)}</span>` : '';
       const profileClick = hiddenIdentity && c.authorId !== state.user.uid
-        ? `onclick="event.stopPropagation();openAnonPostActions('${c.authorId}')"`
-        : hiddenIdentity ? '' : `onclick="event.stopPropagation();showUserPreview('${c.authorId}')"`;
+        ? `onclick="event.stopPropagation();openAnonCommentActions('${escJs(postId)}','${escJs(c.id)}')"`
+        : hiddenIdentity ? '' : `onclick="event.stopPropagation();showUserPreview('${escJs(c.authorId)}')"`;
       const authorClickStyle = (hiddenIdentity && c.authorId === state.user.uid) ? '' : 'style="cursor:pointer"';
       const reactionBadgeHtml = renderCommentReactionBadge(c.reactions, c.likes || [], postId, c.id);
+      const safeCommentImg = safeHttpUrl(c.imageURL || '', { allowMediaData: true });
 
       return `
-        <div class="comment-item ${isReply ? 'reply-item' : ''}" id="c-${c.id}" data-comment-id="${c.id}" data-post-id="${postId}" data-author-id="${c.authorId || ''}">
+        <div class="comment-item ${isReply ? 'reply-item' : ''}" id="c-${esc(c.id)}" data-comment-id="${esc(c.id)}" data-post-id="${esc(postId)}" ${hiddenIdentity ? '' : `data-author-id="${esc(c.authorId || '')}"`}>
           <div class="comment-avatar-col" ${profileClick} ${authorClickStyle}>
             ${hiddenIdentity ? `<div class="${isReply ? 'avatar-xs' : 'avatar-sm'} anon-avatar">${uiIcon('ghost', isReply ? 13 : 15)}</div>` : avatar(displayName, displayPhoto, isReply ? 'avatar-xs' : 'avatar-sm')}
           </div>
@@ -12902,7 +12997,7 @@ async function openComments(postId, options = {}) {
                     <span class="comment-author" ${profileClick} ${authorClickStyle}>${esc(displayName)}</span>${replyTargetTag}
                 </div>
                 <div class="comment-text">${esc(c.text)}</div>
-                ${c.imageURL ? `<img src="${c.imageURL}" class="comment-inline-image" onclick="viewImage('${c.imageURL}')">` : ''}
+                ${safeCommentImg ? `<img src="${esc(safeCommentImg)}" alt="Comment attachment" class="comment-inline-image" onclick="viewImage('${escJs(safeCommentImg)}')">` : ''}
                 ${reactionBadgeHtml}
              </div>
              <div class="comment-actions-row">
@@ -13637,7 +13732,7 @@ function openCreateModal(initialTab = 'post', presetData = {}) {
       <div id="create-mention-suggestions" class="create-mention-suggestions" style="display:none"></div>
       <div id="create-preview" class="media-preview" style="display:none">
         <div id="create-preview-content" class="collage-preview-grid"></div>
-        <button class="image-preview-remove" onclick="document.getElementById('create-preview').style.display='none';window._createPendingFiles=[]">&times;</button>
+        <button type="button" id="create-preview-remove-btn" class="image-preview-remove" aria-label="Remove media">&times;</button>
       </div>
       <div class="create-post-actions-row create-composer-toolbar" style="position:relative">
         <div class="create-post-actions-left">
@@ -13823,7 +13918,7 @@ No</textarea></div>
       if (q.length < 1) { box.style.display = 'none'; return; }
       const users = await getUsersCache().catch(() => []);
       const hits = users
-        .filter(u => u.id !== state.user.uid && allowAnonymousDMsFor(u))
+        .filter(u => u.id !== state.user.uid)
         .map(u => ({ user: u, score: userSearchScore(u, q) }))
         .filter(entry => entry.score > 0)
         .sort((a, b) => b.score - a.score)
@@ -14029,12 +14124,26 @@ No</textarea></div>
     };
     refreshLocationUI();
     refreshPollUI();
+    if ($('#create-preview-remove-btn')) {
+      $('#create-preview-remove-btn').onclick = () => {
+        pendingFiles = [];
+        pendingIsVideo = false;
+        window._createPendingFiles = [];
+        const prev = $('#create-preview');
+        const prevContent = $('#create-preview-content');
+        const mediaInp = $('#create-media-file');
+        if (prev) prev.style.display = 'none';
+        if (prevContent) prevContent.innerHTML = '';
+        if (mediaInp) mediaInp.value = '';
+      };
+    }
     if ($('#create-submit')) $('#create-submit').onclick = async () => {
       if (isNwuDemoActive()) {
         closeModal();
         toast('Institutional Preview: Creating live posts is disabled in demo mode.');
         return;
       }
+      const submitBtn = $('#create-submit');
       const text = $('#create-text').value.trim();
       const moderation = applySoftKeywordFilterText(text);
       const safeText = moderation.text;
@@ -14059,16 +14168,17 @@ No</textarea></div>
       const isAnon = !!createAnon;
       const anonIdentity = getUserAnonIdentity(state.profile || {});
       const postPollPayload = postPoll?.question ? { question: postPoll.question, options: [...(postPoll.options || [])], votes: {} } : null;
-      closeModal(); toast('Uploading...');
+      if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = pendingFiles.length ? 'Uploading…' : 'Posting…'; }
+      toast(pendingFiles.length ? 'Uploading media…' : 'Publishing post…');
       try {
         let mediaURL = null, mediaType = 'text', imageURLs = null;
         if (pendingFiles.length && pendingIsVideo) {
           mediaURL = await uploadToR2(pendingFiles[0], 'videos');
-          if (!mediaURL) { toast('Video upload failed — post was not published.'); return; }
+          if (!mediaURL) { toast('Video upload failed — your draft was preserved.'); return; }
           mediaType = 'video';
         } else if (pendingFiles.length === 1) {
           mediaURL = await uploadToR2(pendingFiles[0], 'images');
-          if (!mediaURL) { toast('Image upload failed — post was not published.'); return; }
+          if (!mediaURL) { toast('Image upload failed — your draft was preserved.'); return; }
           mediaType = 'image';
         } else if (pendingFiles.length > 1) {
           imageURLs = [];
@@ -14076,10 +14186,12 @@ No</textarea></div>
             const uploadedUrl = await uploadToR2(f, 'images');
             if (uploadedUrl) imageURLs.push(uploadedUrl);
           }
-          if (!imageURLs.length) { toast('Photo upload failed — post was not published.'); return; }
+          if (!imageURLs.length) { toast('Photo upload failed — your draft was preserved.'); return; }
+          if (imageURLs.length < pendingFiles.length) toast(`${pendingFiles.length - imageURLs.length} photo(s) failed to upload.`);
           mediaURL = imageURLs[0];
           mediaType = imageURLs.length > 1 ? 'collage' : 'image';
         }
+        closeModal();
         _feedAllowImmediateApply = true;
         const postRef = await db.collection('posts').add({
           content: safeText,
@@ -14124,12 +14236,18 @@ No</textarea></div>
           targets.forEach(uid => {
             if (!uid || uid === state.user.uid) return;
             const targetUser = userById.get(uid);
-            if (targetUser && !allowAnonymousDMsFor(targetUser)) return;
+            if (isAnon && targetUser && !allowAnonymousDMsFor(targetUser)) return;
             addNotification(uid, 'mention', 'mentioned you in a post', { postId: postRef.id }, { anonymous: isAnon });
           });
         }
         toast('Posted!');
-      } catch (e) { toast('Failed'); console.error(e); }
+      } catch (e) { toast('Failed to publish post — please retry'); console.error(e); }
+      finally {
+        if (submitBtn && document.body.contains(submitBtn)) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = 'Post';
+        }
+      }
     };
   };
 
@@ -14271,7 +14389,7 @@ async function loadExploreUsers({ background = false } = {}) {
   try {
     // Load events in parallel with users
     const [snap] = await Promise.all([
-      db.collection('users').get(),
+      db.collection('users').limit(150).get(),
       loadCampusEvents()
     ]);
     _exploreUsersLastFetchedAt = Date.now();
@@ -15102,7 +15220,7 @@ async function openCampus360Viewer(encodedFocus = '', options = {}) {
   `);
 
   const stage = document.getElementById('campus-360-stage');
-  const canvas = document.getElementById('campus-360-canvas');
+  let canvas = document.getElementById('campus-360-canvas');
   const loadingEl = document.getElementById('campus-360-loading');
   const pinsEl = document.getElementById('campus-360-pins');
   const compassEl = document.getElementById('campus-360-compass');
@@ -15291,6 +15409,15 @@ async function openCampus360Viewer(encodedFocus = '', options = {}) {
         const ok = glRenderer.setImage(img);
         if (!ok) {
           glRenderer = null;
+          // HTML Canvas spec: getContext('2d') always returns null on a canvas that already acquired WebGL.
+          // Replace with a fresh <canvas> element so the 2D fallback actually renders.
+          const freshCanvas = document.createElement('canvas');
+          freshCanvas.className = canvas.className;
+          freshCanvas.id = canvas.id;
+          freshCanvas.width = canvas.width;
+          freshCanvas.height = canvas.height;
+          canvas.replaceWith(freshCanvas);
+          canvas = freshCanvas;
           ctx2d = canvas.getContext('2d');
         }
       }
@@ -16572,7 +16699,7 @@ function renderRadarMap(moduleUsers, nearbyUsers, courseUsers, otherUsers, event
         } catch (_) { }
       });
       mapRef.on('move', syncRadarOverlayToUser);
-      mapRef.on('render', syncRadarOverlayToUser);
+      mapRef.on('moveend', syncRadarOverlayToUser);
       mapRef.on('load', () => {
         if (_mapLibreMap !== mapRef) return;
         _radarMapStyleLoaded = true;
@@ -16860,7 +16987,7 @@ async function showUserPreview(uid) {
     `;
 
     const actionsHtml = isMe
-      ? `<button type="button" class="btn-primary btn-sm" onclick="closeModal();openEditProfile()">${uiIcon('edit', 14)} Edit Profile</button>
+      ? `<button type="button" class="btn-primary btn-sm" onclick="closeModal();editProfile()">${uiIcon('edit', 14)} Edit Profile</button>
          <button type="button" class="btn-outline btn-sm" onclick="closeModal();openProfile('${uid}')">Full Profile ${uiIcon('arrowRight', 13)}</button>`
       : `${!inSameDmChat && isFriend ? `<button type="button" class="btn-primary btn-sm" onclick="closeModal();startChat('${uid}','${escJs(user.displayName || 'Student')}','${escJs(user.photoURL || '')}')">${uiIcon('message', 14)} Message</button>` : ''}
          ${theyRequested ? `<button type="button" class="btn-primary btn-sm" onclick="acceptFriendRequest('${uid}','${escJs(user.displayName || 'Student')}','${escJs(user.photoURL || '')}');closeModal()">${uiIcon('check', 14)} Accept Friend</button>` : ''}
@@ -17010,7 +17137,7 @@ async function renderExploreGrid(query = '', filter = 'all') {
     if (!users.length && q.length >= 2) {
       grid.innerHTML = '<div class="empty-state" style="grid-column:1/-1"><span class="inline-spinner" style="width:24px;height:24px"></span></div>';
       try {
-        const snap = await db.collection('users').get();
+        const snap = await db.collection('users').limit(150).get();
         const uid = state.user.uid;
         users = snap.docs
           .map(d => ({ id: d.id, ...d.data() }))
@@ -18336,7 +18463,35 @@ async function upsertEventChatGroup(eventData = {}) {
     }
   });
 
-  await db.collection('groups').doc(eventGroupId(eventId)).set({
+  const groupRef = db.collection('groups').doc(eventGroupId(eventId));
+  const existingGroup = await groupRef.get().catch(() => null);
+  const myUid = state.user?.uid || '';
+  if (existingGroup?.exists) {
+    const existingData = existingGroup.data() || {};
+    const isOwner = existingData.ownerId === myUid || existingData.createdBy === myUid || _isAdmin;
+    if (isOwner) {
+      await groupRef.update({
+        members,
+        memberNames,
+        memberPhotos,
+        updatedAt: FieldVal.serverTimestamp()
+      }).catch(() => {});
+    } else if (myUid) {
+      const joining = members.includes(myUid);
+      const selfUpdate = {
+        members: joining ? FieldVal.arrayUnion(myUid) : FieldVal.arrayRemove(myUid)
+      };
+      if (joining) {
+        selfUpdate[`memberNames.${myUid}`] = state.profile?.displayName || 'Student';
+        selfUpdate[`memberPhotos.${myUid}`] = state.profile?.photoURL || '';
+      }
+      await groupRef.update(selfUpdate).catch(() => {});
+    }
+    return;
+  }
+
+  const ownerUid = eventData.createdBy || eventData.authorId || myUid;
+  await groupRef.set({
     name: `Event: ${eventData.title || 'Campus Event'}`,
     description: `Auto group for event attendees${eventData.date ? ` · ${eventData.date}` : ''}${eventData.time ? ` ${eventData.time}` : ''}`,
     type: 'event',
@@ -18345,15 +18500,16 @@ async function upsertEventChatGroup(eventData = {}) {
     eventImage: (eventData.imageURLs && eventData.imageURLs.length ? eventData.imageURLs[0] : '') || eventData.coverURL || eventData.imageURL || '',
     eventDate: eventData.date || '',
     eventTime: eventData.time || '',
-    createdBy: eventData.createdBy || state.user.uid,
-    admins: [eventData.createdBy || state.user.uid],
+    ownerId: ownerUid,
+    createdBy: ownerUid,
+    admins: [ownerUid],
     members,
     memberNames,
     memberPhotos,
     lastMessage: eventData.lastMessage || 'Event attendee group created',
     updatedAt: FieldVal.serverTimestamp(),
     createdAt: FieldVal.serverTimestamp()
-  }, { merge: true });
+  });
 }
 
 let _campusEventsUnsub = null;
@@ -19271,7 +19427,7 @@ function openSellModal() {
       <div class="form-group"><label>Description</label><textarea id="sell-desc" placeholder="Details about your item..." rows="3"></textarea></div>
       <div class="form-group"><label>Category</label><input type="text" id="sell-cat" placeholder="e.g. Books, Tech, Notes, Services"></div>
       <div class="form-group"><label>Photo</label><input type="file" accept="image/*" id="sell-file"></div>
-      <div id="sell-preview" class="image-preview" style="display:none"><img src=""><button class="image-preview-remove" onclick="document.getElementById('sell-preview').style.display='none'">&times;</button></div>
+      <div id="sell-preview" class="image-preview" style="display:none"><img src="" alt="Preview"><button type="button" class="image-preview-remove" aria-label="Remove photo" onclick="window._sellFile=null;document.getElementById('sell-preview').style.display='none';const f=document.getElementById('sell-file');if(f)f.value=''">&times;</button></div>
       <button class="btn-primary btn-full" id="sell-submit">List Item</button>
     </div>
   `);
@@ -19279,10 +19435,11 @@ function openSellModal() {
     if (e.target.files[0]) { window._sellFile = e.target.files[0]; $('#sell-preview img').src = localPreview(e.target.files[0]); $('#sell-preview').style.display = 'block'; }
   };
   $('#sell-submit').onclick = async () => {
-    const title = $('#sell-title').value.trim(), price = $('#sell-price').value.trim();
+    const title = $('#sell-title').value.trim(), priceRaw = $('#sell-price').value.trim();
+    const priceNum = Number(priceRaw);
     const category = $('#sell-cat').value.trim() || 'Other';
     const description = $('#sell-desc').value.trim() || '';
-    if (!title || !price) return toast('Title and price required');
+    if (!title || !priceRaw || !Number.isFinite(priceNum) || priceNum < 0) return toast('Valid title and price required');
     const fileToUpload = window._sellFile || null;
     window._sellFile = null;
     closeModal(); toast('Uploading...');
@@ -19290,7 +19447,7 @@ function openSellModal() {
       let sellImgURL = null;
       if (fileToUpload) { sellImgURL = await uploadToR2(fileToUpload, 'listings'); }
       await db.collection('listings').add({
-        title, price, category, description, imageURL: sellImgURL,
+        title, price: priceNum, category, description, imageURL: sellImgURL,
         sellerId: state.user.uid, sellerName: state.profile.displayName,
         status: 'active', createdAt: FieldVal.serverTimestamp()
       });
@@ -19298,6 +19455,60 @@ function openSellModal() {
     } catch (e) { toast('Failed'); console.error(e); }
   };
 }
+
+async function openEditListingModal(itemId) {
+  const item = (window._hustleItems || {})[itemId];
+  if (!item) return toast('Listing not found');
+  if (item.sellerId !== state.user?.uid && !_isAdmin) return toast('You can only edit your own listing');
+  openModal(`
+    <div class="modal-header"><h2>Edit Listing</h2><button class="icon-btn" aria-label="Close" onclick="closeModal()">&times;</button></div>
+    <div class="modal-body">
+      <div class="form-group"><label>Title</label><input type="text" id="edit-sell-title" value="${esc(item.title || '')}"></div>
+      <div class="form-group"><label>Price (R)</label><input type="number" id="edit-sell-price" value="${esc(String(item.price ?? ''))}"></div>
+      <div class="form-group"><label>Category</label><input type="text" id="edit-sell-cat" value="${esc(item.category || 'Other')}"></div>
+      <div class="form-group"><label>Description</label><textarea id="edit-sell-desc" rows="3">${esc(item.description || '')}</textarea></div>
+      <button class="btn-primary btn-full" id="edit-sell-submit">Save Changes</button>
+    </div>
+  `);
+  $('#edit-sell-submit').onclick = async () => {
+    const title = ($('#edit-sell-title')?.value || '').trim();
+    const priceRaw = ($('#edit-sell-price')?.value || '').trim();
+    const price = Number(priceRaw);
+    const category = ($('#edit-sell-cat')?.value || '').trim() || 'Other';
+    const description = ($('#edit-sell-desc')?.value || '').trim();
+    if (!title || !priceRaw || !Number.isFinite(price) || price < 0) return toast('Valid title and price required');
+    try {
+      await db.collection('listings').doc(itemId).update({
+        title, price, category, description, updatedAt: FieldVal.serverTimestamp()
+      });
+      if (window._hustleItems?.[itemId]) Object.assign(window._hustleItems[itemId], { title, price, category, description });
+      closeModal();
+      toast('Listing updated ✓');
+    } catch (e) {
+      console.error(e);
+      toast('Could not update listing');
+    }
+  };
+}
+window.openEditListingModal = openEditListingModal;
+
+async function deleteOwnListing(itemId) {
+  const item = (window._hustleItems || {})[itemId];
+  if (!item) return toast('Listing not found');
+  if (item.sellerId !== state.user?.uid && !_isAdmin) return toast('You can only delete your own listing');
+  if (!window.confirm(`Delete "${item.title || 'this listing'}"?`)) return;
+  try {
+    await db.collection('listings').doc(itemId).delete();
+    if (item.imageURL) deleteFromR2(item.imageURL).catch(() => {});
+    if (window._hustleItems) delete window._hustleItems[itemId];
+    closeModal();
+    toast('Listing deleted');
+  } catch (e) {
+    console.error(e);
+    toast('Could not delete listing');
+  }
+}
+window.deleteOwnListing = deleteOwnListing;
 
 // ══════════════════════════════════════════════════
 //  MESSAGES — Fixed: no orderBy = no composite index
@@ -19322,10 +19533,11 @@ function openProductDetail(itemId, options = {}) {
       ? '<span class="product-trust-badge is-trusted">✓ Trusted Seller</span>'
       : '';
 
+  const safeListingImg = safeHttpUrl(item.imageURL || '', { allowMediaData: true });
   openModal(`
-    <div class="modal-header"><h2>Product Details</h2><button class="icon-btn" onclick="closeModal()">&times;</button></div>
+    <div class="modal-header"><h2>Product Details</h2><button class="icon-btn" aria-label="Close" onclick="closeModal()">&times;</button></div>
     <div class="modal-body">
-      ${item.imageURL ? `<div style="border-radius:var(--radius);overflow:hidden;margin-bottom:14px"><img src="${item.imageURL}" style="width:100%;max-height:280px;object-fit:cover;cursor:pointer" onclick="viewImage('${item.imageURL}')"></div>` : ''}
+      ${safeListingImg ? `<div style="border-radius:var(--radius);overflow:hidden;margin-bottom:14px"><img src="${esc(safeListingImg)}" alt="${esc(item.title)}" style="width:100%;max-height:280px;object-fit:cover;cursor:pointer" onclick="viewImage('${escJs(safeListingImg)}')"></div>` : ''}
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px">
         <div style="font-size:24px;font-weight:800;color:var(--accent)">R${esc(String(item.price))}</div>
         ${ratingCount > 0 ? `<div class="product-detail-rating-pill"><span class="star-gold">★</span> ${ratingAvg.toFixed(1)} <span>(${ratingCount} review${ratingCount === 1 ? '' : 's'})</span></div>` : ''}
@@ -19355,14 +19567,14 @@ function openProductDetail(itemId, options = {}) {
         </div>
       </div>
       <div style="display:flex;gap:10px;margin-top:14px">
-        ${isSelf ? `<button class="btn-secondary" style="flex:1" disabled>Your Listing</button>` :
-      `<button class="btn-primary" style="flex:1" id="hustle-buy-btn" onclick="hustleBuyInterest('${itemId}')">
+        ${isSelf ? `<button class="btn-outline" style="flex:1" onclick="openEditListingModal('${escJs(itemId)}')">Edit Listing</button><button class="btn-danger-sm" style="flex:1;padding:10px 14px" onclick="deleteOwnListing('${escJs(itemId)}')">Delete</button>` :
+      `<button class="btn-primary" style="flex:1" id="hustle-buy-btn" onclick="hustleBuyInterest('${escJs(itemId)}')">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
             I'm Interested
           </button>`}
-        <button class="btn-outline" style="flex:1" onclick="closeModal();openProfile('${item.sellerId}')">
+        ${isSelf ? '' : `<button class="btn-outline" style="flex:1" onclick="closeModal();openProfile('${escJs(item.sellerId)}')">
           View Profile
-        </button>
+        </button>`}
       </div>
     </div>
   `);
@@ -19580,6 +19792,7 @@ function openCreateGroup() {
       if (coverFile) coverURL = await uploadToR2(coverFile, 'group-covers');
       await db.collection('groups').add({
         name, description: desc, type, coverURL,
+        ownerId: state.user.uid,
         createdBy: state.user.uid,
         admins: [state.user.uid],
         members: [state.user.uid],
@@ -20015,10 +20228,11 @@ async function openGroupChat(groupId, collection = 'groups') {
       msgs.innerHTML = '<div style="text-align:center;padding:32px"><span class="inline-spinner"></span></div>';
     }
     _gchatViewportCleanup = setupViewportFollow(msgs);
+    // Always stream the LATEST 100 messages (desc + reverse) so chats never freeze after message #100
     gchatUnsub = db.collection(collection).doc(groupId)
-      .collection('messages').orderBy('createdAt', 'asc').limit(100)
+      .collection('messages').orderBy('createdAt', 'desc').limit(100)
       .onSnapshot(snap => {
-        const messages = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        const messages = snap.docs.map(d => ({ id: d.id, ...d.data() })).reverse();
         _groupMessagesCache.set(cacheKey, { messages, fetchedAt: Date.now() });
         const previousScrollTop = msgs.scrollTop;
         const wasNearBottom = msgs.scrollHeight - (previousScrollTop + msgs.clientHeight) < 140;
@@ -20663,10 +20877,15 @@ async function loadAsgList(filter = 'my') {
       const isHost = g.createdBy === uid;
       const isLocked = g.locked || false;
       const isFull = spotsLeft <= 0;
-      // Check preference conflicts
+      // Check preference conflicts (supports both UID list and legacy display-name list)
       const myPrefs = (g.preferences || {})[uid];
-      const dontWant = myPrefs?.dontWant || [];
-      const conflicts = (g.members || []).filter(m => dontWant.includes(m));
+      const dontWantUids = myPrefs?.dontWantUids || [];
+      const dontWantNames = (myPrefs?.dontWant || []).map(x => String(x || '').toLowerCase());
+      const conflicts = (g.members || []).filter(m => {
+        if (dontWantUids.includes(m)) return true;
+        const mName = String((g.memberNames || {})[m] || '').toLowerCase();
+        return dontWantNames.includes(m.toLowerCase()) || (mName && dontWantNames.includes(mName));
+      });
       const hasConflict = conflicts.length > 0;
 
       let statusBadge = '';
@@ -20765,6 +20984,7 @@ function openCreateModuleGroup() {
       const doc = await db.collection('assignmentGroups').add({
         moduleCode, groupTitle: title, assignmentTitle: title, maxSize, dueDate, joinMode, visibility,
         autoFillEnabled,
+        ownerId: uid,
         createdBy: uid, status: 'open', locked: false,
         members: [uid],
         memberNames: { [uid]: state.profile.displayName },
@@ -21052,10 +21272,15 @@ async function autoFillAsg(groupId) {
       .filter(u => !g.members.includes(u.id) && u.id !== state.user.uid);
     // Only include users who consented to auto-fill
     const consented = candidates.filter(c => c.allowAutoFill !== false);
-    // Respect preferences: exclude people the host marked as "don't want"
+    // Respect preferences: exclude people the host marked as "don't want" (by UID or display name)
     const hostPrefs = (g.preferences || {})[g.createdBy] || {};
-    const dontWant = hostPrefs.dontWant || [];
-    const filtered = consented.filter(c => !dontWant.includes(c.id));
+    const dontWantUids = hostPrefs.dontWantUids || [];
+    const dontWantNames = (hostPrefs.dontWant || []).map(x => String(x || '').toLowerCase());
+    const filtered = consented.filter(c => {
+      if (dontWantUids.includes(c.id)) return false;
+      const dName = String(c.displayName || '').toLowerCase();
+      return !dontWantNames.includes(c.id.toLowerCase()) && (!dName || !dontWantNames.includes(dName));
+    });
     // Check if they're already in another group with the same module
     const existingSnap = await db.collection('assignmentGroups')
       .where('moduleCode', '==', g.moduleCode)
@@ -23077,7 +23302,7 @@ function loadNotifications() {
     html += revealRequests.map(n => {
       const convoId = n.payload?.convoId || '';
       return `
-      <div class="notif-item ${n.read ? '' : 'unread'}" data-nid="${n.id}" onclick="closeNotifDropdown();openChat('${convoId}');markNotifRead('${n.id}')">
+      <div class="notif-item ${n.read ? '' : 'unread'}" data-nid="${esc(n.id)}" onclick="closeNotifDropdown();openChat('${escJs(convoId)}');markNotifRead('${escJs(n.id)}')">
          <div style="position:relative">
            <div class="avatar-sm anon-avatar">👻</div>
            <div style="position:absolute;bottom:-2px;right:-2px;font-size:11px;background:var(--bg-secondary);border-radius:50%;padding:1px">🎭</div>
@@ -23094,13 +23319,13 @@ function loadNotifications() {
   if (requests.length) {
     html += `<div style="padding:8px 16px;font-weight:600;font-size:13px;color:var(--text-secondary)">Friend Requests</div>`;
     html += requests.map(r => `
-      <div class="notif-item unread" onclick="closeNotifDropdown();showUserPreview('${r.uid}')">
-        <div class="avatar-preview-trigger" onclick="event.stopPropagation();closeNotifDropdown();showUserPreview('${r.uid}')" title="View profile preview">${avatar(r.name, r.photo, 'avatar-sm')}</div>
+      <div class="notif-item unread" onclick="closeNotifDropdown();showUserPreview('${escJs(r.uid)}')">
+        <div class="avatar-preview-trigger" onclick="event.stopPropagation();closeNotifDropdown();showUserPreview('${escJs(r.uid)}')" title="View profile preview">${avatar(r.name, r.photo, 'avatar-sm')}</div>
         <div class="notif-content">
           <div class="notif-text"><strong>${esc(r.name)}</strong> sent you a friend request</div>
           <div class="notif-actions">
-            <button class="btn-primary btn-sm" onclick="event.stopPropagation();acceptFriendRequest('${r.uid}','${escJs(r.name)}','${escJs(r.photo || '')}')">Accept</button>
-            <button class="btn-outline btn-sm" onclick="event.stopPropagation();rejectFriendRequest('${r.uid}')">Decline</button>
+            <button class="btn-primary btn-sm" onclick="event.stopPropagation();acceptFriendRequest('${escJs(r.uid)}','${escJs(r.name)}','${escJs(r.photo || '')}')">Accept</button>
+            <button class="btn-outline btn-sm" onclick="event.stopPropagation();rejectFriendRequest('${escJs(r.uid)}')">Decline</button>
           </div>
         </div>
         <span class="notif-unread-dot" title="Pending"></span>
@@ -23111,7 +23336,7 @@ function loadNotifications() {
     if (requests.length) html += `<div style="height:1px;background:var(--border);margin:8px 0"></div>`;
     html += `<div style="padding:8px 16px;font-weight:600;font-size:13px;color:var(--text-secondary)">Group Requests</div>`;
     html += asgAlerts.map(g => `
-      <div class="notif-item unread" onclick="closeNotifDropdown();openGroupDetail('${g.id}')">
+      <div class="notif-item unread" onclick="closeNotifDropdown();openGroupDetail('${escJs(g.id)}')">
         <div style="position:relative">
           <div class="avatar-sm group-avatar-icon">📋</div>
           <div style="position:absolute;bottom:-2px;right:-2px;font-size:11px;background:var(--bg-secondary);border-radius:50%;padding:1px">⏳</div>
@@ -23124,8 +23349,8 @@ function loadNotifications() {
               <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;background:var(--bg-tertiary);border-radius:10px;padding:6px 8px">
                 <span style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:120px">${esc(r.name || 'Student')}</span>
                 <div style="display:flex;gap:6px">
-                  <button class="btn-primary btn-sm" onclick="event.stopPropagation();approveAsgRequestByUid('${g.id}','${r.uid}')">Accept</button>
-                  <button class="btn-outline btn-sm" onclick="event.stopPropagation();rejectAsgRequest('${g.id}','${r.uid}')">Decline</button>
+                  <button class="btn-primary btn-sm" onclick="event.stopPropagation();approveAsgRequestByUid('${escJs(g.id)}','${escJs(r.uid)}')">Accept</button>
+                  <button class="btn-outline btn-sm" onclick="event.stopPropagation();rejectAsgRequest('${escJs(g.id)}','${escJs(r.uid)}')">Decline</button>
                 </div>
               </div>
             `).join('')}
@@ -23142,19 +23367,20 @@ function loadNotifications() {
       const isTimetable = n.type === 'timetable';
       const iconName = isTimetable ? 'clock' : n.type === 'like' ? 'heartFill' : n.type === 'comment' ? 'message' : n.type === 'module' ? 'book' : n.type === 'group' ? 'users' : n.type === 'message' ? 'message' : n.type === 'friend_request' || n.type === 'friend_accept' ? 'users' : n.type === 'live' ? 'video' : 'bell';
       const isOwnLive = !!n.from?.uid && n.from.uid === state.user?.uid;
+      const safeNid = escJs(n.id || '');
       const clickAction = isTimetable
-        ? `closeNotifDropdown();openTimetableModal('${state.user?.uid || ''}', '${n.payload?.module || ''}');markNotifRead('${n.id}')`
+        ? `closeNotifDropdown();openTimetableModal('${escJs(state.user?.uid || '')}', '${escJs(n.payload?.module || '')}');markNotifRead('${safeNid}')`
         : n.payload?.convoId
-          ? `closeNotifDropdown();openChat('${n.payload.convoId}');markNotifRead('${n.id}')`
+          ? `closeNotifDropdown();openChat('${escJs(n.payload.convoId)}');markNotifRead('${safeNid}')`
           : n.payload?.streamId
-            ? `closeNotifDropdown();openLiveStreamFromFeed('${n.payload.streamId}', ${isOwnLive ? 'true' : 'false'});markNotifRead('${n.id}')`
+            ? `closeNotifDropdown();openLiveStreamFromFeed('${escJs(n.payload.streamId)}', ${isOwnLive ? 'true' : 'false'});markNotifRead('${safeNid}')`
             : n.payload?.postId
-              ? `closeNotifDropdown();viewPost('${n.payload.postId}', { openComments: ${n.type === 'comment'} });markNotifRead('${n.id}')`
+              ? `closeNotifDropdown();viewPost('${escJs(n.payload.postId)}', { openComments: ${n.type === 'comment' ? 'true' : 'false'} });markNotifRead('${safeNid}')`
               : n.payload?.groupId
-                ? `closeNotifDropdown();openGroupDetail('${n.payload.groupId}');markNotifRead('${n.id}')`
+                ? `closeNotifDropdown();openGroupDetail('${escJs(n.payload.groupId)}');markNotifRead('${safeNid}')`
                 : n.from?.uid && n.from.uid !== 'anonymous'
-                  ? `closeNotifDropdown();openProfile('${n.from.uid}');markNotifRead('${n.id}')`
-                  : `closeNotifDropdown();markNotifRead('${n.id}')`;
+                  ? `closeNotifDropdown();openProfile('${escJs(n.from.uid)}');markNotifRead('${safeNid}')`
+                  : `closeNotifDropdown();markNotifRead('${safeNid}')`;
       const from = n.from || { name: isTimetable ? 'Class Reminder' : (n.title || 'Unibo'), photo: null };
       const isAnonNotif = from.uid === 'anonymous' || String(from.name || '').toLowerCase() === 'anonymous';
       const resolvedNotifSender = (!isTimetable && !isAnonNotif && from.uid)
@@ -23167,10 +23393,10 @@ function loadNotifications() {
         ? `<div class="avatar-sm" style="display:flex;align-items:center;justify-content:center;background:var(--brand-tint-soft);color:var(--brand-tint)">${uiIcon('clock', 16)}</div>`
         : (isAnonNotif ? `<div class="avatar-sm anon-avatar">👻</div>` : avatar(fromName, fromPhoto, 'avatar-sm'));
       const notifAvatarPreviewAttr = (!isTimetable && !isAnonNotif && from.uid)
-        ? `onclick="event.stopPropagation();closeNotifDropdown();showUserPreview('${from.uid}');markNotifRead('${n.id}')" style="cursor:pointer" title="View profile preview"`
+        ? `onclick="event.stopPropagation();closeNotifDropdown();showUserPreview('${escJs(from.uid)}');markNotifRead('${safeNid}')" style="cursor:pointer" title="View profile preview"`
         : '';
       return `
-       <div class="notif-item ${n.read ? '' : 'unread'}" data-nid="${n.id}" onclick="${clickAction}">
+       <div class="notif-item ${n.read ? '' : 'unread'}" data-nid="${esc(n.id)}" onclick="${clickAction}">
          <div class="notif-avatar-wrap ${(!isTimetable && !isAnonNotif && from.uid) ? 'avatar-preview-trigger' : ''}" ${notifAvatarPreviewAttr}>
            ${avatarHtml}
            <div class="notif-type-badge is-${esc(n.type || 'system')}">${uiIcon(iconName, 10)}</div>
@@ -23522,7 +23748,7 @@ function loadDMList() {
     prefetchDMConversations(cachedConvos);
   }
 
-  unsub();
+  if (typeof _dmListUnsub === 'function') { _dmListUnsub(); _dmListUnsub = null; }
   const u = db.collection('conversations')
     .where('participants', 'array-contains', state.user.uid)
     .onSnapshot(async snap => {
@@ -23548,7 +23774,7 @@ function loadDMList() {
       const el = $('#convo-list');
       if (el && !cachedConvos.length) el.innerHTML = `<div class="empty-state"><div class="empty-state-icon">💬</div><h3>No chats yet</h3><p>Visit a profile to start a conversation</p></div>`;
     });
-  state.unsubs.push(u);
+  _dmListUnsub = u;
 }
 
 // ─── Archived DM List ─────────────────────────────────────
@@ -23558,7 +23784,7 @@ function loadArchivedDMList() {
   syncMessagesStoriesVisibility();
   container.innerHTML = `<div class="convo-list" id="convo-list"><div style="padding:40px;text-align:center"><span class="inline-spinner"></span></div></div>`;
 
-  unsub();
+  if (typeof _dmListUnsub === 'function') { _dmListUnsub(); _dmListUnsub = null; }
   const u = db.collection('conversations')
     .where('participants', 'array-contains', state.user.uid)
     .onSnapshot(async snap => {
@@ -23614,7 +23840,7 @@ function loadArchivedDMList() {
       const el = $('#convo-list');
       if (el) el.innerHTML = `<div class="empty-state"><div class="empty-state-icon">📦</div><h3>No archived chats</h3></div>`;
     });
-  state.unsubs.push(u);
+  _dmListUnsub = u;
 }
 
 async function unarchiveConvo(convoId) {
@@ -23901,16 +24127,17 @@ function renderSingleDmMessageHtml(m, { uid, convoId, name, photo, isLast, dateS
   if (m.poll) content += renderInteractivePoll(m.poll, 'dm', convoId, m.id);
   if (m.locationPin) content = renderLocationPinCard(m.locationPin);
   if (m.imageURL) {
-    const isVideoMedia = m.mediaType === 'video' || /\.(mp4|webm|mov|m4v)(\?|#|$)/i.test(m.imageURL || '');
-    if (isVideoMedia) content += `<video src="${m.imageURL}" class="msg-image" style="background:#000" controls playsinline preload="metadata"></video>`;
-    else content += `<img src="${m.imageURL}" class="msg-image" onclick="viewImage('${m.imageURL}')">`;
+    const safeMsgMedia = safeHttpUrl(m.imageURL, { allowMediaData: true });
+    const isVideoMedia = m.mediaType === 'video' || /\.(mp4|webm|mov|m4v)(\?|#|$)/i.test(safeMsgMedia);
+    if (safeMsgMedia && isVideoMedia) content += `<video src="${esc(safeMsgMedia)}" class="msg-image" style="background:#000" controls playsinline preload="metadata"></video>`;
+    else if (safeMsgMedia) content += `<img src="${esc(safeMsgMedia)}" alt="Attachment" class="msg-image" onclick="viewImage('${escJs(safeMsgMedia)}')">`;
   }
   const isSharedPost = (!m.deleted && m.type === 'share_post' && m.payload?.postId) || (!m.deleted && m.text && m.text.startsWith('shared post::'));
   if (isSharedPost) {
     const pl = m.payload || {};
     const postId = pl.postId || (m.text ? m.text.replace('shared post::', '').trim() : '');
     let mediaPreview = '';
-    const mediaUrl = pl.mediaURL || '';
+    const mediaUrl = safeHttpUrl(pl.mediaURL || '', { allowMediaData: true });
     const isVid = pl.mediaType === 'video' || /\.(mp4|webm|mov|m4v)(\?|#|$)/i.test(mediaUrl);
     if (mediaUrl && isVid) {
       mediaPreview = `<div style="position:relative;border-radius:10px;overflow:hidden;margin-bottom:8px;max-height:140px;background:#000">
@@ -23920,11 +24147,11 @@ function renderSingleDmMessageHtml(m, { uid, convoId, name, photo, isLast, dateS
       </div>
     </div>`;
     } else if (mediaUrl) {
-      mediaPreview = `<div style="border-radius:10px;overflow:hidden;margin-bottom:8px;max-height:140px"><img src="${esc(mediaUrl)}" style="width:100%;max-height:140px;object-fit:cover;display:block"></div>`;
+      mediaPreview = `<div style="border-radius:10px;overflow:hidden;margin-bottom:8px;max-height:140px"><img src="${esc(mediaUrl)}" alt="Shared post" style="width:100%;max-height:140px;object-fit:cover;display:block"></div>`;
     }
     const snippetText = pl.content ? `<div class="shared-post-body">${esc(pl.content)}</div>` : '';
     const authorLabel = pl.authorName ? `<span class="shared-post-author">by ${esc(pl.authorName)}</span>` : '';
-    content = `<div class="shared-post-card" onclick="viewPost('${postId}')">
+    content = `<div class="shared-post-card" onclick="viewPost('${escJs(postId)}')">
     ${mediaPreview}
     <div class="shared-post-header">
       <span class="shared-post-badge"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg> Shared Post</span>
@@ -23935,12 +24162,13 @@ function renderSingleDmMessageHtml(m, { uid, convoId, name, photo, isLast, dateS
   </div>`;
   } else if (!m.deleted && m.type === 'story_reply' && m.payload) {
     const sp = m.payload;
+    const safeStoryThumb = safeHttpUrl(sp.storyPreview || '', { allowMediaData: true });
     let storyThumb = '';
-    if (sp.storyPreview && sp.storyType === 'photo') {
-      storyThumb = `<img src="${sp.storyPreview}" style="width:100%;max-height:100px;object-fit:cover;border-radius:6px;margin-bottom:6px;display:block">`;
-    } else if (sp.storyPreview && sp.storyType === 'video') {
+    if (safeStoryThumb && sp.storyType === 'photo') {
+      storyThumb = `<img src="${esc(safeStoryThumb)}" alt="Story" style="width:100%;max-height:100px;object-fit:cover;border-radius:6px;margin-bottom:6px;display:block">`;
+    } else if (safeStoryThumb && sp.storyType === 'video') {
       storyThumb = `<div style="position:relative;border-radius:6px;overflow:hidden;margin-bottom:6px;max-height:100px">
-      <video src="${sp.storyPreview}" style="width:100%;max-height:100px;object-fit:cover;display:block" preload="metadata" muted></video>
+      <video src="${esc(safeStoryThumb)}" style="width:100%;max-height:100px;object-fit:cover;display:block" preload="metadata" muted></video>
       <div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.25)">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="white"><polygon points="5 3 19 12 5 21 5 3"/></svg>
       </div>
@@ -24162,10 +24390,11 @@ async function openChat(convoId) {
     if (dmReply) dmReply.style.display = 'none';
     _chatViewportCleanup = setupViewportFollow(msgs);
 
+    // Always stream the LATEST 100 messages (desc + reverse) so DMs never freeze after message #100
     chatUnsub = db.collection('conversations').doc(convoId)
-      .collection('messages').orderBy('createdAt', 'asc').limit(100)
+      .collection('messages').orderBy('createdAt', 'desc').limit(100)
       .onSnapshot(snap => {
-        const messages = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        const messages = snap.docs.map(d => ({ id: d.id, ...d.data() })).reverse();
         _dmMessagesCache.set(convoId, {
           messages,
           fetchedAt: Date.now(),
@@ -24736,20 +24965,18 @@ async function blockUserFromChat(uid, name, convoId) {
   if (!window.confirm(`Block ${name}? They won't be able to message you (including anonymously).`)) return;
   closeModal();
   try {
-    // Add to my blocked list
+    // Add to my blocked list (self-owned user doc only — complies with strict firestore.rules)
     await db.collection('users').doc(state.user.uid).update({
       blockedUsers: FieldVal.arrayUnion(uid)
     });
-    // Add me to their blockedBy list
-    await db.collection('users').doc(uid).update({
-      blockedBy: FieldVal.arrayUnion(state.user.uid)
-    });
     // Archive the conversation
-    await db.collection('conversations').doc(convoId).update({
-      archived: FieldVal.arrayUnion(state.user.uid),
-      blocked: true
-    });
-    state.profile.blockedUsers = [...(state.profile.blockedUsers || []), uid];
+    if (convoId) {
+      await db.collection('conversations').doc(convoId).update({
+        archived: FieldVal.arrayUnion(state.user.uid),
+        blocked: true
+      }).catch(() => {});
+    }
+    state.profile.blockedUsers = Array.from(new Set([...(state.profile.blockedUsers || []), uid]));
     toast(`${name} blocked`);
     refreshCurrentMessageList();
     showScreen('app');
@@ -24771,9 +24998,6 @@ async function unblockUser(uid, name = '') {
   try {
     await db.collection('users').doc(state.user.uid).update({
       blockedUsers: FieldVal.arrayRemove(uid)
-    });
-    await db.collection('users').doc(uid).update({
-      blockedBy: FieldVal.arrayRemove(state.user.uid)
     });
     state.profile.blockedUsers = (state.profile.blockedUsers || []).filter(b => b !== uid);
     toast(`${name} unblocked`);
@@ -25322,41 +25546,28 @@ async function notifyAdminOfReport(reportData = {}) {
 }
 
 async function submitPostReport(postId) {
+  if (!requireVerifiedStudent('report posts')) return;
   const reason = document.querySelector('input[name="report-reason"]:checked')?.value;
   if (!reason) return toast('Select a reason');
   try {
-    const postRef = db.collection('posts').doc(postId);
-    const postDoc = await postRef.get();
+    const postDoc = await db.collection('posts').doc(postId).get();
     if (!postDoc.exists) return toast('Post no longer exists');
     const post = postDoc.data() || {};
-    if ((post.reportedBy || []).includes(state.user.uid)) {
-      closeModal();
-      return toast('You already reported this post');
-    }
-    const nextReportsCount = (post.reportsCount || 0) + 1;
-    const updates = {
-      reportsCount: FieldVal.increment(1),
-      reportedBy: FieldVal.arrayUnion(state.user.uid),
-      lastReportReason: reason,
-      lastReportedAt: FieldVal.serverTimestamp()
-    };
-    if (nextReportsCount >= 3) {
-      updates.shadowHidden = true;
-      updates.moderationStatus = 'shadow-hidden';
-    }
-    await postRef.update(updates);
+    // Write directly to /reports (moderated by Admin — avoids unauthorized mutation of another user's post doc)
     await db.collection('reports').add({
       type: 'post',
       postId,
+      targetId: postId,
+      details: clampText(post.content || '[media post]', 120),
       reporterId: state.user.uid,
       targetAuthorId: post.authorId || '',
       reason,
       createdAt: FieldVal.serverTimestamp(),
       status: 'open'
     });
-    notifyAdminOfReport({ postId, reason, reportsCount: nextReportsCount });
+    notifyAdminOfReport({ postId, reason, reportsCount: 1 });
     closeModal();
-    toast('Post reported');
+    toast('Post reported — thank you for keeping campus safe.');
   } catch (e) {
     console.error(e);
     toast('Report failed');
@@ -25666,8 +25877,8 @@ function renderProfileAbout(user) {
       ${isMe ? `<div class="about-item"><span class="about-icon">👻</span><div><div class="about-label">Anonymous Messages</div><div class="about-value">${allowAnonymousDMsFor(user) ? 'Allowed from non-friends' : 'Friends only'}</div></div></div>` : ''}
       ${user.joinedAt ? `<div class="about-item"><span class="about-icon">🗓</span><div><div class="about-label">Joined</div><div class="about-value">${timeAgo(user.joinedAt)}</div></div></div>` : ''}
       ${isMe ? `<div class="about-item"><span class="about-icon">🚫</span><div><div class="about-label">Blocked Users</div><div id="blocked-users-list">${blockedUsers.length ? '<span class="inline-spinner"></span>' : 'None'}</div></div></div>` : ''}
-      ${isMe ? `<div class="about-item backend-debug-card"><span class="about-icon">🧪</span><div><div class="about-label">Backend Diagnostics</div><div class="about-value">Appwrite + Notifications</div><div id="backend-debug-status" class="backend-debug-status">Tap a test below to run checks.</div><div class="backend-debug-actions"><button class="btn-outline btn-sm" onclick="runAppwriteBackendDiagnostics()">Test Appwrite</button><button class="btn-outline btn-sm" onclick="sendAppwritePing()">Send Ping</button><button class="btn-outline btn-sm" onclick="runNotificationDiagnostics()">Test Notifications</button><button class="btn-outline btn-sm" onclick="sendDebugLocalNotification()">Send Local Test</button><button class="btn-outline btn-sm" onclick="sendGatewayNotificationProbe()">Gateway Probe</button><button class="btn-outline btn-sm" onclick="runShadowSyncProbe()">Shadow Probe</button><button class="btn-outline btn-sm" id="backend-mirror-toggle-btn" onclick="toggleAppwriteMirror()">${shouldMirrorToAppwrite() ? 'Disable Mirror' : 'Enable Mirror'}</button></div></div></div>` : ''}
-    </div>${isMe && blockedUsers.length ? '<script>loadBlockedUsersList()</script>' : ''}`;
+      ${isMe && _isAdmin ? `<div class="about-item backend-debug-card"><span class="about-icon">🧪</span><div><div class="about-label">Backend Diagnostics (Admin)</div><div class="about-value">Appwrite + Notifications</div><div id="backend-debug-status" class="backend-debug-status">Tap a test below to run checks.</div><div class="backend-debug-actions"><button class="btn-outline btn-sm" onclick="runAppwriteBackendDiagnostics()">Test Appwrite</button><button class="btn-outline btn-sm" onclick="sendAppwritePing()">Send Ping</button><button class="btn-outline btn-sm" onclick="runNotificationDiagnostics()">Test Notifications</button><button class="btn-outline btn-sm" onclick="sendDebugLocalNotification()">Send Local Test</button><button class="btn-outline btn-sm" onclick="sendGatewayNotificationProbe()">Gateway Probe</button><button class="btn-outline btn-sm" onclick="runShadowSyncProbe()">Shadow Probe</button><button class="btn-outline btn-sm" id="backend-mirror-toggle-btn" onclick="toggleAppwriteMirror()">${shouldMirrorToAppwrite() ? 'Disable Mirror' : 'Enable Mirror'}</button></div></div></div>` : ''}
+    </div>`;
 }
 
 function renderProfilePhotos(posts) {
@@ -26480,7 +26691,7 @@ function editProfile(initialTab = 'profile') {
           if (photoChanged) authProfileUpdate.photoURL = finalUpdates.photoURL || '';
           state.user.updateProfile?.(authProfileUpdate).catch(() => { });
         }
-        if (state.page === 'chat') loadDMList().catch(() => { });
+        if (state.page === 'chat') loadDMList();
         if (compressedDataUrl) toast('Profile photo synced ✓');
       } catch (e) {
         console.error('Background editProfile sync failed:', e);
@@ -26580,9 +26791,16 @@ function cancelVoiceRecord(ctx = '') {
   }
   _voiceRecorder = null; _voiceChunks = [];
   clearInterval(_voiceInterval);
-  const recId = ctx ? 'gchat-voice-recorder' : 'voice-recorder';
-  const el = document.getElementById(recId);
-  if (el) el.style.display = 'none';
+  _voiceInterval = null;
+  if (!ctx || ctx === 'nav') {
+    const dmEl = document.getElementById('voice-recorder');
+    const grpEl = document.getElementById('gchat-voice-recorder');
+    if (dmEl) dmEl.style.display = 'none';
+    if (grpEl) grpEl.style.display = 'none';
+  } else {
+    const el = document.getElementById('gchat-voice-recorder');
+    if (el) el.style.display = 'none';
+  }
 }
 
 function stopVoiceAndSend(ctx = '') {
@@ -27713,8 +27931,8 @@ function renderAdminResidencesTab(stage) {
   const list = (s.residences || []).filter(r => {
     const hasOverride = !!(overrides[r.id] || (r.accreditationNumber && overrides[r.accreditationNumber]));
     if (s.resFilter === 'updated' && !hasOverride) return false;
-    if (s.resFilter === 'campus' && r.type !== 'campus') return false;
-    if (s.resFilter === 'private' && r.type === 'campus') return false;
+    if (s.resFilter === 'campus' && r.type !== 'on_campus') return false;
+    if (s.resFilter === 'private' && r.type === 'on_campus') return false;
     if (!q) return true;
     return `${r.name || ''} ${r.address || ''} ${r.suburb || ''} ${r.accreditationNumber || ''}`.toLowerCase().includes(q);
   });
@@ -27799,9 +28017,9 @@ function openAdminResidenceEditor(resId) {
         <div>
           <label class="admin-field-lbl">Availability</label>
           <select id="ares-avail">
-            <option value="Available" ${(res.availability || 'Available') === 'Available' ? 'selected' : ''}>Available</option>
-            <option value="Limited Space" ${res.availability === 'Limited Space' ? 'selected' : ''}>Limited Space</option>
-            <option value="Full" ${res.availability === 'Full' ? 'selected' : ''}>Full</option>
+            <option value="available" ${String(res.availability || 'available').toLowerCase().startsWith('avail') ? 'selected' : ''}>Available</option>
+            <option value="limited" ${String(res.availability || '').toLowerCase().includes('limit') ? 'selected' : ''}>Limited Space</option>
+            <option value="full" ${String(res.availability || '').toLowerCase().startsWith('full') ? 'selected' : ''}>Full</option>
           </select>
         </div>
         <div><label class="admin-field-lbl">Pricing / NSFAS Note</label><input type="text" id="ares-pricing" value="${esc(res.pricing || '')}" placeholder="e.g. NSFAS accredited"></div>
@@ -27836,7 +28054,7 @@ async function adminSaveResidenceUpdate(resId) {
     address: ($('#ares-address')?.value || '').trim(),
     suburb: ($('#ares-suburb')?.value || '').trim(),
     gender: $('#ares-gender')?.value || res.gender || 'Mixed / Open',
-    availability: $('#ares-avail')?.value || 'Available',
+    availability: ($('#ares-avail')?.value || 'available').toLowerCase(),
     pricing: ($('#ares-pricing')?.value || '').trim(),
     phone: ($('#ares-phone')?.value || '').trim(),
     whatsapp: ($('#ares-whatsapp')?.value || '').trim(),
@@ -27859,7 +28077,7 @@ async function adminSaveResidenceUpdate(resId) {
     if (typeof window.applyCloudDataToResidence === 'function') {
       window.applyCloudDataToResidence(res, payload);
     }
-    try { localStorage.setItem('unibo_res_profile_' + res.id, JSON.stringify(payload)); } catch (_) { }
+    try { localStorage.setItem('unibo_res_profile_' + res.id, JSON.stringify({ ...payload, updatedAt: new Date().toISOString() })); } catch (_) { }
     _adminPanelState.resOverrides[res.id] = payload;
     toast(`Updated "${payload.name}" live for all students!`);
     renderActiveAdminTab();
@@ -27875,18 +28093,21 @@ function renderAdminModerationTab(stage) {
   const sub = s.modSubTab || 'reports';
   let bodyHtml = '';
   if (sub === 'reports') {
-    bodyHtml = s.reports.length ? s.reports.map(rep => `
+    bodyHtml = s.reports.length ? s.reports.map(rep => {
+      const repPostId = rep.postId || rep.targetId || '';
+      return `
       <div class="admin-res-card">
         <div class="admin-res-copy">
           <div class="admin-user-name">${esc(rep.reason || 'Reported content')} <span class="admin-badge is-prev">${esc(rep.type || 'post')}</span></div>
-          <div class="admin-user-meta">${esc(clampText(rep.details || rep.targetId || '', 80))} · ${timeAgo(rep.createdAt)}</div>
+          <div class="admin-user-meta">${esc(clampText(rep.details || repPostId || '', 80))} · ${timeAgo(rep.createdAt)}</div>
         </div>
         <div style="display:flex;gap:6px">
-          ${rep.targetId && (rep.type || 'post') === 'post' ? `<button type="button" class="btn-xs btn-outline" onclick="viewPost('${escJs(rep.targetId)}')">View</button>` : ''}
+          ${repPostId && (rep.type || 'post') === 'post' ? `<button type="button" class="btn-xs btn-outline" onclick="viewPost('${escJs(repPostId)}')">View</button>` : ''}
           <button type="button" class="btn-danger-sm" onclick="adminResolveReport('${escJs(rep.id)}')">Resolve</button>
         </div>
       </div>
-    `).join('') : '<p class="admin-help" style="text-align:center;padding:18px">🎉 No open user reports.</p>';
+    `;
+    }).join('') : '<p class="admin-help" style="text-align:center;padding:18px">🎉 No open user reports.</p>';
   } else if (sub === 'posts') {
     bodyHtml = s.posts.length ? s.posts.slice(0, 40).map(p => `
       <div class="admin-res-card">
@@ -27914,12 +28135,15 @@ function renderAdminModerationTab(stage) {
       </div>
     `).join('') : '<p class="admin-help" style="text-align:center;padding:18px">No marketplace listings.</p>';
   } else {
-    const allGrps = [...s.groups, ...s.asgGroups];
+    const allGrps = [
+      ...(s.groups || []).map(g => ({ ...g, _sourceCol: 'groups' })),
+      ...(s.asgGroups || []).map(g => ({ ...g, _sourceCol: 'assignmentGroups' }))
+    ];
     bodyHtml = allGrps.length ? allGrps.slice(0, 40).map(g => `
-      <div class="admin-res-card" onclick="closeModal();openGroupDetail('${escJs(g.id)}')" style="cursor:pointer">
+      <div class="admin-res-card" onclick="closeModal();${g._sourceCol === 'assignmentGroups' ? `openGroupDetail('${escJs(g.id)}')` : `openGroupChat('${escJs(g.id)}','groups')`}" style="cursor:pointer">
         <div class="admin-res-copy">
           <div class="admin-user-name">${esc(g.groupTitle || g.name || g.assignmentTitle || 'Study Group')}</div>
-          <div class="admin-user-meta">${esc(g.moduleCode || 'General')} · ${(g.members || []).length} members</div>
+          <div class="admin-user-meta">${esc(g.moduleCode || (g._sourceCol === 'groups' ? (g.type || 'Group') : 'General'))} · ${(g.members || []).length} members</div>
         </div>
       </div>
     `).join('') : '<p class="admin-help" style="text-align:center;padding:18px">No groups yet.</p>';
@@ -28375,6 +28599,14 @@ document.addEventListener('DOMContentLoaded', () => {
   setTimeout(checkLandlordPortalHash, 600);
   window.addEventListener('online', () => {
     updateOfflineStatusBanner();
+    if (window.UNIBO_OFFLINE_SDK_FALLBACK) {
+      toast('Back online — reconnecting Unibo…');
+      setTimeout(() => window.location.reload(), 600);
+      return;
+    }
+    if (state.user?.isCachedOfflineStub && auth?.currentUser) {
+      state.user = auth.currentUser;
+    }
     startLiveSessionServices();
     toast('Back online ✓');
   });
@@ -29010,20 +29242,24 @@ document.addEventListener('DOMContentLoaded', () => {
       `;
       }
 
+      const waNum = String(res.whatsapp || '').replace(/[^0-9]/g, '');
       const waMsg = `Hey, I saw ${formatResidenceTitleCase(res.name)} on Unibo. Is space still available?`;
-      const waBtn = res.whatsapp ? `
-      <a class="res-btn res-btn-whatsapp" href="https://wa.me/${res.whatsapp}?text=${encodeURIComponent(waMsg)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">
+      const waBtn = waNum ? `
+      <a class="res-btn res-btn-whatsapp" href="https://wa.me/${esc(waNum)}?text=${encodeURIComponent(waMsg)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">
         ${uiIcon('message', 13)} WhatsApp
       </a>
     ` : '';
 
-      const callBtn = res.phone ? `
-      <a class="res-btn res-btn-call" href="tel:${res.phone}" onclick="event.stopPropagation()">
+      const telNum = String(res.phone || '').replace(/[^0-9+\-\s()]/g, '').trim();
+      const callBtn = telNum ? `
+      <a class="res-btn res-btn-call" href="tel:${esc(telNum)}" onclick="event.stopPropagation()">
         ${uiIcon('phone', 13)} Call
       </a>
     ` : '';
 
-      const directionsUrl = `https://www.google.com/maps/dir/?api=1&destination=${res.lat},${res.lng}`;
+      const safeLat = Number.isFinite(Number(res.lat)) ? Number(res.lat) : -25.82895;
+      const safeLng = Number.isFinite(Number(res.lng)) ? Number(res.lng) : 25.61015;
+      const directionsUrl = `https://www.google.com/maps/dir/?api=1&destination=${safeLat},${safeLng}`;
 
       return `
       <div class="res-card" onclick="openResidenceDetail('${escJs(res.id)}')">
@@ -29212,20 +29448,24 @@ document.addEventListener('DOMContentLoaded', () => {
       ? `<span class="res-badge-on-campus">🏛️ NWU On-Campus</span>`
       : `<span class="res-badge-private">✓ Accredited 2026</span>`;
 
+    const waPreviewNum = String(res.whatsapp || '').replace(/[^0-9]/g, '');
     const waPreviewMsg = `Hey, I saw ${formatResidenceTitleCase(res.name)} on Unibo. Is space still available?`;
-    const waBtn = res.whatsapp ? `
-    <a class="res-btn res-btn-whatsapp" href="https://wa.me/${res.whatsapp}?text=${encodeURIComponent(waPreviewMsg)}" target="_blank" rel="noopener">
+    const waBtn = waPreviewNum ? `
+    <a class="res-btn res-btn-whatsapp" href="https://wa.me/${esc(waPreviewNum)}?text=${encodeURIComponent(waPreviewMsg)}" target="_blank" rel="noopener noreferrer">
       💬 WhatsApp
     </a>
   ` : '';
 
-    const callBtn = res.phone ? `
-    <a class="res-btn res-btn-call" href="tel:${res.phone}">
+    const telPreviewNum = String(res.phone || '').replace(/[^0-9+\-\s()]/g, '').trim();
+    const callBtn = telPreviewNum ? `
+    <a class="res-btn res-btn-call" href="tel:${esc(telPreviewNum)}">
       📞 Call
     </a>
   ` : '';
 
-    const directionsUrl = `https://www.google.com/maps/dir/?api=1&destination=${res.lat},${res.lng}`;
+    const safeMapLat = Number.isFinite(Number(res.lat)) ? Number(res.lat) : -25.82895;
+    const safeMapLng = Number.isFinite(Number(res.lng)) ? Number(res.lng) : 25.61015;
+    const directionsUrl = `https://www.google.com/maps/dir/?api=1&destination=${safeMapLat},${safeMapLng}`;
 
     sheet.innerHTML = `
     <div class="res-preview-handle"></div>
@@ -29399,34 +29639,40 @@ document.addEventListener('DOMContentLoaded', () => {
       : `<span class="res-badge-private">✓ Official NWU Accredited Landlord</span>`;
 
     let availBadgeHtml = '';
-    if (res.availability === 'full') {
+    const normAvail = String(res.availability || '').toLowerCase();
+    if (normAvail.startsWith('full')) {
       availBadgeHtml = '<span class="res-dist-pill" style="background:#FEE2E2;color:#DC2626;font-weight:700">🔴 Fully Booked</span>';
-    } else if (res.availability === 'limited') {
+    } else if (normAvail.includes('limit')) {
       availBadgeHtml = '<span class="res-dist-pill" style="background:#FEF3C7;color:#D97706;font-weight:700">🟡 Limited Beds</span>';
-    } else if (res.availability === 'available') {
-      availBadgeHtml = '<span class="res-dist-pill" style="background:#ECFDF5;color:#059669;font-weight:700">🟢 Beds Available (2026)</span>';
+    } else if (normAvail.startsWith('avail')) {
+      availBadgeHtml = '<span class="res-dist-pill" style="background:#ECFDF5;color:#059669;font-weight:700">🟢 Beds Available</span>';
     }
 
+    const waDetailNum = String(res.whatsapp || '').replace(/[^0-9]/g, '');
     const waPrefill = `Hey, I saw ${formatResidenceTitleCase(res.name)} on Unibo. Is space still available?`;
-    const waBtn = res.whatsapp ? `
-    <a class="res-btn res-btn-whatsapp" href="https://wa.me/${res.whatsapp}?text=${encodeURIComponent(waPrefill)}" target="_blank" rel="noopener" style="flex:1;justify-content:center;height:44px;font-size:13.5px;font-weight:700">
+    const waBtn = waDetailNum ? `
+    <a class="res-btn res-btn-whatsapp" href="https://wa.me/${esc(waDetailNum)}?text=${encodeURIComponent(waPrefill)}" target="_blank" rel="noopener noreferrer" style="flex:1;justify-content:center;height:44px;font-size:13.5px;font-weight:700">
       💬 WhatsApp Landlord
     </a>
   ` : '';
 
-    const callBtn = res.phone ? `
-    <a class="res-btn res-btn-call" href="tel:${res.phone}" style="flex:1;justify-content:center;height:44px;font-size:13.5px;font-weight:700">
-      📞 Call (${esc(res.phone)})
+    const telDetailNum = String(res.phone || '').replace(/[^0-9+\-\s()]/g, '').trim();
+    const callBtn = telDetailNum ? `
+    <a class="res-btn res-btn-call" href="tel:${esc(telDetailNum)}" style="flex:1;justify-content:center;height:44px;font-size:13.5px;font-weight:700">
+      📞 Call (${esc(telDetailNum)})
     </a>
   ` : '';
 
-    const emailBtn = res.email ? `
-    <a class="res-btn" href="mailto:${res.email}?subject=Accommodation%20Inquiry%20-%20Unibo%20(${encodeURIComponent(res.name)})" style="width:100%;justify-content:center;height:38px;font-size:13px">
-      ✉️ Email: ${esc(res.email)}
+    const cleanEmail = String(res.email || '').trim().replace(/[\s<>"']/g, '');
+    const emailBtn = cleanEmail && cleanEmail.includes('@') ? `
+    <a class="res-btn" href="mailto:${esc(cleanEmail)}?subject=Accommodation%20Inquiry%20-%20Unibo%20(${encodeURIComponent(res.name)})" style="width:100%;justify-content:center;height:38px;font-size:13px">
+      ✉️ Email: ${esc(cleanEmail)}
     </a>
   ` : '';
 
-    const directionsUrl = `https://www.google.com/maps/dir/?api=1&destination=${res.lat},${res.lng}`;
+    const safeDetLat = Number.isFinite(Number(res.lat)) ? Number(res.lat) : -25.82895;
+    const safeDetLng = Number.isFinite(Number(res.lng)) ? Number(res.lng) : 25.61015;
+    const directionsUrl = `https://www.google.com/maps/dir/?api=1&destination=${safeDetLat},${safeDetLng}`;
 
     const amenitiesHtml = (res.amenities && res.amenities.length ? res.amenities : [
       '24/7 Security', 'Study Facilities', 'Water & Electricity', 'Safe Student Environment'

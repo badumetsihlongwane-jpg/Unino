@@ -10,7 +10,7 @@ import {
 } from 'node-appwrite';
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8' };
-const FUNCTION_VERSION = '2026-11-30-azure-apk-360-v17';
+const FUNCTION_VERSION = '2026-12-04-hardened-v18';
 const GITHUB_APK_RELEASE_API = 'https://api.github.com/repos/badumetsihlongwane-jpg/Unino/releases/tags/latest';
 const GITHUB_APK_DIRECT_URL = 'https://github.com/badumetsihlongwane-jpg/Unino/releases/latest/download/Unibo.apk';
 const AZURE_APK_BLOB_NAME = 'releases/Unibo-latest.apk';
@@ -22,8 +22,23 @@ const DEFAULT_AZURE_PROFILE_CONTAINER = 'profile-pictures';
 const DEFAULT_AZURE_MEDIA_CONTAINER = 'app-media';
 const AZURE_BLOB_API_VERSION = '2023-11-03';
 const MAX_PROFILE_IMAGE_BYTES = 2 * 1024 * 1024;
+const MAX_LANDLORD_IMAGE_BYTES = 3 * 1024 * 1024;
 const MAX_MEDIA_PROXY_BYTES = 4 * 1024 * 1024;
+const MAX_PUSH_TARGETS_PER_USER = 5;
 const ADMIN_EMAIL = 'admin@mynwu.ac.za';
+const STUDENT_EMAIL_RE = /^\d{7,8}@mynwu\.ac\.za$/i;
+const ALLOWED_ORIGINS_DEFAULT = [
+  'https://unibo.social',
+  'https://www.unibo.social',
+  'https://unino-b215f.web.app',
+  'https://unino-b215f.firebaseapp.com',
+  'https://localhost',
+  'http://localhost',
+  'capacitor://localhost',
+  'http://localhost:5173',
+  'http://127.0.0.1:5173'
+];
+const _rateBuckets = new Map();
 const ALLOWED_MEDIA_FOLDERS = new Set([
   'posts', 'images', 'videos', 'stories', 'comments', 'events',
   'listings', 'group-covers', 'voice', 'chat-images', 'residences', 'tour360', 'general'
@@ -34,17 +49,67 @@ let _avatarBucketEnsured = false;
 const _azureContainersEnsured = new Set();
 let _azureMediaCorsEnsured = false;
 
+function getAllowedOrigins() {
+  const extra = String(process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean);
+  return new Set([...ALLOWED_ORIGINS_DEFAULT, ...extra]);
+}
+
 function corsHeaders(req) {
-  const origin = (req?.headers?.origin || req?.headers?.Origin || '').trim();
-  // Allow known app/web origins. Fallback to wildcard for easier staged migration diagnostics.
-  const allowOrigin = origin || '*';
-  return {
-    'access-control-allow-origin': allowOrigin,
+  const origin = String(req?.headers?.origin || req?.headers?.Origin || '').trim();
+  const allowed = getAllowedOrigins();
+  const base = {
     'access-control-allow-methods': 'GET,POST,DELETE,OPTIONS',
-    'access-control-allow-headers': 'Content-Type, Authorization, X-Requested-With',
+    'access-control-allow-headers': 'Content-Type, Authorization, X-Requested-With, X-Sync-Secret, X-Landlord-Token',
     'access-control-max-age': '86400',
     vary: 'Origin'
   };
+  if (origin && allowed.has(origin)) {
+    return { 'access-control-allow-origin': origin, ...base };
+  }
+  if (!origin) {
+    return { 'access-control-allow-origin': 'https://unibo.social', ...base };
+  }
+  return base;
+}
+
+function checkRateLimit(bucketKey, maxHits, windowMs) {
+  const now = Date.now();
+  const arr = (_rateBuckets.get(bucketKey) || []).filter(ts => now - ts < windowMs);
+  if (arr.length >= maxHits) {
+    _rateBuckets.set(bucketKey, arr);
+    return false;
+  }
+  arr.push(now);
+  _rateBuckets.set(bucketKey, arr);
+  if (_rateBuckets.size > 2000) {
+    const oldestKey = _rateBuckets.keys().next().value;
+    if (oldestKey) _rateBuckets.delete(oldestKey);
+  }
+  return true;
+}
+
+function isAdminAuth(auth) {
+  return !!auth?.emailVerified && String(auth?.email || '').trim().toLowerCase() === ADMIN_EMAIL;
+}
+
+function isAuthorizedUniboAccount(auth) {
+  if (!auth?.uid) return false;
+  if (isAdminAuth(auth)) return true;
+  return STUDENT_EMAIL_RE.test(String(auth?.email || '').trim());
+}
+
+function verifyLandlordLinkToken(resId = '', token = '') {
+  const secret = String(process.env.LANDLORD_LINK_SECRET || '').trim();
+  if (!secret) return true; // Backwards-compatible until LANDLORD_LINK_SECRET is configured
+  const provided = String(token || '').trim();
+  if (!provided) return false;
+  const expected = crypto.createHmac('sha256', secret).update(String(resId)).digest('hex').slice(0, 32);
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
 function json(req, res, status, payload) {
@@ -79,16 +144,18 @@ const DEFAULT_FIREBASE_WEB_API_KEY = 'AIzaSyClbenDcEzwjAiEO8x8-5atWsrFKrQpdgc';
 const DEFAULT_APPWRITE_ENDPOINT = 'https://fra.cloud.appwrite.io/v1';
 const DEFAULT_APPWRITE_PROJECT_ID = '69dd43b6002414cdfb70';
 
-function resolveFirebaseApiKey(apiKeyOverride = '') {
-  const candidate = String(apiKeyOverride || process.env.FIREBASE_WEB_API_KEY || '').trim();
+function resolveFirebaseApiKey() {
+  // SECURITY: Never accept firebaseApiKey from untrusted client request bodies.
+  // Always pin token verification to the server-configured Firebase project (`unino-b215f`).
+  const candidate = String(process.env.FIREBASE_WEB_API_KEY || '').trim();
   if (candidate && !candidate.startsWith('http') && candidate.length > 20) {
     return candidate;
   }
   return DEFAULT_FIREBASE_WEB_API_KEY;
 }
 
-async function verifyFirebaseToken(idToken, apiKeyOverride = '') {
-  const firebaseApiKey = resolveFirebaseApiKey(apiKeyOverride);
+async function verifyFirebaseToken(idToken) {
+  const firebaseApiKey = resolveFirebaseApiKey();
   if (!firebaseApiKey) throw new Error('Missing FIREBASE_WEB_API_KEY');
   const resp = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseApiKey)}`, {
     method: 'POST',
@@ -108,7 +175,11 @@ async function verifyFirebaseToken(idToken, apiKeyOverride = '') {
   const data = await resp.json();
   const user = data?.users?.[0];
   if (!user?.localId) throw new Error('Invalid Firebase token');
-  return { uid: user.localId, email: user.email || '' };
+  return {
+    uid: user.localId,
+    email: user.email || '',
+    emailVerified: Boolean(user.emailVerified)
+  };
 }
 
 function getAppwriteConfig() {
@@ -355,13 +426,15 @@ async function ensureUserPushTarget({ firebaseUid, token, platform = 'android', 
     }
   }
 
-  // Clean up any older/stale push targets for this user with different identifiers
+  // Preserve multi-device logins: only prune oldest stale push targets if user exceeds MAX_PUSH_TARGETS_PER_USER
   try {
     const activeId = target?.$id || targetId;
-    for (const t of existingTargets) {
-      if (String(t?.providerType || '') === 'push' && t.$id !== activeId && t.identifier !== token) {
-        await users.deleteTarget(appwriteUserId, t.$id).catch(() => {});
-      }
+    const otherPushTargets = existingTargets
+      .filter(t => String(t?.providerType || '') === 'push' && t.$id !== activeId && t.identifier !== token)
+      .sort((a, b) => String(b.$updatedAt || b.$createdAt || '').localeCompare(String(a.$updatedAt || a.$createdAt || '')));
+    const staleToPrune = otherPushTargets.slice(Math.max(0, MAX_PUSH_TARGETS_PER_USER - 1));
+    for (const t of staleToPrune) {
+      await users.deleteTarget(appwriteUserId, t.$id).catch(() => {});
     }
   } catch (_) {}
 
@@ -642,14 +715,14 @@ function sanitizeAzureUid(uid = '') {
   return String(uid || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
 }
 
-function validateProfileImageDataUrl(dataUrl = '') {
+function validateProfileImageDataUrl(dataUrl = '', maxBytes = MAX_PROFILE_IMAGE_BYTES) {
   const raw = String(dataUrl || '').trim();
   const m = raw.match(/^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\s]+)$/i);
   if (!m) throw new Error('invalid-image-format: only JPEG, PNG, and WebP images are supported');
   const declaredMime = m[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : m[1].toLowerCase();
   const buf = Buffer.from(m[2].replace(/\s+/g, ''), 'base64');
   if (!buf.length) throw new Error('empty-image');
-  if (buf.length > MAX_PROFILE_IMAGE_BYTES) throw new Error('image-too-large: max 2MB after compression');
+  if (buf.length > maxBytes) throw new Error(`image-too-large: max ${Math.round(maxBytes / (1024 * 1024))}MB after compression`);
 
   // Verify magic bytes so disguised/corrupt payloads are rejected server-side
   const isJpeg = buf.length >= 3 && buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF;
@@ -660,6 +733,30 @@ function validateProfileImageDataUrl(dataUrl = '') {
   if (isPng) return { buf, mime: 'image/png', ext: 'png' };
   if (isWebp) return { buf, mime: 'image/webp', ext: 'webp' };
   throw new Error(`invalid-image-bytes: file signature does not match ${declaredMime}`);
+}
+
+function validateMediaBufferSignature(buf, spec) {
+  if (!buf || !buf.length) throw new Error('empty-media-payload');
+  if (spec.kind === 'image') {
+    const isJpeg = buf.length >= 3 && buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF;
+    const isPng = buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47;
+    const isGif = buf.length >= 6 && (buf.subarray(0, 6).toString('ascii') === 'GIF87a' || buf.subarray(0, 6).toString('ascii') === 'GIF89a');
+    const isWebp = buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP';
+    const isIsoBmff = buf.length >= 12 && buf.subarray(4, 8).toString('ascii') === 'ftyp'; // avif / heic
+    if (isJpeg || isPng || isGif || isWebp || isIsoBmff) return true;
+    throw new Error('invalid-media-bytes: image file signature mismatch');
+  }
+  if (spec.kind === 'audio' || spec.kind === 'video') {
+    const isEbml = buf.length >= 4 && buf[0] === 0x1A && buf[1] === 0x45 && buf[2] === 0xDF && buf[3] === 0xA3; // webm/mkv
+    const isIsoBmff = buf.length >= 8 && buf.subarray(4, 8).toString('ascii') === 'ftyp'; // mp4/m4a/mov/3gp
+    const isOgg = buf.length >= 4 && buf.subarray(0, 4).toString('ascii') === 'OggS';
+    const isRiff = buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF'; // wav
+    const isId3 = buf.length >= 3 && buf.subarray(0, 3).toString('ascii') === 'ID3';
+    const isMp3OrAacSync = buf.length >= 2 && buf[0] === 0xFF && (buf[1] & 0xE0) === 0xE0;
+    if (isEbml || isIsoBmff || isOgg || isRiff || isId3 || isMp3OrAacSync) return true;
+    throw new Error(`invalid-media-bytes: ${spec.kind} file signature mismatch`);
+  }
+  throw new Error('unsupported-media-kind');
 }
 
 function extractOwnedAzureBlobName(uid = '', prevBlobName = '', prevPhotoUrl = '', cfg = null) {
@@ -723,6 +820,7 @@ async function ensureAzureProfileContainer(cfg) {
 async function ensureAzureBlobServiceCorsForUploads(cfg) {
   if (_azureMediaCorsEnsured) return { ready: true, cached: true };
   try {
+    const allowedOriginList = Array.from(getAllowedOrigins()).join(',');
     // Official Azure Blob Storage Set Blob Service Properties XSD element order:
     // AllowedOrigins -> AllowedMethods -> MaxAgeInSeconds -> ExposedHeaders -> AllowedHeaders
     const xmlBody = [
@@ -730,11 +828,11 @@ async function ensureAzureBlobServiceCorsForUploads(cfg) {
       '<StorageServiceProperties>',
       '  <Cors>',
       '    <CorsRule>',
-      '      <AllowedOrigins>*</AllowedOrigins>',
+      `      <AllowedOrigins>${allowedOriginList}</AllowedOrigins>`,
       '      <AllowedMethods>GET,HEAD,OPTIONS,PUT,POST</AllowedMethods>',
       '      <MaxAgeInSeconds>86400</MaxAgeInSeconds>',
-      '      <ExposedHeaders>*</ExposedHeaders>',
-      '      <AllowedHeaders>*</AllowedHeaders>',
+      '      <ExposedHeaders>Content-Length,Content-Range,Content-Type,ETag</ExposedHeaders>',
+      '      <AllowedHeaders>Content-Type,Range,x-ms-blob-type,x-ms-blob-cache-control,x-ms-blob-content-disposition</AllowedHeaders>',
       '    </CorsRule>',
       '  </Cors>',
       '</StorageServiceProperties>'
@@ -816,7 +914,7 @@ async function createAzureMediaUploadSas(auth, { folder = 'general', contentType
   if (!safeUid) throw new Error('invalid-uid');
 
   const cleanFolder = sanitizeMediaFolder(folder);
-  const isAdmin = String(auth?.email || '').trim().toLowerCase() === ADMIN_EMAIL;
+  const isAdmin = isAdminAuth(auth);
   if (cleanFolder === 'tour360' && !isAdmin) {
     throw new Error('forbidden-admin-only');
   }
@@ -853,7 +951,7 @@ async function createAzureMediaUploadSas(auth, { folder = 'general', contentType
 
   const uploadUrl = generateAzureBlobSasUrl(cfg, cfg.mediaContainer, blobName, {
     permissions: 'cw',
-    ttlSeconds: 15 * 60
+    ttlSeconds: 5 * 60
   });
 
   return {
@@ -870,7 +968,7 @@ async function createAzureMediaUploadSas(auth, { folder = 'general', contentType
     ...(proxyUrl ? { proxyUrl } : {}),
     corsReady: !!corsCheck?.ready,
     ...(corsCheck?.ready ? {} : { corsDetail: corsCheck?.detail || `status-${corsCheck?.status || 'unknown'}` }),
-    expiresInSeconds: 900
+    expiresInSeconds: 300
   };
 }
 
@@ -882,7 +980,7 @@ async function uploadMediaViaAzureProxy(auth, { folder = 'general', contentType 
   if (!safeUid) throw new Error('invalid-uid');
 
   const cleanFolder = sanitizeMediaFolder(folder);
-  const isAdmin = String(auth?.email || '').trim().toLowerCase() === ADMIN_EMAIL;
+  const isAdmin = isAdminAuth(auth);
   if (cleanFolder === 'tour360' && !isAdmin) throw new Error('forbidden-admin-only');
 
   let rawBase64 = String(dataBase64 || '').trim();
@@ -901,6 +999,7 @@ async function uploadMediaViaAzureProxy(auth, { folder = 'general', contentType 
   if (buf.length > MAX_MEDIA_PROXY_BYTES) {
     throw new Error('media-proxy-too-large: use /media/upload-url for files over 4MB');
   }
+  validateMediaBufferSignature(buf, spec);
 
   await ensureAzureContainer(cfg, cfg.mediaContainer);
 
@@ -958,7 +1057,7 @@ async function uploadMediaViaAzureProxy(auth, { folder = 'general', contentType 
 function extractOwnedAzureMediaBlobName(auth, blobName = '', mediaUrl = '', cfg = null) {
   const safeUid = sanitizeAzureUid(auth?.uid || '');
   if (!safeUid) return '';
-  const isAdmin = String(auth?.email || '').trim().toLowerCase() === ADMIN_EMAIL;
+  const isAdmin = isAdminAuth(auth);
   const container = cfg?.mediaContainer || DEFAULT_AZURE_MEDIA_CONTAINER;
   const candidates = [];
   if (blobName) candidates.push(String(blobName).trim().replace(/^\/+/, ''));
@@ -1001,16 +1100,60 @@ async function deleteAzureMediaBlob(cfg, auth, blobName = '', mediaUrl = '') {
   throw new Error(`azure-media-delete-${resp.status}: ${detail.slice(0, 140)}`);
 }
 
+async function uploadLandlordResidencePhoto({ resId = '', dataUrl = '', linkToken = '' } = {}) {
+  const cfg = getAzureBlobConfig();
+  if (!cfg.ready) throw new Error('missing-azure-storage-config');
+
+  const cleanResId = String(resId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+  if (!cleanResId || cleanResId.length < 2) throw new Error('invalid-residence-id');
+  if (!verifyLandlordLinkToken(cleanResId, linkToken)) throw new Error('forbidden-invalid-landlord-link');
+
+  const { buf, mime, ext } = validateProfileImageDataUrl(dataUrl, MAX_LANDLORD_IMAGE_BYTES);
+  await ensureAzureContainer(cfg, cfg.mediaContainer);
+
+  const rand = crypto.randomBytes(4).toString('hex');
+  const blobName = `residences/${cleanResId}/${Date.now()}_${rand}.${ext}`;
+  const blobPath = `/${cfg.mediaContainer}/${blobName}`;
+  const putResp = await fetch(`${cfg.blobHost}${blobPath}`, {
+    method: 'PUT',
+    headers: signAzureSharedKey(cfg, 'PUT', blobPath, {
+      'x-ms-blob-type': 'BlockBlob',
+      'x-ms-blob-cache-control': 'public, max-age=31536000, immutable',
+      'Content-Type': mime,
+      'Content-Length': String(buf.length)
+    }, buf.length),
+    body: buf
+  });
+  if (!putResp.ok) {
+    const detail = await putResp.text().catch(() => '');
+    throw new Error(`azure-residence-upload-${putResp.status}: ${detail.slice(0, 160)}`);
+  }
+
+  const mediaUrl = generateAzureBlobSasUrl(cfg, cfg.mediaContainer, blobName, {
+    permissions: 'r',
+    ttlSeconds: 5 * 365 * 24 * 3600
+  });
+  return {
+    ok: true,
+    provider: 'azure-blob',
+    container: cfg.mediaContainer,
+    blobName,
+    mediaUrl,
+    contentType: mime,
+    sizeBytes: buf.length
+  };
+}
+
 async function ensureLatestApkInAzure(cfg, { forceCheck = false } = {}) {
   const now = Date.now();
   await ensureAzureContainer(cfg, cfg.mediaContainer);
   const blobPath = `/${cfg.mediaContainer}/${AZURE_APK_BLOB_NAME}`;
 
-  // 1. Check existing Azure blob metadata (cached 2 min unless forceCheck)
+  // 1. Check existing Azure blob metadata (cached 5 min unless forceCheck)
   let azureStamp = _apkMetaCache.azureAssetStamp || '';
   let azureSize = _apkMetaCache.azureSize || 0;
   let azureExists = azureSize > 0;
-  if (forceCheck || (now - _apkMetaCache.checkedAt) > 120000 || !azureExists) {
+  if (forceCheck || (now - _apkMetaCache.checkedAt) > 300000 || !azureExists) {
     try {
       const headResp = await fetch(`${cfg.blobHost}${blobPath}`, {
         method: 'HEAD',
@@ -1037,11 +1180,12 @@ async function ensureLatestApkInAzure(cfg, { forceCheck = false } = {}) {
   // 2. Check official GitHub "latest" Release timestamp (hardcoded trusted repo URL only)
   let ghStamp = _apkMetaCache.assetUpdatedAt || '';
   let ghDownloadUrl = GITHUB_APK_DIRECT_URL;
-  if (forceCheck || (now - _apkMetaCache.checkedAt) > 120000 || !azureExists) {
+  if (forceCheck || (now - _apkMetaCache.checkedAt) > 300000 || !azureExists) {
     try {
-      const relResp = await fetch(GITHUB_APK_RELEASE_API, {
-        headers: { 'User-Agent': 'unibo-appwrite-bridge', Accept: 'application/vnd.github+json' }
-      });
+      const ghHeaders = { 'User-Agent': 'unibo-appwrite-bridge', Accept: 'application/vnd.github+json' };
+      const ghToken = String(process.env.GITHUB_TOKEN || '').trim();
+      if (ghToken) ghHeaders.Authorization = `Bearer ${ghToken}`;
+      const relResp = await fetch(GITHUB_APK_RELEASE_API, { headers: ghHeaders });
       if (relResp.ok) {
         const rel = await relResp.json().catch(() => null);
         const asset = (rel?.assets || []).find(a => /unibo\.apk$/i.test(String(a?.name || ''))) || (rel?.assets || [])[0];
@@ -1113,7 +1257,23 @@ async function ensureLatestApkInAzure(cfg, { forceCheck = false } = {}) {
 
 async function serveLatestApkDownload(req, res, { statusOnly = false } = {}) {
   const cfg = getAzureBlobConfig();
-  const force = extractQueryParam(req, 'sync') === '1' || extractQueryParam(req, 'refresh') === '1';
+  const wantsForce = extractQueryParam(req, 'sync') === '1' || extractQueryParam(req, 'refresh') === '1';
+  let force = false;
+  if (wantsForce) {
+    const expectedSecret = String(process.env.APK_SYNC_SECRET || '').trim();
+    const providedSecret = String(req?.headers?.['x-sync-secret'] || req?.headers?.['X-Sync-Secret'] || '').trim();
+    if (expectedSecret && providedSecret && providedSecret.length === expectedSecret.length && crypto.timingSafeEqual(Buffer.from(providedSecret), Buffer.from(expectedSecret))) {
+      force = true;
+    } else {
+      const bearer = extractBearerFromHeaders(req?.headers || {});
+      if (bearer) {
+        try {
+          const auth = await verifyFirebaseToken(bearer);
+          if (isAdminAuth(auth)) force = true;
+        } catch (_) {}
+      }
+    }
+  }
   if (!cfg.ready) {
     if (statusOnly) return json(req, res, 200, { ok: true, provider: 'github-release', downloadUrl: GITHUB_APK_DIRECT_URL });
     return res.send('', 302, { Location: GITHUB_APK_DIRECT_URL, 'Cache-Control': 'no-store', ...corsHeaders(req) });
@@ -1284,8 +1444,9 @@ async function uploadAvatarBase64ToAppwriteStorage(uid = '', dataUrl = '', prevF
   await ensureAvatarStorageBucket(endpoint, project, key, bucketId).catch(() => {});
 
   const ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg';
-  const digest = crypto.createHash('sha1').update(`${uid}:${Date.now()}:${buf.length}`).digest('hex').slice(0, 26);
-  const fileId = `av_${digest}`;
+  const uidPrefix = crypto.createHash('sha1').update(String(uid || '')).digest('hex').slice(0, 8);
+  const digest = crypto.createHash('sha1').update(`${uid}:${Date.now()}:${buf.length}`).digest('hex').slice(0, 18);
+  const fileId = `av_${uidPrefix}_${digest}`;
   const form = new FormData();
   form.append('fileId', fileId);
   form.append('file', new Blob([buf], { type: mime }), `${fileId}.${ext}`);
@@ -1301,8 +1462,8 @@ async function uploadAvatarBase64ToAppwriteStorage(uid = '', dataUrl = '', prevF
     throw new Error(`avatar-upload-${uploadResp.status}: ${detail.slice(0, 160)}`);
   }
 
-  // Clean up previous avatar file for this user if provided
-  if (prevFileId && prevFileId !== fileId && /^[a-zA-Z0-9_-]{4,36}$/.test(prevFileId)) {
+  // Only delete previous avatar file when its ID proves ownership by this exact user
+  if (prevFileId && prevFileId !== fileId && prevFileId.startsWith(`av_${uidPrefix}_`) && /^[a-zA-Z0-9_-]{4,36}$/.test(prevFileId)) {
     fetch(`${base}/storage/buckets/${encodeURIComponent(bucketId)}/files/${encodeURIComponent(prevFileId)}`, {
       method: 'DELETE',
       headers: authHeaders
@@ -1316,9 +1477,26 @@ async function uploadAvatarBase64ToAppwriteStorage(uid = '', dataUrl = '', prevF
   return { ok: true, bucketId, fileId, avatarRef, photoURL };
 }
 
+function isAllowedMediaFetchUrl(rawUrl = '') {
+  try {
+    const u = new URL(String(rawUrl || '').trim());
+    if (u.protocol !== 'https:') return false;
+    const host = u.hostname.toLowerCase();
+    const azureCfg = getAzureBlobConfig();
+    if (azureCfg.accountName && host === `${azureCfg.accountName.toLowerCase()}.blob.${azureCfg.endpointSuffix.toLowerCase()}`) return true;
+    if (host.endsWith('.blob.core.windows.net') && host.startsWith('profilesunibo.')) return true;
+    if (host === '69dd474c000ed9db9d03.fra.appwrite.run') return true;
+    if (host === 'unibo.social' || host === 'www.unibo.social') return true;
+    if (host === 'app-media.badumetsihlongwane.workers.dev') return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 async function syncMediaImageToAppwriteStorage(mediaUrl = '') {
   const safeUrl = sanitizePushPhotoUrl(mediaUrl);
-  if (!safeUrl) return '';
+  if (!safeUrl || !isAllowedMediaFetchUrl(safeUrl)) return '';
   const directRef = extractAppwriteImageRefFromUrl(safeUrl);
   if (directRef) return directRef;
 
@@ -1457,7 +1635,7 @@ async function dispatchPushViaMessaging({ targetFirebaseUid, title, body, data =
     try {
       message = await messaging.createPush(
         ID.unique(),
-        String(title || 'Unino notification'),
+        String(title || 'Unibo notification'),
         String(body || ''),
         [],
         [appwriteUserId],
@@ -1483,7 +1661,7 @@ async function dispatchPushViaMessaging({ targetFirebaseUid, title, body, data =
   if (!message) {
     message = await messaging.createPush(
       ID.unique(),
-      String(title || 'Unino notification'),
+      String(title || 'Unibo notification'),
       String(body || ''),
       [],
       [appwriteUserId],
@@ -1656,24 +1834,28 @@ async function upsertRowById(databases, dbId, tableId, rowId, payload) {
   }
 }
 
-async function mirrorEventToCoreTables({ eventType, payload = {} }) {
+async function mirrorEventToCoreTables(auth, { eventType, payload = {} }) {
   const { dbId, usersTableId, postsTableId, messagesTableId } = getShadowConfig();
   if (!dbId) return { mirrored: false, reason: 'missing-db-id' };
+
+  const callerUid = String(auth?.uid || '').trim();
+  if (!callerUid) return { mirrored: false, reason: 'missing-auth-uid' };
+  const isAdmin = isAdminAuth(auth);
 
   const databases = new Databases(makeClient());
   const now = new Date().toISOString();
 
   if (eventType === 'user_upsert') {
-    const uid = String(payload.uid || '').trim();
+    const uid = isAdmin && payload.uid ? String(payload.uid).trim() : callerUid;
     if (!uid) return { mirrored: false, reason: 'missing-uid' };
     const rowId = `u_${uid}`.slice(0, 36);
     const userPayload = await normalizePayloadForTable(dbId, usersTableId, {
       uid,
-      displayName: String(payload.displayName || ''),
-      email: String(payload.email || ''),
-      photoURL: String(payload.photoURL || ''),
-      major: String(payload.major || ''),
-      university: String(payload.university || ''),
+      displayName: String(payload.displayName || '').slice(0, 120),
+      email: isAdmin ? String(payload.email || '') : String(auth.email || ''),
+      photoURL: String(payload.photoURL || '').slice(0, 512),
+      major: String(payload.major || '').slice(0, 120),
+      university: String(payload.university || '').slice(0, 80),
       updatedAt: String(payload.updatedAt || now)
     });
     const result = await upsertRowById(databases, dbId, usersTableId, rowId, userPayload);
@@ -1681,16 +1863,17 @@ async function mirrorEventToCoreTables({ eventType, payload = {} }) {
   }
 
   if (eventType === 'post_upsert') {
-    const postId = String(payload.postId || '').trim();
+    const postId = String(payload.postId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
     if (!postId) return { mirrored: false, reason: 'missing-postId' };
+    const authorId = isAdmin && payload.authorId ? String(payload.authorId).trim() : callerUid;
     const rowId = `p_${postId}`.slice(0, 36);
     const postPayload = await normalizePayloadForTable(dbId, postsTableId, {
       postId,
-      authorId: String(payload.authorId || ''),
-      authorName: String(payload.authorName || ''),
-      content: String(payload.content || ''),
-      mediaURL: String(payload.mediaURL || ''),
-      visibility: String(payload.visibility || 'public'),
+      authorId,
+      authorName: String(payload.authorName || '').slice(0, 120),
+      content: String(payload.content || '').slice(0, 5000),
+      mediaURL: String(payload.mediaURL || '').slice(0, 512),
+      visibility: String(payload.visibility || 'public').slice(0, 32),
       createdAt: String(payload.createdAt || now),
       updatedAt: String(payload.updatedAt || now)
     });
@@ -1699,17 +1882,18 @@ async function mirrorEventToCoreTables({ eventType, payload = {} }) {
   }
 
   if (eventType === 'comment_upsert') {
-    const commentId = String(payload.commentId || '').trim();
-    const postId = String(payload.postId || '').trim();
+    const commentId = String(payload.commentId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
+    const postId = String(payload.postId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
     if (!commentId || !postId) return { mirrored: false, reason: 'missing-comment-or-post-id' };
+    const authorId = isAdmin && payload.authorId ? String(payload.authorId).trim() : callerUid;
     const rowId = `c_${commentId}`.slice(0, 36);
     const commentPayload = await normalizePayloadForTable(dbId, messagesTableId, {
       messageType: 'comment',
       commentId,
       postId,
-      authorId: String(payload.authorId || ''),
-      authorName: String(payload.authorName || ''),
-      text: String(payload.text || ''),
+      authorId,
+      authorName: String(payload.authorName || '').slice(0, 120),
+      text: String(payload.text || '').slice(0, 2000),
       createdAt: String(payload.createdAt || now),
       updatedAt: String(payload.updatedAt || now)
     });
@@ -1763,6 +1947,7 @@ export default async ({ req, res, log, error }) => {
         '/push-sync', '/event-sync',
         '/profile-picture', '/delete-profile-picture', '/upload-avatar', '/avatar/:fileId',
         '/media/upload-url', '/media/upload', '/media/delete', '/media/tour360/:file',
+        '/landlord/residence-photo',
         '/download/apk', '/download/apk/status'
       ]
     });
@@ -1779,20 +1964,52 @@ export default async ({ req, res, log, error }) => {
     return json(req, res, 400, { ok: false, error: 'invalid-json' });
   }
 
+  // Scoped Landlord Portal Photo Upload (preserves zero-login WhatsApp link UX with magic-byte + rate-limit + optional HMAC verification)
+  if (method === 'POST' && path === '/landlord/residence-photo') {
+    const clientIp = String(req?.headers?.['x-forwarded-for'] || req?.headers?.['x-real-ip'] || 'unknown').split(',')[0].trim();
+    const cleanResKey = String(body.resId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+    if (!checkRateLimit(`landlord-ip:${clientIp}`, 30, 15 * 60 * 1000) || !checkRateLimit(`landlord-res:${cleanResKey}`, 20, 15 * 60 * 1000)) {
+      return json(req, res, 429, { ok: false, error: 'rate-limit-exceeded' });
+    }
+    try {
+      const linkToken = body.linkToken || req?.headers?.['x-landlord-token'] || req?.headers?.['X-Landlord-Token'] || '';
+      const uploaded = await uploadLandlordResidencePhoto({ resId: body.resId, dataUrl: body.dataUrl, linkToken });
+      log(`landlord-photo resId=${cleanResKey} blob=${uploaded.blobName} bytes=${uploaded.sizeBytes}`);
+      return json(req, res, 200, { ok: true, route: 'landlord-residence-photo', result: uploaded });
+    } catch (lErr) {
+      const errMsg = String(lErr?.message || lErr);
+      const status = errMsg.startsWith('forbidden-')
+        ? 403
+        : (errMsg.startsWith('invalid-') || errMsg.startsWith('empty-') || errMsg.startsWith('image-too-large'))
+          ? 400
+          : errMsg.includes('missing-azure-storage-config')
+            ? 503
+            : 502;
+      return json(req, res, status, { ok: false, route: 'landlord-residence-photo', error: errMsg });
+    }
+  }
+
   const bearer = extractBearerFromHeaders(req.headers || {})
     || String(body.idToken || body.firebaseIdToken || body.token || '');
   if (!bearer) {
     return json(req, res, 401, {
       ok: false,
       error: 'missing-auth',
-      hint: 'Provide Authorization: Bearer <firebaseIdToken> or body.idToken for manual execution tests'
+      hint: 'Provide Authorization: Bearer <firebaseIdToken>'
     });
   }
 
   try {
-    const auth = await verifyFirebaseToken(bearer, body.firebaseApiKey || '');
+    // SECURITY: Verify strictly against server-pinned Firebase project (ignore any client-supplied firebaseApiKey)
+    const auth = await verifyFirebaseToken(bearer);
+    if (!isAuthorizedUniboAccount(auth)) {
+      return json(req, res, 403, { ok: false, error: 'forbidden-non-student-account' });
+    }
 
     if (method === 'POST' && path === '/profile-picture') {
+      if (!checkRateLimit(`upload:${auth.uid}`, 20, 10 * 60 * 1000)) {
+        return json(req, res, 429, { ok: false, error: 'rate-limit-exceeded' });
+      }
       const { dataUrl = '', prevBlobName = '', prevPhotoUrl = '' } = body;
       if (!dataUrl) return json(req, res, 400, { ok: false, error: 'missing-data-url' });
       try {
@@ -1820,6 +2037,9 @@ export default async ({ req, res, log, error }) => {
     }
 
     if (method === 'POST' && path === '/media/upload-url') {
+      if (!checkRateLimit(`media:${auth.uid}`, 40, 10 * 60 * 1000)) {
+        return json(req, res, 429, { ok: false, error: 'rate-limit-exceeded' });
+      }
       try {
         const sas = await createAzureMediaUploadSas(auth, body);
         log(`media-upload-url uid=${auth.uid} folder=${sas.folder} blob=${sas.blobName} mime=${sas.contentType}`);
@@ -1838,6 +2058,9 @@ export default async ({ req, res, log, error }) => {
     }
 
     if (method === 'POST' && path === '/media/upload') {
+      if (!checkRateLimit(`media:${auth.uid}`, 40, 10 * 60 * 1000)) {
+        return json(req, res, 429, { ok: false, error: 'rate-limit-exceeded' });
+      }
       try {
         const uploaded = await uploadMediaViaAzureProxy(auth, body);
         log(`media-upload-proxy uid=${auth.uid} folder=${uploaded.folder} blob=${uploaded.blobName} bytes=${uploaded.sizeBytes}`);
@@ -1912,23 +2135,52 @@ export default async ({ req, res, log, error }) => {
     }
 
     if (path === '/event-sync') {
+      if (!checkRateLimit(`event:${auth.uid}`, 120, 60 * 1000)) {
+        return json(req, res, 429, { ok: false, error: 'rate-limit-exceeded' });
+      }
       const { eventType = '', payload = {} } = body;
       if (!eventType) return json(req, res, 400, { ok: false, error: 'missing-event-type' });
       const eventLog = await logEvent({ uid: auth.uid, eventType, payload });
       let mirror = { mirrored: false, reason: 'not-attempted' };
       try {
-        mirror = await mirrorEventToCoreTables({ eventType, payload });
+        mirror = await mirrorEventToCoreTables(auth, { eventType, payload });
       } catch (e) {
         mirror = { mirrored: false, reason: 'mirror-failed', detail: String(e?.message || e) };
       }
       let push = { sent: false, reason: 'not-attempted' };
       if (eventType === 'notification_dispatch') {
+        if (!checkRateLimit(`push:${auth.uid}`, 60, 60 * 1000)) {
+          return json(req, res, 429, { ok: false, error: 'push-rate-limit-exceeded' });
+        }
+        const safePayload = payload && typeof payload === 'object' ? { ...payload } : {};
+        const fromObj = safePayload.from && typeof safePayload.from === 'object' ? { ...safePayload.from } : {};
+        const isAnon = Boolean(safePayload.senderAnon || fromObj.uid === 'anonymous' || fromObj.name === 'Anonymous');
+        // Prevent sender spoofing: non-admins can only send notifications attributing themselves (or anonymous)
+        if (!isAdminAuth(auth)) {
+          fromObj.uid = isAnon ? 'anonymous' : auth.uid;
+          if (fromObj.photo && !isAllowedMediaFetchUrl(fromObj.photo)) {
+            fromObj.photo = '';
+          }
+          if (safePayload.mediaUrl && !isAllowedMediaFetchUrl(safePayload.mediaUrl)) {
+            safePayload.mediaUrl = '';
+          }
+          if (safePayload.payload && typeof safePayload.payload === 'object') {
+            safePayload.payload = { ...safePayload.payload };
+            if (safePayload.payload.mediaUrl && !isAllowedMediaFetchUrl(safePayload.payload.mediaUrl)) {
+              safePayload.payload.mediaUrl = '';
+            }
+            if (safePayload.payload.imageUrl && !isAllowedMediaFetchUrl(safePayload.payload.imageUrl)) {
+              safePayload.payload.imageUrl = '';
+            }
+          }
+        }
+        safePayload.from = fromObj;
         try {
-          const flatData = flattenNotificationData(payload, getBridgePublicBaseUrl(req));
+          const flatData = flattenNotificationData(safePayload, getBridgePublicBaseUrl(req));
           push = await dispatchPushViaMessaging({
-            targetFirebaseUid: String(payload.targetId || '').trim(),
-            title: String(payload.title || payload.type || 'Unino').slice(0, 80),
-            body: String(payload.body || payload.text || 'You have a new notification').slice(0, 300),
+            targetFirebaseUid: String(safePayload.targetId || '').trim(),
+            title: String(safePayload.title || safePayload.type || 'Unibo').slice(0, 80),
+            body: String(safePayload.body || safePayload.text || 'You have a new notification').slice(0, 300),
             data: flatData,
             mediaUrl: String(flatData.mediaUrl || '').trim()
           });
@@ -1948,7 +2200,7 @@ export default async ({ req, res, log, error }) => {
         ok: false,
         error: 'invalid-auth',
         detail: msg,
-        hint: 'Use Firebase ID token from firebase.auth().currentUser.getIdToken(true) and a valid FIREBASE_WEB_API_KEY (env or body.firebaseApiKey)'
+        hint: 'Use a valid Firebase ID token for the Unibo project'
       });
     }
     error(`bridge-error: ${e?.message || e}`);

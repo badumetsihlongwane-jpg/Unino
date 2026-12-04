@@ -1366,7 +1366,24 @@
     let _resMarker = null;
     let _gateMarker = null;
     let _routeLine = null;
-    const R2_BASE = 'https://app-media.badumetsihlongwane.workers.dev/Images/';
+    let _landlordLinkToken = '';
+    const BRIDGE_BASE = (window.UNINO_APPWRITE_BRIDGE_BASE_URL || 'https://69dd474c000ed9db9d03.fra.appwrite.run').replace(/\/+$/, '');
+
+    function esc(s) {
+      return String(s == null ? '' : s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function safeImageUrl(raw) {
+      const u = String(raw || '').trim();
+      if (/^https?:\/\//i.test(u)) return u;
+      if (/^data:image\/(?:jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=\s]+$/i.test(u)) return u;
+      return '';
+    }
 
     // ─── INIT ────────────────────────────────────────────────────
     document.addEventListener('DOMContentLoaded', async () => {
@@ -1381,6 +1398,7 @@
       const urlParams = new URLSearchParams(window.location.search);
       const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
       const targetId = urlParams.get('id') || urlParams.get('res') || urlParams.get('resId') || hashParams.get('id') || '';
+      _landlordLinkToken = urlParams.get('t') || urlParams.get('token') || hashParams.get('t') || '';
 
       if (targetId) {
         openResidenceDashboard(targetId);
@@ -1433,11 +1451,17 @@
 
     // ─── PROFILE DASHBOARD LOADER ────────────────────────────────
     async function openResidenceDashboard(resId) {
-      _currentResId = resId;
       const found = _allResidences.find(r => r.id === resId || r.accreditationNumber === resId);
+      const canonicalId = found ? found.id : String(resId || '').trim();
+      _currentResId = canonicalId;
+      try {
+        const nextUrl = new URL(window.location.href);
+        nextUrl.searchParams.set('id', canonicalId);
+        window.history.replaceState(null, '', nextUrl.toString());
+      } catch (_) {}
       _currentRes = found ? { ...found } : {
-        id: resId,
-        name: resId,
+        id: canonicalId,
+        name: canonicalId,
         address: 'Mmabatho, Mahikeng',
         suburb: 'Mmabatho',
         accreditationNumber: 'NWU-2026',
@@ -1460,7 +1484,7 @@
 
       // Check local profile cache first
       try {
-        const cachedProf = localStorage.getItem('unibo_res_profile_' + resId);
+        const cachedProf = localStorage.getItem('unibo_res_profile_' + canonicalId);
         if (cachedProf) {
           Object.assign(_currentRes, JSON.parse(cachedProf));
         }
@@ -1476,21 +1500,21 @@
           : ['High-Speed Wi-Fi', '24/7 Security Guard', 'Study Desks & Chairs', 'Borehole / Water Tanks']
       );
 
-      _liveImages = Array.isArray(_currentRes.images) ? [..._currentRes.images] : [];
+      _liveImages = Array.isArray(_currentRes.images) ? _currentRes.images.map(safeImageUrl).filter(Boolean) : [];
       _pendingFiles = [];
 
       try {
-        const cached = localStorage.getItem('unino_res_media_' + resId) || localStorage.getItem('unibo_res_media_' + resId);
+        const cached = localStorage.getItem('unibo_res_media_' + canonicalId) || localStorage.getItem('unino_res_media_' + canonicalId);
         if (cached) {
           const arr = JSON.parse(cached);
-          if (Array.isArray(arr) && arr.length) _liveImages = arr;
+          if (Array.isArray(arr)) _liveImages = arr.map(safeImageUrl).filter(Boolean);
         }
       } catch (_) {}
 
       renderAmenitiesChecklist();
 
       // Fetch Live Profile from Firestore (overrides defaults with latest saved landlord edits)
-      await fetchLiveProfileFromFirestore(resId);
+      await fetchLiveProfileFromFirestore(canonicalId);
 
       renderLivePhotos();
       renderPendingPhotos();
@@ -1532,7 +1556,7 @@
         const docSnap = await db.collection('residence_media').doc(resId).get();
         if (docSnap.exists) {
           const data = docSnap.data() || {};
-          if (Array.isArray(data.images) && data.images.length) _liveImages = data.images;
+          if (Array.isArray(data.images)) _liveImages = data.images.map(safeImageUrl).filter(Boolean);
           if (data.name || data.resName) _currentRes.name = data.name || data.resName;
           if (data.address) _currentRes.address = data.address;
           if (data.suburb) _currentRes.suburb = data.suburb;
@@ -1854,16 +1878,20 @@
         return;
       }
 
-      grid.innerHTML = _liveImages.map((url, idx) => `
+      grid.innerHTML = _liveImages.map((url, idx) => {
+        const cleanUrl = safeImageUrl(url);
+        if (!cleanUrl) return '';
+        return `
         <div class="photo-thumb-card">
-          <img src="${url}" alt="Residence Photo ${idx + 1}" loading="lazy">
+          <img src="${esc(cleanUrl)}" alt="Residence Photo ${idx + 1}" loading="lazy">
           ${idx === 0 ? `<div class="photo-cover-badge">⭐ Cover Photo</div>` : ''}
           <div class="photo-actions">
             ${idx !== 0 ? `<button type="button" class="btn-photo-action btn-photo-cover" title="Make Cover Photo" onclick="setCoverPhoto(${idx})">⭐</button>` : ''}
             <button type="button" class="btn-photo-action" title="Remove Photo" onclick="deleteLivePhoto(${idx})">×</button>
           </div>
         </div>
-      `).join('');
+      `;
+      }).join('');
     }
 
     function setCoverPhoto(idx) {
@@ -2001,7 +2029,7 @@
 
       const liveBadge = document.getElementById('distance-live-badge');
       if (liveBadge) {
-        liveBadge.innerHTML = `Shown on student card: <strong>${distLabel}</strong>`;
+        liveBadge.innerHTML = `Shown on student card: <strong>${esc(distLabel)}</strong>`;
       }
 
       // Update Phone Preview
@@ -2028,11 +2056,11 @@
       }
 
       const coverBox = document.getElementById('sim-cover-box');
-      const coverUrl = (_liveImages[0]) || (_pendingFiles[0]?.previewUrl) || '';
+      const coverUrl = safeImageUrl((_liveImages[0]) || (_pendingFiles[0]?.previewUrl) || '');
       if (coverUrl) {
-        coverBox.innerHTML = `<img src="${coverUrl}" alt="cover">`;
+        coverBox.innerHTML = `<img src="${esc(coverUrl)}" alt="cover">`;
       } else {
-        coverBox.innerHTML = `<div style="display:flex;align-items:center;justify-content:center;height:100%;color:#94A3B8;font-size:13px">🏢 Verified 2026 Listing</div>`;
+        coverBox.innerHTML = `<div style="display:flex;align-items:center;justify-content:center;height:100%;color:#94A3B8;font-size:13px">🏢 Verified Accredited Listing</div>`;
       }
     }
 
@@ -2044,22 +2072,42 @@
 
       try {
         const uploadedUrls = [];
+        let failedUploads = 0;
         for (const item of _pendingFiles) {
-          let finalUrl = item.previewUrl;
+          let finalUrl = '';
           try {
-            const ts = Date.now();
-            const rand = Math.random().toString(36).slice(2, 7);
-            const r2Path = `landlord/residences/${_currentResId}/${ts}_${rand}.jpg`;
-            const targetUrl = R2_BASE + r2Path;
-            const r2Resp = await fetch(targetUrl, {
-              method: 'PUT',
-              body: item.blob,
-              headers: { 'Content-Type': 'image/jpeg' },
-              mode: 'cors'
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 30000);
+            const resp = await fetch(`${BRIDGE_BASE}/landlord/residence-photo`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                ...(_landlordLinkToken ? { 'X-Landlord-Token': _landlordLinkToken } : {})
+              },
+              body: JSON.stringify({
+                resId: _currentResId,
+                dataUrl: item.previewUrl,
+                linkToken: _landlordLinkToken
+              }),
+              signal: controller.signal
             });
-            if (r2Resp.ok) finalUrl = targetUrl;
-          } catch (_) {}
-          uploadedUrls.push(finalUrl);
+            clearTimeout(timer);
+            const data = await resp.json().catch(() => ({}));
+            if (resp.ok && data?.result?.mediaUrl) {
+              finalUrl = data.result.mediaUrl;
+            } else {
+              failedUploads += 1;
+              console.warn('Landlord photo upload failed:', resp.status, data?.error || '');
+            }
+          } catch (upErr) {
+            failedUploads += 1;
+            console.warn('Landlord photo upload error:', upErr?.message || upErr);
+          }
+          if (finalUrl) uploadedUrls.push(finalUrl);
+        }
+
+        if (_pendingFiles.length > 0 && uploadedUrls.length === 0) {
+          throw new Error('Could not upload photos to cloud storage. Please check your connection and retry.');
         }
 
         const updatedImages = [..._liveImages, ...uploadedUrls].slice(0, 10);
@@ -2115,15 +2163,16 @@
 
         await db.collection('residence_media').doc(_currentResId).set(payload, { merge: true });
 
-        // Update local state and memory
+        // Update local state and memory (strip Firestore FieldValue sentinel before localStorage serialization)
+        const cachePayload = { ...payload, updatedAt: new Date().toISOString() };
         _liveImages = updatedImages;
         _pendingFiles = [];
         if (_currentRes) {
-          Object.assign(_currentRes, payload);
+          Object.assign(_currentRes, cachePayload);
         }
 
         try {
-          localStorage.setItem('unibo_res_profile_' + _currentResId, JSON.stringify(payload));
+          localStorage.setItem('unibo_res_profile_' + _currentResId, JSON.stringify(cachePayload));
           localStorage.setItem('unino_res_media_' + _currentResId, JSON.stringify(updatedImages));
           localStorage.setItem('unibo_res_media_' + _currentResId, JSON.stringify(updatedImages));
         } catch (_) {}
@@ -2132,7 +2181,9 @@
         renderPendingPhotos();
         updateHeroAndPreview();
 
-        showToast('✓ Location, distance & residence profile published live to Unibo!');
+        showToast(failedUploads
+          ? `✓ Profile published (${failedUploads} photo${failedUploads === 1 ? '' : 's'} failed to upload — please retry).`
+          : '✓ Location, distance & residence profile published live to Unibo!');
       } catch (err) {
         console.error('Save error:', err);
         showToast('Failed to save profile: ' + (err.message || 'Please retry'));
@@ -2178,7 +2229,7 @@
       if (matches.length === 0) {
         resultsDiv.innerHTML = `
           <div style="padding:14px;background:#FEF2F2;border:1px solid #FCA5A5;border-radius:10px;font-size:13px;color:#991B1B">
-            No residence found matching "${q}". Try searching by street name, suburb, or phone number.
+            No residence found matching "${esc(q)}". Try searching by street name, suburb, or phone number.
           </div>
         `;
         return;
@@ -2188,16 +2239,22 @@
         <div style="font-size:12px;font-weight:700;color:var(--text-muted);margin-bottom:8px">Select your residence to edit (${matches.length} found):</div>
         <div style="max-height:340px;overflow-y:auto;display:flex;flex-direction:column;gap:8px">
           ${matches.map(m => `
-            <div style="padding:12px 14px;border:1px solid var(--border-strong);border-radius:12px;display:flex;justify-content:space-between;align-items:center;gap:10px;background:#fff;cursor:pointer" onclick="openResidenceDashboard('${m.id}')">
+            <div class="gate-res-match" data-res-id="${esc(m.id)}" style="padding:12px 14px;border:1px solid var(--border-strong);border-radius:12px;display:flex;justify-content:space-between;align-items:center;gap:10px;background:#fff;cursor:pointer">
               <div style="min-width:0">
-                <div style="font-size:14px;font-weight:800;color:var(--text)">${formatTitleCase(m.name)}</div>
-                <div style="font-size:12px;color:var(--text-muted);margin-top:2px">📍 ${formatTitleCase(m.address || m.suburb)} · ${m.distanceKm ? m.distanceKm.toFixed(1) + ' km' : 'Campus'} · ${m.beds || 0} Beds</div>
+                <div style="font-size:14px;font-weight:800;color:var(--text)">${esc(formatTitleCase(m.name))}</div>
+                <div style="font-size:12px;color:var(--text-muted);margin-top:2px">📍 ${esc(formatTitleCase(m.address || m.suburb))} · ${m.distanceKm ? m.distanceKm.toFixed(1) + ' km' : 'Campus'} · ${Number(m.beds) || 0} Beds</div>
               </div>
               <button type="button" class="btn-save-main" style="padding:7px 14px;font-size:12px;flex-shrink:0">Edit →</button>
             </div>
           `).join('')}
         </div>
       `;
+      resultsDiv.querySelectorAll('.gate-res-match').forEach(el => {
+        el.addEventListener('click', () => {
+          const rid = el.getAttribute('data-res-id');
+          if (rid) openResidenceDashboard(rid);
+        });
+      });
     }
 
     function showToast(msg) {

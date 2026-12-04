@@ -1,7 +1,17 @@
-name: Build Android APK
+name: Build & Publish Android APK
 
 on:
   workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'APK build variant (auto uses release when keystore secrets exist, else debug)'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - release
+          - debug
   push:
     branches:
       - main
@@ -10,18 +20,68 @@ permissions:
   contents: write
 
 jobs:
-  build-debug-apk:
+  build-and-publish-apk:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
+      REQUESTED_BUILD_TYPE: ${{ github.event.inputs.build_type || 'auto' }}
       ANDROID_GOOGLE_SERVICES_JSON: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON }}
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
       AZURE_STORAGE_CONNECTION_STRING: ${{ secrets.AZURE_STORAGE_CONNECTION_STRING }}
       AZURE_STORAGE_ACCOUNT_NAME: ${{ secrets.AZURE_STORAGE_ACCOUNT_NAME }}
       AZURE_STORAGE_ACCOUNT_KEY: ${{ secrets.AZURE_STORAGE_ACCOUNT_KEY }}
+      APK_SYNC_SECRET: ${{ secrets.APK_SYNC_SECRET }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Validate required CI secrets & resolve build variant
+        run: |
+          missing=0
+          if [ -z "$ANDROID_GOOGLE_SERVICES_JSON" ] && [ ! -f android/app/google-services.json ]; then
+            echo "::error::Missing ANDROID_GOOGLE_SERVICES_JSON secret and android/app/google-services.json is absent."
+            missing=1
+          elif [ -z "$ANDROID_GOOGLE_SERVICES_JSON" ]; then
+            echo "::warning::ANDROID_GOOGLE_SERVICES_JSON secret not set; using checked-in android/app/google-services.json."
+          fi
+          if [ -z "$AZURE_STORAGE_CONNECTION_STRING" ] && { [ -z "$AZURE_STORAGE_ACCOUNT_NAME" ] || [ -z "$AZURE_STORAGE_ACCOUNT_KEY" ]; }; then
+            echo "::error::Missing required Azure Storage secrets (AZURE_STORAGE_CONNECTION_STRING or AZURE_STORAGE_ACCOUNT_NAME + AZURE_STORAGE_ACCOUNT_KEY)"
+            missing=1
+          fi
+
+          has_keystore=1
+          for var in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!var}" ]; then
+              has_keystore=0
+            fi
+          done
+
+          if [ "$REQUESTED_BUILD_TYPE" = "release" ]; then
+            if [ "$has_keystore" -ne 1 ]; then
+              echo "::error::Requested release build but one or more ANDROID_KEYSTORE_* secrets are missing."
+              missing=1
+            fi
+            RESOLVED_TYPE="release"
+          elif [ "$REQUESTED_BUILD_TYPE" = "debug" ]; then
+            RESOLVED_TYPE="debug"
+          else
+            if [ "$has_keystore" -eq 1 ]; then
+              RESOLVED_TYPE="release"
+            else
+              echo "::warning::Release keystore secrets (ANDROID_KEYSTORE_*) are not configured yet; building debug APK for now. Add keystore secrets to enable signed release builds automatically."
+              RESOLVED_TYPE="debug"
+            fi
+          fi
+
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+          echo "BUILD_TYPE=${RESOLVED_TYPE}" >> "$GITHUB_ENV"
+          echo "Resolved Android APK build variant: ${RESOLVED_TYPE}"
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -41,27 +101,60 @@ jobs:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
           accept-android-sdk-licenses: true
 
-      - name: Install dependencies
-        run: npm ci
+      - name: Install dependencies & run automated test suite
+        run: |
+          npm ci
+          npm --prefix appwrite/bridge-function ci
+          npm test
 
       - name: Write Google Services Config
         if: ${{ env.ANDROID_GOOGLE_SERVICES_JSON != '' }}
         run: printf '%s' "$ANDROID_GOOGLE_SERVICES_JSON" > android/app/google-services.json
 
+      - name: Prepare Release Keystore
+        if: ${{ env.BUILD_TYPE == 'release' }}
+        run: |
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/unibo-release.jks"
+          echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/unibo-release.jks" >> "$GITHUB_ENV"
+
+      - name: Compute monotonic Android versionCode
+        run: |
+          VERSION_CODE=$((48 + GITHUB_RUN_NUMBER))
+          VERSION_NAME="1.0.${VERSION_CODE}"
+          echo "ANDROID_VERSION_CODE=${VERSION_CODE}" >> "$GITHUB_ENV"
+          echo "ANDROID_VERSION_NAME=${VERSION_NAME}" >> "$GITHUB_ENV"
+          echo "Building Unibo Android v${VERSION_NAME} (versionCode=${VERSION_CODE}, variant=${BUILD_TYPE})"
+
       - name: Sync Capacitor Android assets
         run: npm run cap:sync
 
-      - name: Build debug APK
+      - name: Build Android APK
         working-directory: android
-        run: ./gradlew assembleDebug
+        run: |
+          if [ "$BUILD_TYPE" = "release" ]; then
+            ./gradlew assembleRelease
+          else
+            ./gradlew assembleDebug
+          fi
 
-      - name: Copy release-named APK
-        run: cp android/app/build/outputs/apk/debug/app-debug.apk Unibo.apk
+      - name: Copy & Verify APK Signature
+        run: |
+          if [ "$BUILD_TYPE" = "release" ]; then
+            APK_SRC="android/app/build/outputs/apk/release/app-release.apk"
+          else
+            APK_SRC="android/app/build/outputs/apk/debug/app-debug.apk"
+          fi
+          test -f "$APK_SRC"
+          cp "$APK_SRC" Unibo.apk
+          "${ANDROID_HOME}/build-tools/35.0.0/apksigner" verify --verbose Unibo.apk
+          BUILT_SHA256="$(sha256sum Unibo.apk | awk '{print $1}')"
+          echo "BUILT_SHA256=${BUILT_SHA256}" >> "$GITHUB_ENV"
+          echo "Verified Unibo.apk (${BUILD_TYPE}, sha256=${BUILT_SHA256})"
 
-      - name: Upload debug APK artifact
+      - name: Upload APK build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: unino-debug-apk
+          name: unibo-${{ env.BUILD_TYPE }}-apk
           path: Unibo.apk
           if-no-files-found: error
 
@@ -70,20 +163,72 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           SHORT_SHA="${GITHUB_SHA::7}"
-          NOTES="Latest Unibo Android APK built from commit \`${SHORT_SHA}\` on \`main\`."
+          NOTES="Latest Unibo Android APK (v${ANDROID_VERSION_NAME}, build ${BUILD_TYPE}) built from commit \`${SHORT_SHA}\` on \`main\`. SHA-256: \`${BUILT_SHA256}\`."
           if gh release view latest >/dev/null 2>&1; then
             gh release upload latest Unibo.apk --clobber
-            gh release edit latest --title "Unibo Android (Latest)" --notes "$NOTES" --latest
+            gh release edit latest --title "Unibo Android (Latest v${ANDROID_VERSION_NAME})" --notes "$NOTES" --latest
           else
-            gh release create latest Unibo.apk --title "Unibo Android (Latest)" --notes "$NOTES" --latest
+            gh release create latest Unibo.apk --title "Unibo Android (Latest v${ANDROID_VERSION_NAME})" --notes "$NOTES" --latest
           fi
 
-      - name: Upload APK directly to Azure Blob Storage (when configured)
+      - name: Download latest APK from GitHub Release & upload to Azure Blob Storage for 1-click download
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           node --input-type=module - <<'EOF'
           import fs from 'node:fs';
           import crypto from 'node:crypto';
 
+          const repo = process.env.GITHUB_REPOSITORY;
+          const ghToken = String(process.env.GH_TOKEN || '').trim();
+          const expectedSha256 = String(process.env.BUILT_SHA256 || '').trim();
+          const shortSha = String(process.env.GITHUB_SHA || '').slice(0, 7) || 'latest';
+
+          // 1. Fetch exact GitHub Release `latest` metadata so Azure release_stamp matches GitHub asset.updated_at identically
+          const relResp = await fetch(`https://api.github.com/repos/${repo}/releases/tags/latest`, {
+            headers: {
+              Accept: 'application/vnd.github+json',
+              'User-Agent': 'unibo-ci-apk-sync',
+              ...(ghToken ? { Authorization: `Bearer ${ghToken}` } : {})
+            }
+          });
+          if (!relResp.ok) {
+            console.error('Failed to query GitHub Release latest:', relResp.status, await relResp.text().catch(() => ''));
+            process.exit(1);
+          }
+          const rel = await relResp.json();
+          const asset = (rel.assets || []).find(a => /^unibo\.apk$/i.test(String(a?.name || ''))) || (rel.assets || [])[0];
+          if (!asset?.browser_download_url) {
+            console.error('GitHub Release latest does not contain Unibo.apk asset.');
+            process.exit(1);
+          }
+          const ghReleaseStamp = String(asset.updated_at || asset.id || rel.published_at || new Date().toISOString()).trim();
+
+          // 2. Download the published APK directly from GitHub Release `latest` and verify ZIP header + SHA-256
+          const dlResp = await fetch(asset.browser_download_url, {
+            headers: {
+              'User-Agent': 'unibo-ci-apk-sync',
+              ...(ghToken ? { Authorization: `Bearer ${ghToken}` } : {})
+            },
+            redirect: 'follow'
+          });
+          if (!dlResp.ok) {
+            console.error('Failed to download Unibo.apk from GitHub Release:', dlResp.status);
+            process.exit(1);
+          }
+          const buf = Buffer.from(await dlResp.arrayBuffer());
+          if (buf.length < 500 * 1024 || buf[0] !== 0x50 || buf[1] !== 0x4B) {
+            console.error(`Downloaded GitHub APK is invalid (${buf.length} bytes).`);
+            process.exit(1);
+          }
+          const downloadedSha256 = crypto.createHash('sha256').update(buf).digest('hex');
+          if (expectedSha256 && downloadedSha256 !== expectedSha256) {
+            console.error(`SHA-256 mismatch! Built=${expectedSha256}, GitHub=${downloadedSha256}`);
+            process.exit(1);
+          }
+          console.log(`Downloaded verified Unibo.apk from GitHub Release latest (${buf.length} bytes, stamp=${ghReleaseStamp}, sha256=${downloadedSha256})`);
+
+          // 3. Upload verified APK directly to Azure Blob Storage for instant 1-click download
           const conn = String(process.env.AZURE_STORAGE_CONNECTION_STRING || '').trim();
           const parsed = {};
           for (const part of conn.split(';')) {
@@ -94,16 +239,14 @@ jobs:
           const accountKey = parsed.AccountKey || String(process.env.AZURE_STORAGE_ACCOUNT_KEY || '').trim();
           const endpointSuffix = parsed.EndpointSuffix || 'core.windows.net';
           if (!accountName || !accountKey) {
-            console.log('Azure secrets not set in GitHub Actions; Appwrite Bridge /download/apk will auto-sync the release to Azure.');
-            process.exit(0);
+            console.error('Azure Storage credentials missing; refusing to skip APK upload.');
+            process.exit(1);
           }
 
           const container = 'app-media';
           const blobName = 'releases/Unibo-latest.apk';
           const blobHost = `https://${accountName}.blob.${endpointSuffix}`;
-          const sha = String(process.env.GITHUB_SHA || '').slice(0, 7) || 'latest';
           const syncedAt = new Date().toISOString();
-          const buf = fs.readFileSync('Unibo.apk');
 
           const sign = (method, pathAndQuery, hdrs = {}, len = '') => {
             const h = { 'x-ms-date': new Date().toUTCString(), 'x-ms-version': '2023-11-03', ...hdrs };
@@ -129,7 +272,7 @@ jobs:
           const cPath = `/${container}?restype=container`;
           const cPut = await fetch(`${blobHost}${cPath}`, { method: 'PUT', headers: sign('PUT', cPath) }).catch(() => null);
           if (cPut && !cPut.ok && cPut.status !== 409) {
-            console.warn('Container check returned HTTP', cPut.status, await cPut.text().catch(() => ''));
+            console.warn('Container check returned HTTP', cPut.status);
           }
 
           const bPath = `/${container}/${blobName}`;
@@ -139,8 +282,9 @@ jobs:
               'x-ms-blob-type': 'BlockBlob',
               'x-ms-blob-content-disposition': 'attachment; filename="Unibo.apk"',
               'x-ms-blob-cache-control': 'public, max-age=300',
-              'x-ms-meta-release_sha': sha,
-              'x-ms-meta-release_stamp': syncedAt,
+              'x-ms-meta-release_sha': shortSha,
+              'x-ms-meta-release_sha256': downloadedSha256,
+              'x-ms-meta-release_stamp': ghReleaseStamp,
               'x-ms-meta-synced_at': syncedAt,
               'Content-Type': 'application/vnd.android.package-archive',
               'Content-Length': String(buf.length)
@@ -151,5 +295,32 @@ jobs:
             console.error('Azure APK upload failed:', put.status, await put.text().catch(() => ''));
             process.exit(1);
           }
-          console.log(`Uploaded Unibo.apk (${buf.length} bytes, sha=${sha}) directly to Azure Blob Storage: ${container}/${blobName}`);
+          console.log(`Uploaded verified GitHub Release Unibo.apk (${buf.length} bytes, stamp=${ghReleaseStamp}) to Azure: ${container}/${blobName}`);
+
+          // 4. Verify live Bridge 1-click redirect status reports Azure ready with matching stamp (without printing SAS signature)
+          const syncSecret = String(process.env.APK_SYNC_SECRET || '').trim();
+          const statusResp = await fetch('https://69dd474c000ed9db9d03.fra.appwrite.run/download/apk/status?sync=1', {
+            headers: syncSecret ? { 'X-Sync-Secret': syncSecret } : {}
+          });
+          const statusJson = await statusResp.json().catch(() => ({}));
+          console.log('Bridge APK status:', JSON.stringify({
+            ok: statusJson.ok,
+            ready: statusJson.ready,
+            provider: statusJson.provider,
+            sizeBytes: statusJson.sizeBytes,
+            releaseStamp: statusJson.releaseStamp,
+            syncedNow: statusJson.syncedNow
+          }));
+          if (!statusResp.ok || !statusJson.ready || statusJson.provider !== 'azure-blob') {
+            console.error('Bridge /download/apk/status did not confirm Azure readiness.');
+            process.exit(1);
+          }
           EOF
+
+      - name: Cleanup sensitive temp files
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/unibo-release.jks"
+          if [ -n "$ANDROID_GOOGLE_SERVICES_JSON" ]; then
+            rm -f android/app/google-services.json
+          fi

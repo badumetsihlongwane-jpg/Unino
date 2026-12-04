@@ -13,8 +13,8 @@
   --bg-tertiary: #EFEFF3;
   --bg-input: #F2F2F6;
   --text-primary: #12131A;
-  --text-secondary: #5C6070;
-  --text-tertiary: #8A8E9E;
+  --text-secondary: #525666;
+  --text-tertiary: #5F6374;
   --border: rgba(18, 19, 26, 0.08);
   --border-strong: rgba(18, 19, 26, 0.14);
 
@@ -31,9 +31,9 @@
   --brand-tint: #5243D6;
   --brand-tint-soft: rgba(82, 67, 214, 0.09);
 
-  --green: #0E9F6E;
+  --green: #0A7B55;
   --green-light: rgba(14, 159, 110, 0.11);
-  --orange: #D97706;
+  --orange: #B45309;
   --orange-light: rgba(217, 119, 6, 0.11);
   --red: #E11D48;
   --red-light: rgba(225, 29, 72, 0.10);
@@ -5215,8 +5215,21 @@ body {
 
 @media (display-mode: standalone) {
   #nav {
+    min-height: 56px !important;
+    max-height: none !important;
+    height: auto !important;
     padding-bottom: max(8px, env(safe-area-inset-bottom)) !important;
   }
+}
+
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--brand-tint, #5243D6) !important;
+  outline-offset: 2px !important;
 }
 
 

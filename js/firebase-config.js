@@ -63,6 +63,9 @@ if (typeof firebase !== 'undefined' && typeof firebase.initializeApp === 'functi
   db.settings({
     merge: true
   });
+  try {
+    db.enablePersistence({ synchronizeTabs: true }).catch(() => {});
+  } catch (_) {}
   window.UNIBO_OFFLINE_SDK_FALLBACK = false;
 } else {
   window.UNIBO_OFFLINE_SDK_FALLBACK = true;

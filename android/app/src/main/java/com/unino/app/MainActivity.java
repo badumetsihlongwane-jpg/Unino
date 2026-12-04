@@ -1,6 +1,7 @@
 package com.unino.app;
 
 import android.graphics.Color;
+import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
 import android.view.View;
@@ -18,18 +19,14 @@ import org.json.JSONObject;
 import android.content.Intent;
 
 import android.webkit.JavascriptInterface;
+import android.webkit.WebView;
 
 import com.getcapacitor.BridgeActivity;
 import com.google.firebase.FirebaseApp;
 import com.google.firebase.messaging.FirebaseMessaging;
-import io.appwrite.Client;
-
-import java.lang.reflect.Method;
 
 public class MainActivity extends BridgeActivity {
 	private static final String TAG = "MainActivity";
-	private static final String APPWRITE_ENDPOINT = "https://fra.cloud.appwrite.io/v1";
-	private static final String APPWRITE_PROJECT_ID = "69dd43b6002414cdfb70";
 
 	public class UninoNativeBridge {
 		@JavascriptInterface
@@ -93,15 +90,6 @@ public class MainActivity extends BridgeActivity {
 			Log.w(TAG, "Firebase init/token fetch failed", e);
 		}
 
-		try {
-			Client appwriteClient = new Client(this);
-			invokeClientSetter(appwriteClient, "setEndpoint", APPWRITE_ENDPOINT);
-			invokeClientSetter(appwriteClient, "setProject", APPWRITE_PROJECT_ID);
-			Log.i(TAG, "Appwrite client initialized");
-		} catch (Exception e) {
-			Log.w(TAG, "Appwrite client init failed", e);
-		}
-
 		if (getBridge() != null && getBridge().getWebView() != null) {
 			try {
 				getBridge().getWebView().addJavascriptInterface(new UninoNativeBridge(), "UninoNativeBridge");
@@ -163,6 +151,8 @@ public class MainActivity extends BridgeActivity {
 
 	private void dispatchNotificationIntent(Intent intent) {
 		if (intent == null || intent.getExtras() == null || getBridge() == null) return;
+		WebView webView = getBridge().getWebView();
+		if (webView == null) return;
 		JSONObject payload = new JSONObject();
 		for (String key : intent.getExtras().keySet()) {
 			Object value = intent.getExtras().get(key);
@@ -171,16 +161,26 @@ public class MainActivity extends BridgeActivity {
 			} catch (JSONException ignored) {}
 		}
 		if (payload.length() == 0) return;
-		String json = payload.toString().replace("\\", "\\\\").replace("'", "\\'");
-		String script = "window.__UNINO_PENDING_NOTIFICATION={extra:JSON.parse('" + json + "'),actionId:'tap'};window.dispatchEvent(new CustomEvent('unino:native-notification-open',{detail:window.__UNINO_PENDING_NOTIFICATION}));";
-		getBridge().getWebView().postDelayed(() -> getBridge().getWebView().evaluateJavascript(script, null), 300);
+		String json = payload.toString()
+			.replace("\\", "\\\\")
+			.replace("'", "\\'")
+			.replace("\u2028", "\\u2028")
+			.replace("\u2029", "\\u2029");
+		String eventId = String.valueOf(System.currentTimeMillis());
+		String script = "if(window.__UNINO_LAST_NOTIF_EVT!=='" + eventId + "'){window.__UNINO_LAST_NOTIF_EVT='" + eventId + "';"
+			+ "window.__UNINO_PENDING_NOTIFICATION={extra:JSON.parse('" + json + "'),actionId:'tap'};"
+			+ "window.dispatchEvent(new CustomEvent('unino:native-notification-open',{detail:window.__UNINO_PENDING_NOTIFICATION}));}";
+		webView.postDelayed(() -> webView.evaluateJavascript(script, null), 350);
+		webView.postDelayed(() -> webView.evaluateJavascript(script, null), 1800);
 	}
 
 	private void dispatchNativeFcmToken(String token) {
 		if (token == null || token.trim().isEmpty() || getBridge() == null) return;
+		WebView webView = getBridge().getWebView();
+		if (webView == null) return;
 		String safeToken = token.replace("\\", "\\\\").replace("'", "\\'");
 		String script = "window.__UNINO_NATIVE_FCM_TOKEN='" + safeToken + "';window.dispatchEvent(new CustomEvent('unino:native-fcm-token',{detail:{token:'" + safeToken + "'}}));";
-		getBridge().getWebView().post(() -> getBridge().getWebView().evaluateJavascript(script, null));
+		webView.post(() -> webView.evaluateJavascript(script, null));
 	}
 
 	private void applyCurrentSystemInsets() {
@@ -193,6 +193,12 @@ public class MainActivity extends BridgeActivity {
 
 	private void applySystemInsetCssVars(WindowInsetsCompat insets) {
 		if (insets == null) return;
+		// On Android < 15 (API < 35), setDecorFitsSystemWindows(true) already insets the WebView frame.
+		// Injecting full bar heights on API < 35 causes double padding; only apply insets on API 35+ edge-to-edge.
+		if (Build.VERSION.SDK_INT < 35) {
+			injectNativeInsetCssVars(0, 0);
+			return;
+		}
 		float density = getResources().getDisplayMetrics().density;
 		if (density <= 0) density = 1.0f;
 		int statusInset = Math.round(insets.getInsets(WindowInsetsCompat.Type.statusBars()).top / density);
@@ -205,17 +211,5 @@ public class MainActivity extends BridgeActivity {
 		String script = "document.documentElement.style.setProperty('--native-status-bar','" + topInsetPx + "px');"
 			+ "document.documentElement.style.setProperty('--native-safe-bottom','" + bottomInsetPx + "px');";
 		getBridge().getWebView().post(() -> getBridge().getWebView().evaluateJavascript(script, null));
-	}
-
-	private void invokeClientSetter(Client client, String methodName, String value) throws Exception {
-		for (Method method : Client.class.getMethods()) {
-			if (method.getName().equals(methodName)
-				&& method.getParameterCount() == 1
-				&& method.getParameterTypes()[0] == String.class) {
-				method.invoke(client, value);
-				return;
-			}
-		}
-		throw new NoSuchMethodException("No matching " + methodName + "(String) on Appwrite Client");
 	}
 }

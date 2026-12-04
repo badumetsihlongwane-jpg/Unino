@@ -1,29 +1,30 @@
 import { cpSync, existsSync, mkdirSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 const rootDir = process.cwd();
 const distDir = join(rootDir, 'dist');
 
-// Strictly whitelisted directories and files needed for production web and Capacitor assets
-const includeDirs = ['css', 'js', 'data', 'worker', 'unibo.social', 'assets/tour360'];
+// Strictly whitelisted directories needed for production web and Capacitor assets.
+// NEVER copy `data/` or `worker/` recursively (prevents leaking backups, campaign CSVs, Chrome profiles, or worker source).
+const includeDirs = ['css', 'js', 'assets/tour360'];
+
+// Explicitly allowlisted production files (including only runtime-required datasets in `data/`).
 const includeFiles = [
   'index.html',
   'verify.html',
+  'landlord.html',
   'manifest.json',
   'sw.js',
   'robots.txt',
-  'design1.html',
-  'design2.html',
-  'design3.html',
-  'landlord.html',
-  'nwu-demo.html',
   'favicon.png',
   'new_logo.png',
   'unino-icon.png',
-  'unino-icon-light.png',
-  'unino-icon-dark.png',
   'NWUCAMP.geojson',
-  'CNAME'
+  'CNAME',
+  'data/approved_residences.json',
+  'data/campus360_default_config.json',
+  'data/nwu_timetable_weekly.json',
+  'data/nwu_courses_quick_suggest.json'
 ];
 
 rmSync(distDir, { recursive: true, force: true });
@@ -37,8 +38,12 @@ for (const dir of includeDirs) {
 
 for (const file of includeFiles) {
   const sourcePath = join(rootDir, file);
-  if (!existsSync(sourcePath)) continue;
-  cpSync(sourcePath, join(distDir, file));
+  if (!existsSync(sourcePath)) {
+    throw new Error(`Required production file missing: ${file}`);
+  }
+  const targetPath = join(distDir, file);
+  mkdirSync(dirname(targetPath), { recursive: true });
+  cpSync(sourcePath, targetPath);
 }
 
-console.log(`Successfully prepared clean web bundle in ${distDir}`);
+console.log(`Successfully prepared clean web bundle in ${distDir} (${includeDirs.length} dirs, ${includeFiles.length} allowlisted files)`);

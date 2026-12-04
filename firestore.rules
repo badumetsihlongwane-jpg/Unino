@@ -10,31 +10,133 @@ service cloud.firestore {
       return isAuthenticated() && request.auth.uid == userId;
     }
 
+    function isStudentEmail() {
+      return isAuthenticated()
+        && request.auth.token.email is string
+        && request.auth.token.email.matches('(?i)^[0-9]{7,8}@mynwu\\.ac\\.za$');
+    }
+
     function isAdmin() {
       return isAuthenticated() && (
-        request.auth.token.email == 'admin@mynwu.ac.za' ||
+        (request.auth.token.email == 'admin@mynwu.ac.za' && request.auth.token.email_verified == true) ||
         request.auth.token.admin == true
       );
     }
 
+    function callerUserPath() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+
+    function callerDocExists() {
+      return isAuthenticated() && exists(callerUserPath());
+    }
+
+    function callerDoc() {
+      return get(callerUserPath()).data;
+    }
+
+    function isNotSuspended() {
+      return !callerDocExists() || callerDoc().get('suspended', false) != true;
+    }
+
     function isVerifiedUser() {
-      return isAuthenticated() && (
-        request.auth.token.email_verified == true ||
-        isAdmin()
+      return isAuthenticated() && isNotSuspended() && (
+        isAdmin() ||
+        (isStudentEmail() && (
+          request.auth.token.email_verified == true ||
+          (callerDocExists() && callerDoc().get('manualVerified', false) == true)
+        ))
       );
+    }
+
+    function isSelfOnlyListChange(beforeList, afterList, uid) {
+      let before = beforeList is list ? beforeList : [];
+      let after = afterList is list ? afterList : [];
+      return (after.hasAll(before) && after.size() <= before.size() + 1 && after.removeAll(before).hasOnly([uid]))
+          || (before.hasAll(after) && before.size() <= after.size() + 1 && before.removeAll(after).hasOnly([uid]));
+    }
+
+    function isSelfOnlyMapKeyChange(beforeMap, afterMap, key) {
+      let before = beforeMap is map ? beforeMap : {};
+      let after = afterMap is map ? afterMap : {};
+      return after.diff(before).affectedKeys().hasOnly([key]);
+    }
+
+    function isValidSelfRequestAdd(beforeList, afterList, uid) {
+      let before = beforeList is list ? beforeList : [];
+      let after = afterList is list ? afterList : [];
+      let added = after.removeAll(before);
+      return after.hasAll(before)
+        && added.size() <= 1
+        && (added.size() == 0 || (added[0] is map && added[0].uid == uid));
+    }
+
+    function isValidPollVote(beforePoll, afterPoll, uid) {
+      return beforePoll is map
+        && afterPoll is map
+        && afterPoll.get('question', '') == beforePoll.get('question', '')
+        && afterPoll.get('options', []) == beforePoll.get('options', [])
+        && isSelfOnlyMapKeyChange(beforePoll.get('votes', {}), afterPoll.get('votes', {}), uid);
+    }
+
+    function isGroupOwner(data) {
+      return request.auth.uid == data.get('ownerId', data.get('createdBy', ''));
+    }
+
+    function isEventOwner(data) {
+      return request.auth.uid == data.get('authorId', data.get('createdBy', ''));
+    }
+
+    function isValidLandlordResidenceWrite() {
+      let d = request.resource.data;
+      return d.keys().hasOnly([
+        'resId', 'name', 'resName', 'accreditationNumber', 'address', 'suburb',
+        'distanceKm', 'distanceText', 'lat', 'lng', 'beds', 'singleRooms', 'sharingRooms',
+        'gender', 'images', 'managerName', 'phone', 'whatsapp', 'email',
+        'description', 'pricing', 'availability', 'amenities', 'updatedAt', 'updatedBy'
+      ])
+      && (!('name' in d) || (d.name is string && d.name.size() <= 200))
+      && (!('description' in d) || (d.description is string && d.description.size() <= 2500))
+      && (!('pricing' in d) || (d.pricing is string && d.pricing.size() <= 300))
+      && (!('phone' in d) || (d.phone is string && d.phone.size() <= 80))
+      && (!('whatsapp' in d) || (d.whatsapp is string && d.whatsapp.size() <= 80))
+      && (!('email' in d) || (d.email is string && d.email.size() <= 160))
+      && (!('images' in d) || (d.images is list && d.images.size() <= 10))
+      && (!('amenities' in d) || (d.amenities is list && d.amenities.size() <= 25));
     }
 
     // ─── USERS ──────────────────────────────────────
     match /users/{userId} {
-      allow read: if isAuthenticated();
+      allow read: if isUser(userId) || isVerifiedUser() || isAdmin();
       allow create: if isUser(userId)
-        && !('manualVerified' in request.resource.data)
-        && !('isAdmin' in request.resource.data);
-      allow update: if (
-        isUser(userId) &&
-        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['manualVerified', 'isVerified', 'isAdmin', 'suspended'])
-      ) || isAdmin();
-      allow delete: if isUser(userId) || isAdmin();
+        && (isStudentEmail() || isAdmin())
+        && !request.resource.data.keys().hasAny(['manualVerified', 'isVerified', 'isAdmin', 'suspended']);
+      allow update: if isAdmin()
+        || (
+          isUser(userId)
+          && isNotSuspended()
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['manualVerified', 'isVerified', 'isAdmin', 'suspended'])
+        )
+        || (
+          // Verified student sending a friend request to userId (strictly appends own uid object only)
+          isVerifiedUser()
+          && request.auth.uid != userId
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['friendRequests'])
+          && isValidSelfRequestAdd(resource.data.get('friendRequests', []), request.resource.data.get('friendRequests', []), request.auth.uid)
+        )
+        || (
+          // Verified student accepting an existing request from userId OR unfriending an existing friend
+          isVerifiedUser()
+          && request.auth.uid != userId
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['friends', 'sentRequests'])
+          && (
+            request.auth.uid in resource.data.get('sentRequests', []) ||
+            request.auth.uid in resource.data.get('friends', [])
+          )
+          && isSelfOnlyListChange(resource.data.get('friends', []), request.resource.data.get('friends', []), request.auth.uid)
+          && isSelfOnlyListChange(resource.data.get('sentRequests', []), request.resource.data.get('sentRequests', []), request.auth.uid)
+        );
+      allow delete: if (isUser(userId) && isNotSuspended()) || isAdmin();
 
       match /pushTokens/{tokenId} {
         allow read, write: if isUser(userId) || isAdmin();
@@ -42,164 +144,365 @@ service cloud.firestore {
 
       match /notifications/{notifId} {
         allow read: if isUser(userId) || isAdmin();
-        allow create: if isAuthenticated();
+        allow create: if isVerifiedUser() && (
+          isAdmin() ||
+          !('from' in request.resource.data) ||
+          (
+            request.resource.data.from is map && (
+              request.resource.data.from.get('uid', '') == request.auth.uid ||
+              request.resource.data.from.get('uid', '') == 'anonymous' ||
+              request.resource.data.from.get('uid', '') == ''
+            )
+          )
+        );
         allow update, delete: if isUser(userId) || isAdmin();
       }
     }
 
     // ─── POSTS & FEED ───────────────────────────────
     match /posts/{postId} {
-      allow read: if isAuthenticated();
-      allow create: if isVerifiedUser() && request.resource.data.authorId == request.auth.uid;
-      allow update: if (
-        isAuthenticated() && (
-          resource.data.authorId == request.auth.uid ||
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'likesCount', 'commentsCount', 'likes', 'reactions', 'reactionsMap', 'reactionsCount', 'reports', 'savedBy'
-          ])
+      allow read: if isVerifiedUser() || (isAuthenticated() && isStudentEmail());
+      allow create: if isVerifiedUser()
+        && request.resource.data.authorId == request.auth.uid
+        && (!('content' in request.resource.data) || (request.resource.data.content is string && request.resource.data.content.size() <= 5000));
+      allow update: if isAdmin()
+        || (
+          isVerifiedUser()
+          && resource.data.authorId == request.auth.uid
+          && request.resource.data.authorId == resource.data.authorId
         )
-      ) || isAdmin();
-      allow delete: if (isAuthenticated() && resource.data.authorId == request.auth.uid) || isAdmin();
+        || (
+          isVerifiedUser()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'likesCount', 'commentsCount', 'likes', 'reactions', 'reactionsMap', 'reactionsCount', 'savedBy'
+          ])
+          && (!('likes' in request.resource.data.diff(resource.data).affectedKeys()) || isSelfOnlyListChange(resource.data.get('likes', []), request.resource.data.get('likes', []), request.auth.uid))
+          && (!('savedBy' in request.resource.data.diff(resource.data).affectedKeys()) || isSelfOnlyListChange(resource.data.get('savedBy', []), request.resource.data.get('savedBy', []), request.auth.uid))
+          && (!('reactions' in request.resource.data.diff(resource.data).affectedKeys()) || isSelfOnlyMapKeyChange(resource.data.get('reactions', {}), request.resource.data.get('reactions', {}), request.auth.uid))
+        )
+        || (
+          isVerifiedUser()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['poll'])
+          && isValidPollVote(resource.data.get('poll', null), request.resource.data.get('poll', null), request.auth.uid)
+        );
+      allow delete: if (isVerifiedUser() && resource.data.authorId == request.auth.uid) || isAdmin();
 
       match /comments/{commentId} {
-        allow read: if isAuthenticated();
-        allow create: if isVerifiedUser() && request.resource.data.authorId == request.auth.uid;
-        allow update: if (
-          isAuthenticated() && (
-            resource.data.authorId == request.auth.uid ||
-            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-              'likesCount', 'reactions', 'reactionsMap', 'reactionsCount', 'repliesCount', 'reports'
+        allow read: if isVerifiedUser() || (isAuthenticated() && isStudentEmail());
+        allow create: if isVerifiedUser()
+          && request.resource.data.authorId == request.auth.uid
+          && (!('text' in request.resource.data) || (request.resource.data.text is string && request.resource.data.text.size() <= 2000));
+        allow update: if isAdmin()
+          || (
+            isVerifiedUser()
+            && resource.data.authorId == request.auth.uid
+            && request.resource.data.authorId == resource.data.authorId
+          )
+          || (
+            isVerifiedUser()
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'likes', 'likesCount', 'reactions', 'reactionsMap', 'reactionsCount', 'repliesCount'
             ])
-          )
-        ) || isAdmin();
-        allow delete: if (
-          isAuthenticated() && (
-            resource.data.authorId == request.auth.uid ||
-            get(/databases/$(database)/documents/posts/$(postId)).data.authorId == request.auth.uid
-          )
-        ) || isAdmin();
+            && (!('likes' in request.resource.data.diff(resource.data).affectedKeys()) || isSelfOnlyListChange(resource.data.get('likes', []), request.resource.data.get('likes', []), request.auth.uid))
+            && (!('reactions' in request.resource.data.diff(resource.data).affectedKeys()) || isSelfOnlyMapKeyChange(resource.data.get('reactions', {}), request.resource.data.get('reactions', {}), request.auth.uid))
+          );
+        allow delete: if isAdmin()
+          || (
+            isVerifiedUser() && (
+              resource.data.authorId == request.auth.uid ||
+              get(/databases/$(database)/documents/posts/$(postId)).data.authorId == request.auth.uid
+            )
+          );
       }
 
       match /likes/{likeId} {
-        allow read: if isAuthenticated();
-        allow create, update, delete: if isAuthenticated() && (request.auth.uid == likeId || isAdmin());
+        allow read: if isVerifiedUser() || (isAuthenticated() && isStudentEmail());
+        allow create, update, delete: if isVerifiedUser() && (request.auth.uid == likeId || isAdmin());
       }
     }
 
     // ─── DIRECT MESSAGES & CONVERSATIONS ────────────
     match /conversations/{convoId} {
-      allow read: if isAuthenticated() && (request.auth.uid in resource.data.participants || isAdmin());
-      allow create: if isVerifiedUser() && request.auth.uid in request.resource.data.participants;
-      allow update: if isAuthenticated() && (request.auth.uid in resource.data.participants || isAdmin());
-      allow delete: if isAdmin();
+      allow read: if (isAuthenticated() && isNotSuspended() && request.auth.uid in resource.data.participants) || isAdmin();
+      allow create: if isVerifiedUser()
+        && request.resource.data.participants is list
+        && request.resource.data.participants.size() >= 2
+        && request.resource.data.participants.size() <= 2
+        && request.auth.uid in request.resource.data.participants;
+      allow update: if isAdmin()
+        || (
+          isVerifiedUser()
+          && request.auth.uid in resource.data.participants
+          && request.resource.data.participants == resource.data.participants
+        );
+      allow delete: if isAdmin()
+        || (
+          isVerifiedUser()
+          && request.auth.uid in resource.data.participants
+          && resource.data.get('deletedBy', []).hasAll(resource.data.participants)
+        );
 
       match /messages/{msgId} {
-        allow read: if isAuthenticated() && (
-          request.auth.uid in get(/databases/$(database)/documents/conversations/$(convoId)).data.participants ||
-          isAdmin()
-        );
-        allow create: if isVerifiedUser() && (
-          request.auth.uid in get(/databases/$(database)/documents/conversations/$(convoId)).data.participants
-        ) && request.resource.data.senderId == request.auth.uid;
-        allow update, delete: if (isAuthenticated() && resource.data.senderId == request.auth.uid) || isAdmin();
+        function isConvoParticipant() {
+          return request.auth.uid in get(/databases/$(database)/documents/conversations/$(convoId)).data.participants;
+        }
+
+        allow read: if (isAuthenticated() && isNotSuspended() && isConvoParticipant()) || isAdmin();
+        allow create: if isVerifiedUser()
+          && isConvoParticipant()
+          && request.resource.data.senderId == request.auth.uid;
+        allow update: if isAdmin()
+          || (
+            isVerifiedUser()
+            && isConvoParticipant()
+            && resource.data.senderId == request.auth.uid
+            && request.resource.data.senderId == resource.data.senderId
+          )
+          || (
+            isVerifiedUser()
+            && isConvoParticipant()
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+            && request.resource.data.status == 'read'
+          )
+          || (
+            isVerifiedUser()
+            && isConvoParticipant()
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reactions', 'likes'])
+            && (!('likes' in request.resource.data.diff(resource.data).affectedKeys()) || isSelfOnlyListChange(resource.data.get('likes', []), request.resource.data.get('likes', []), request.auth.uid))
+            && (!('reactions' in request.resource.data.diff(resource.data).affectedKeys()) || isSelfOnlyMapKeyChange(resource.data.get('reactions', {}), request.resource.data.get('reactions', {}), request.auth.uid))
+          )
+          || (
+            isVerifiedUser()
+            && isConvoParticipant()
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['poll'])
+            && isValidPollVote(resource.data.get('poll', null), request.resource.data.get('poll', null), request.auth.uid)
+          );
+        allow delete: if (isVerifiedUser() && resource.data.senderId == request.auth.uid) || isAdmin();
       }
     }
 
     // ─── HUSTLE / MARKETPLACE ───────────────────────
     match /listings/{listingId} {
-      allow read: if isAuthenticated();
+      allow read: if isVerifiedUser() || (isAuthenticated() && isStudentEmail());
       allow create: if isVerifiedUser() && request.resource.data.sellerId == request.auth.uid;
-      allow update, delete: if (isAuthenticated() && resource.data.sellerId == request.auth.uid) || isAdmin();
+      allow update: if isAdmin()
+        || (
+          isVerifiedUser()
+          && resource.data.sellerId == request.auth.uid
+          && request.resource.data.sellerId == resource.data.sellerId
+        )
+        || (
+          isVerifiedUser()
+          && resource.data.sellerId != request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['userRatings', 'ratingCount', 'ratingTotal', 'ratingAvg'])
+          && isSelfOnlyMapKeyChange(resource.data.get('userRatings', {}), request.resource.data.get('userRatings', {}), request.auth.uid)
+          && request.resource.data.userRatings[request.auth.uid] is number
+          && request.resource.data.userRatings[request.auth.uid] >= 1
+          && request.resource.data.userRatings[request.auth.uid] <= 5
+        );
+      allow delete: if (isVerifiedUser() && resource.data.sellerId == request.auth.uid) || isAdmin();
     }
 
     // ─── STORIES ────────────────────────────────────
     match /stories/{storyId} {
-      allow read: if isAuthenticated();
-      allow create: if isAuthenticated() && request.resource.data.authorId == request.auth.uid;
-      allow update: if (
-        isAuthenticated() && (
-          resource.data.authorId == request.auth.uid ||
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['viewers', 'likes', 'viewersCount', 'likesCount'])
+      allow read: if isVerifiedUser() || (isAuthenticated() && isStudentEmail());
+      allow create: if isVerifiedUser() && request.resource.data.authorId == request.auth.uid;
+      allow update: if isAdmin()
+        || (
+          isVerifiedUser()
+          && resource.data.authorId == request.auth.uid
+          && request.resource.data.authorId == resource.data.authorId
         )
-      ) || isAdmin();
-      allow delete: if (isAuthenticated() && resource.data.authorId == request.auth.uid) || isAdmin();
+        || (
+          isVerifiedUser()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['viewedBy', 'viewers', 'likes', 'viewersCount', 'likesCount'])
+          && (!('viewedBy' in request.resource.data.diff(resource.data).affectedKeys()) || isSelfOnlyListChange(resource.data.get('viewedBy', []), request.resource.data.get('viewedBy', []), request.auth.uid))
+          && (!('viewers' in request.resource.data.diff(resource.data).affectedKeys()) || isSelfOnlyListChange(resource.data.get('viewers', []), request.resource.data.get('viewers', []), request.auth.uid))
+          && (!('likes' in request.resource.data.diff(resource.data).affectedKeys()) || isSelfOnlyListChange(resource.data.get('likes', []), request.resource.data.get('likes', []), request.auth.uid))
+        );
+      allow delete: if (isVerifiedUser() && resource.data.authorId == request.auth.uid) || isAdmin();
     }
 
     // ─── GROUPS & STUDY HUBS ────────────────────────
     match /groups/{groupId} {
-      allow read: if isAuthenticated();
-      allow create: if isAuthenticated();
-      allow update: if (
-        isAuthenticated() && (
-          request.auth.uid == resource.data.ownerId ||
-          request.auth.uid in resource.data.members ||
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'members', 'requests', 'membersCount', 'lastMessage', 'lastMessageAt'
-          ])
+      allow read: if isVerifiedUser() || (isAuthenticated() && isStudentEmail());
+      allow create: if isVerifiedUser()
+        && (request.resource.data.get('ownerId', '') == request.auth.uid || request.resource.data.get('createdBy', '') == request.auth.uid)
+        && request.auth.uid in request.resource.data.get('members', []);
+      allow update: if isAdmin()
+        || (
+          isVerifiedUser()
+          && isGroupOwner(resource.data)
+          && request.resource.data.get('ownerId', request.resource.data.get('createdBy', '')) == resource.data.get('ownerId', resource.data.get('createdBy', ''))
         )
-      ) || isAdmin();
-      allow delete: if (isAuthenticated() && resource.data.ownerId == request.auth.uid) || isAdmin();
+        || (
+          // Existing member: chat metadata or self-leave only (cannot kick others or steal ownership)
+          isVerifiedUser()
+          && request.auth.uid in resource.data.get('members', [])
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'lastMessage', 'lastMessageAt', 'lastMessageBy', 'members', 'memberNames', 'memberPhotos', 'membersCount'
+          ])
+          && (!('members' in request.resource.data.diff(resource.data).affectedKeys()) || isSelfOnlyListChange(resource.data.get('members', []), request.resource.data.get('members', []), request.auth.uid))
+          && (!('memberNames' in request.resource.data.diff(resource.data).affectedKeys()) || isSelfOnlyMapKeyChange(resource.data.get('memberNames', {}), request.resource.data.get('memberNames', {}), request.auth.uid))
+          && (!('memberPhotos' in request.resource.data.diff(resource.data).affectedKeys()) || isSelfOnlyMapKeyChange(resource.data.get('memberPhotos', {}), request.resource.data.get('memberPhotos', {}), request.auth.uid))
+        )
+        || (
+          // Non-member self-joining an open group
+          isVerifiedUser()
+          && resource.data.get('isPrivate', false) != true
+          && resource.data.get('joinMode', 'open') != 'approval'
+          && resource.data.get('locked', false) != true
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members', 'memberNames', 'memberPhotos', 'membersCount'])
+          && isSelfOnlyListChange(resource.data.get('members', []), request.resource.data.get('members', []), request.auth.uid)
+          && (!('memberNames' in request.resource.data.diff(resource.data).affectedKeys()) || isSelfOnlyMapKeyChange(resource.data.get('memberNames', {}), request.resource.data.get('memberNames', {}), request.auth.uid))
+          && (!('memberPhotos' in request.resource.data.diff(resource.data).affectedKeys()) || isSelfOnlyMapKeyChange(resource.data.get('memberPhotos', {}), request.resource.data.get('memberPhotos', {}), request.auth.uid))
+        )
+        || (
+          // Non-member submitting own join request only
+          isVerifiedUser()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pendingRequests', 'requests'])
+          && (!('pendingRequests' in request.resource.data.diff(resource.data).affectedKeys()) || isValidSelfRequestAdd(resource.data.get('pendingRequests', []), request.resource.data.get('pendingRequests', []), request.auth.uid))
+          && (!('requests' in request.resource.data.diff(resource.data).affectedKeys()) || isValidSelfRequestAdd(resource.data.get('requests', []), request.resource.data.get('requests', []), request.auth.uid))
+        );
+      allow delete: if (isVerifiedUser() && isGroupOwner(resource.data)) || isAdmin();
 
       match /messages/{msgId} {
-        allow read: if isAuthenticated() && (
-          request.auth.uid in get(/databases/$(database)/documents/groups/$(groupId)).data.members ||
-          isAdmin()
-        );
-        allow create: if isAuthenticated() && (
-          request.auth.uid in get(/databases/$(database)/documents/groups/$(groupId)).data.members
-        ) && request.resource.data.senderId == request.auth.uid;
-        allow update, delete: if (isAuthenticated() && resource.data.senderId == request.auth.uid) || isAdmin();
+        function isGroupMember() {
+          return request.auth.uid in get(/databases/$(database)/documents/groups/$(groupId)).data.get('members', []);
+        }
+
+        allow read: if (isAuthenticated() && isNotSuspended() && isGroupMember()) || isAdmin();
+        allow create: if isVerifiedUser()
+          && isGroupMember()
+          && request.resource.data.senderId == request.auth.uid;
+        allow update: if isAdmin()
+          || (
+            isVerifiedUser()
+            && isGroupMember()
+            && resource.data.senderId == request.auth.uid
+            && request.resource.data.senderId == resource.data.senderId
+          )
+          || (
+            isVerifiedUser()
+            && isGroupMember()
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reactions', 'likes'])
+            && (!('likes' in request.resource.data.diff(resource.data).affectedKeys()) || isSelfOnlyListChange(resource.data.get('likes', []), request.resource.data.get('likes', []), request.auth.uid))
+            && (!('reactions' in request.resource.data.diff(resource.data).affectedKeys()) || isSelfOnlyMapKeyChange(resource.data.get('reactions', {}), request.resource.data.get('reactions', {}), request.auth.uid))
+          )
+          || (
+            isVerifiedUser()
+            && isGroupMember()
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['poll'])
+            && isValidPollVote(resource.data.get('poll', null), request.resource.data.get('poll', null), request.auth.uid)
+          );
+        allow delete: if (isVerifiedUser() && resource.data.senderId == request.auth.uid) || isAdmin();
       }
     }
 
     // ─── ASSIGNMENT GROUPS ──────────────────────────
     match /assignmentGroups/{groupId} {
-      allow read: if isAuthenticated();
-      allow create: if isAuthenticated();
-      allow update: if (
-        isAuthenticated() && (
-          request.auth.uid == resource.data.ownerId ||
-          request.auth.uid in resource.data.members ||
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'members', 'requests', 'membersCount', 'lastMessage', 'lastMessageAt'
-          ])
+      allow read: if isVerifiedUser() || (isAuthenticated() && isStudentEmail());
+      allow create: if isVerifiedUser()
+        && (request.resource.data.get('ownerId', '') == request.auth.uid || request.resource.data.get('createdBy', '') == request.auth.uid)
+        && request.auth.uid in request.resource.data.get('members', []);
+      allow update: if isAdmin()
+        || (
+          isVerifiedUser()
+          && isGroupOwner(resource.data)
+          && request.resource.data.get('ownerId', request.resource.data.get('createdBy', '')) == resource.data.get('ownerId', resource.data.get('createdBy', ''))
         )
-      ) || isAdmin();
-      allow delete: if (isAuthenticated() && resource.data.ownerId == request.auth.uid) || isAdmin();
+        || (
+          isVerifiedUser()
+          && request.auth.uid in resource.data.get('members', [])
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'lastMessage', 'lastMessageAt', 'lastMessageBy', 'members', 'memberNames', 'memberPhotos', 'membersCount', 'preferences'
+          ])
+          && (!('members' in request.resource.data.diff(resource.data).affectedKeys()) || isSelfOnlyListChange(resource.data.get('members', []), request.resource.data.get('members', []), request.auth.uid))
+          && (!('memberNames' in request.resource.data.diff(resource.data).affectedKeys()) || isSelfOnlyMapKeyChange(resource.data.get('memberNames', {}), request.resource.data.get('memberNames', {}), request.auth.uid))
+          && (!('memberPhotos' in request.resource.data.diff(resource.data).affectedKeys()) || isSelfOnlyMapKeyChange(resource.data.get('memberPhotos', {}), request.resource.data.get('memberPhotos', {}), request.auth.uid))
+          && (!('preferences' in request.resource.data.diff(resource.data).affectedKeys()) || isSelfOnlyMapKeyChange(resource.data.get('preferences', {}), request.resource.data.get('preferences', {}), request.auth.uid))
+        )
+        || (
+          isVerifiedUser()
+          && resource.data.get('joinMode', 'open') != 'approval'
+          && resource.data.get('locked', false) != true
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members', 'memberNames', 'memberPhotos', 'membersCount'])
+          && isSelfOnlyListChange(resource.data.get('members', []), request.resource.data.get('members', []), request.auth.uid)
+          && (!('memberNames' in request.resource.data.diff(resource.data).affectedKeys()) || isSelfOnlyMapKeyChange(resource.data.get('memberNames', {}), request.resource.data.get('memberNames', {}), request.auth.uid))
+          && (!('memberPhotos' in request.resource.data.diff(resource.data).affectedKeys()) || isSelfOnlyMapKeyChange(resource.data.get('memberPhotos', {}), request.resource.data.get('memberPhotos', {}), request.auth.uid))
+        )
+        || (
+          isVerifiedUser()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pendingRequests', 'requests'])
+          && (!('pendingRequests' in request.resource.data.diff(resource.data).affectedKeys()) || isValidSelfRequestAdd(resource.data.get('pendingRequests', []), request.resource.data.get('pendingRequests', []), request.auth.uid))
+          && (!('requests' in request.resource.data.diff(resource.data).affectedKeys()) || isValidSelfRequestAdd(resource.data.get('requests', []), request.resource.data.get('requests', []), request.auth.uid))
+        );
+      allow delete: if (isVerifiedUser() && isGroupOwner(resource.data)) || isAdmin();
 
       match /messages/{msgId} {
-        allow read: if isAuthenticated() && (
-          request.auth.uid in get(/databases/$(database)/documents/assignmentGroups/$(groupId)).data.members ||
-          isAdmin()
-        );
-        allow create: if isAuthenticated() && (
-          request.auth.uid in get(/databases/$(database)/documents/assignmentGroups/$(groupId)).data.members
-        ) && request.resource.data.senderId == request.auth.uid;
-        allow update, delete: if (isAuthenticated() && resource.data.senderId == request.auth.uid) || isAdmin();
+        function isAsgMember() {
+          return request.auth.uid in get(/databases/$(database)/documents/assignmentGroups/$(groupId)).data.get('members', []);
+        }
+
+        allow read: if (isAuthenticated() && isNotSuspended() && isAsgMember()) || isAdmin();
+        allow create: if isVerifiedUser()
+          && isAsgMember()
+          && request.resource.data.senderId == request.auth.uid;
+        allow update: if isAdmin()
+          || (
+            isVerifiedUser()
+            && isAsgMember()
+            && resource.data.senderId == request.auth.uid
+            && request.resource.data.senderId == resource.data.senderId
+          )
+          || (
+            isVerifiedUser()
+            && isAsgMember()
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reactions', 'likes'])
+            && (!('likes' in request.resource.data.diff(resource.data).affectedKeys()) || isSelfOnlyListChange(resource.data.get('likes', []), request.resource.data.get('likes', []), request.auth.uid))
+            && (!('reactions' in request.resource.data.diff(resource.data).affectedKeys()) || isSelfOnlyMapKeyChange(resource.data.get('reactions', {}), request.resource.data.get('reactions', {}), request.auth.uid))
+          )
+          || (
+            isVerifiedUser()
+            && isAsgMember()
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['poll'])
+            && isValidPollVote(resource.data.get('poll', null), request.resource.data.get('poll', null), request.auth.uid)
+          );
+        allow delete: if (isVerifiedUser() && resource.data.senderId == request.auth.uid) || isAdmin();
       }
     }
 
     // ─── CAMPUS EVENTS ──────────────────────────────
     match /events/{eventId} {
-      allow read: if isAuthenticated();
-      allow create: if isAuthenticated();
-      allow update: if (
-        isAuthenticated() && (
-          resource.data.authorId == request.auth.uid ||
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['attendees', 'attendeesCount'])
+      allow read: if isVerifiedUser() || (isAuthenticated() && isStudentEmail());
+      allow create: if isVerifiedUser()
+        && (request.resource.data.get('authorId', '') == request.auth.uid || request.resource.data.get('createdBy', '') == request.auth.uid);
+      allow update: if isAdmin()
+        || (
+          isVerifiedUser()
+          && isEventOwner(resource.data)
         )
-      ) || isAdmin();
-      allow delete: if (isAuthenticated() && resource.data.authorId == request.auth.uid) || isAdmin();
+        || (
+          isVerifiedUser()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['going', 'attendees', 'attendeesCount'])
+          && (!('going' in request.resource.data.diff(resource.data).affectedKeys()) || isSelfOnlyListChange(resource.data.get('going', []), request.resource.data.get('going', []), request.auth.uid))
+          && (!('attendees' in request.resource.data.diff(resource.data).affectedKeys()) || isSelfOnlyListChange(resource.data.get('attendees', []), request.resource.data.get('attendees', []), request.auth.uid))
+        );
+      allow delete: if (isVerifiedUser() && isEventOwner(resource.data)) || isAdmin();
     }
 
     // ─── ACADEMIC TIMETABLES ───────────────────────
     match /timetables/{timetableId} {
       allow read: if isAuthenticated();
-      allow create, delete: if isAdmin();
-      allow update: if isAdmin();
+      allow create, update, delete: if isAdmin();
     }
 
-    // ─── STATS & 360 CAMPUS CONFIG ──────────────────
+    // ─── APP CONFIG & STATS ────────────────────────
+    match /appConfig/{docId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
     match /stats/campus360_config {
       allow read: if true;
       allow write: if isAdmin();
@@ -210,42 +513,96 @@ service cloud.firestore {
       allow write: if isAdmin();
     }
 
+    match /stats/online {
+      allow read: if true;
+      allow write: if isVerifiedUser();
+    }
+
     match /stats/{doc} {
       allow read: if true;
-      allow write: if isAuthenticated() && doc != 'campus360_config' && doc != 'campus_announcement';
+      allow write: if isAdmin();
     }
 
     // ─── LIVE STREAMS & SIGNALS ─────────────────────
     match /liveStreams/{streamId} {
-      allow read: if isAuthenticated();
-      allow create: if isAuthenticated() && request.resource.data.hostUid == request.auth.uid;
-      allow update, delete: if (
-        isAuthenticated() && (
-          resource.data.hostUid == request.auth.uid ||
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['viewersCount', 'status'])
+      function isStreamHost() {
+        return get(/databases/$(database)/documents/liveStreams/$(streamId)).data.hostUid == request.auth.uid;
+      }
+
+      allow read: if isVerifiedUser() || (isAuthenticated() && isStudentEmail());
+      allow create: if isVerifiedUser() && request.resource.data.hostUid == request.auth.uid;
+      allow update: if isAdmin()
+        || (
+          isVerifiedUser()
+          && resource.data.hostUid == request.auth.uid
+          && request.resource.data.hostUid == resource.data.hostUid
         )
-      ) || isAdmin();
+        || (
+          // Non-hosts may update engagement counters only (NEVER status — prevents killing someone else's stream)
+          isVerifiedUser()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['viewersCount', 'totalViews', 'commentCount', 'reactionCount'])
+        );
+      allow delete: if (isVerifiedUser() && resource.data.hostUid == request.auth.uid) || isAdmin();
 
       match /signals/{signalId} {
-        allow read, write: if isAuthenticated();
+        allow read: if isAdmin() || (
+          isVerifiedUser() && (
+            isStreamHost() ||
+            resource.data.get('senderUid', '') == request.auth.uid ||
+            resource.data.get('viewerUid', '') == request.auth.uid ||
+            resource.data.get('targetUid', '') == request.auth.uid
+          )
+        );
+        allow create: if isVerifiedUser() && (
+          isStreamHost() ||
+          request.resource.data.get('senderUid', '') == request.auth.uid ||
+          request.resource.data.get('viewerUid', '') == request.auth.uid
+        );
+        allow update, delete: if isAdmin() || (
+          isVerifiedUser() && (
+            isStreamHost() ||
+            resource.data.get('senderUid', '') == request.auth.uid ||
+            resource.data.get('viewerUid', '') == request.auth.uid
+          )
+        );
+      }
+
+      match /viewers/{viewerId} {
+        allow read: if isVerifiedUser();
+        allow create, update, delete: if isUser(viewerId) || (isVerifiedUser() && isStreamHost()) || isAdmin();
+      }
+
+      match /reactions/{reactionId} {
+        allow read: if isVerifiedUser();
+        allow create: if isVerifiedUser()
+          && (request.resource.data.get('uid', '') == request.auth.uid || request.resource.data.get('senderUid', '') == request.auth.uid);
+        allow delete: if (isVerifiedUser() && isStreamHost()) || isAdmin();
       }
 
       match /comments/{commentId} {
-        allow read, create: if isAuthenticated();
-        allow update, delete: if (isAuthenticated() && resource.data.senderUid == request.auth.uid) || isAdmin();
+        allow read: if isVerifiedUser();
+        allow create: if isVerifiedUser()
+          && (request.resource.data.get('senderUid', '') == request.auth.uid || request.resource.data.get('uid', '') == request.auth.uid);
+        allow update, delete: if isAdmin()
+          || (isVerifiedUser() && (resource.data.get('senderUid', resource.data.get('uid', '')) == request.auth.uid || isStreamHost()));
       }
     }
 
     // ─── REPORTS & MODERATION ───────────────────────
     match /reports/{reportId} {
-      allow create: if isAuthenticated();
+      allow create: if isVerifiedUser()
+        && request.resource.data.reporterId == request.auth.uid
+        && request.resource.data.reason is string
+        && request.resource.data.reason.size() > 0
+        && request.resource.data.reason.size() <= 500;
       allow read, update, delete: if isAdmin();
     }
 
-    // ─── RESIDENCE MEDIA (ZERO-AUTH LANDLORD UPLOADS) ───
+    // ─── RESIDENCE MEDIA (LANDLORD WHATSAPP-LINK UPDATES, SCHEMA-VALIDATED, NO PUBLIC DELETE) ───
     match /residence_media/{resId} {
       allow read: if true;
-      allow write: if true;
+      allow create, update: if isAdmin() || isValidLandlordResidenceWrite();
+      allow delete: if isAdmin();
     }
   }
 }

@@ -122,7 +122,7 @@ public class UninoFirebaseMessagingService extends FirebaseMessagingService {
         channel.enableVibration(true);
         channel.enableLights(true);
         channel.setLightColor(0xFF6D28D9);
-        channel.setLockscreenVisibility(android.app.Notification.VISIBILITY_PUBLIC);
+        channel.setLockscreenVisibility(android.app.Notification.VISIBILITY_PRIVATE);
         manager.createNotificationChannel(channel);
     }
 
@@ -139,20 +139,20 @@ public class UninoFirebaseMessagingService extends FirebaseMessagingService {
     private int getNotificationId(RemoteMessage remoteMessage, Map<String, String> data, String title, String body) {
         if (data != null) {
             String notifDocId = data.get("notifDocId");
-            if (!TextUtils.isEmpty(notifDocId)) return Math.abs(notifDocId.hashCode());
+            if (!TextUtils.isEmpty(notifDocId)) return notifDocId.hashCode() & 0x7fffffff;
             String docId = data.get("docId");
-            if (!TextUtils.isEmpty(docId)) return Math.abs(docId.hashCode());
+            if (!TextUtils.isEmpty(docId)) return docId.hashCode() & 0x7fffffff;
             String msgId = data.get("msgId");
-            if (!TextUtils.isEmpty(msgId)) return Math.abs(msgId.hashCode());
+            if (!TextUtils.isEmpty(msgId)) return msgId.hashCode() & 0x7fffffff;
             String convoId = data.get("convoId");
-            if (!TextUtils.isEmpty(convoId)) return Math.abs(("convo_" + convoId).hashCode());
+            if (!TextUtils.isEmpty(convoId)) return ("convo_" + convoId).hashCode() & 0x7fffffff;
             String groupId = data.get("groupId");
-            if (!TextUtils.isEmpty(groupId)) return Math.abs(("group_" + groupId).hashCode());
+            if (!TextUtils.isEmpty(groupId)) return ("group_" + groupId).hashCode() & 0x7fffffff;
         }
         if (remoteMessage != null && !TextUtils.isEmpty(remoteMessage.getMessageId())) {
-            return Math.abs(remoteMessage.getMessageId().hashCode());
+            return remoteMessage.getMessageId().hashCode() & 0x7fffffff;
         }
-        return Math.abs((title + ":" + body).hashCode());
+        return (title + ":" + body).hashCode() & 0x7fffffff;
     }
 
     private void showSystemNotification(String title, String body, String channelId, Map<String, String> data, RemoteMessage remoteMessage) {
@@ -223,7 +223,7 @@ public class UninoFirebaseMessagingService extends FirebaseMessagingService {
             .setVibrate(new long[]{0, 250, 250, 250})
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setCategory((isDm || isGroup) ? NotificationCompat.CATEGORY_MESSAGE : NotificationCompat.CATEGORY_SOCIAL);
 
         boolean useConversationStyle = !isAnonymous && !isSystem && (isDm || isGroup || avatarBytes != null);
@@ -425,15 +425,26 @@ public class UninoFirebaseMessagingService extends FirebaseMessagingService {
         return decodeSampledBitmap(bytes, maxDimPx);
     }
 
+    private boolean isTrustedNotificationMediaUrl(URL url) {
+        if (url == null || !"https".equalsIgnoreCase(url.getProtocol())) return false;
+        String host = url.getHost() == null ? "" : url.getHost().toLowerCase(java.util.Locale.US);
+        return host.endsWith(".blob.core.windows.net")
+            || host.equals("69dd474c000ed9db9d03.fra.appwrite.run")
+            || host.equals("unibo.social")
+            || host.equals("www.unibo.social")
+            || host.equals("app-media.badumetsihlongwane.workers.dev");
+    }
+
     private byte[] fetchBytes(String urlStr, int maxBytes, int timeoutMs) {
         HttpURLConnection conn = null;
         InputStream in = null;
         try {
             URL url = new URL(urlStr);
+            if (!isTrustedNotificationMediaUrl(url)) return null;
             conn = (HttpURLConnection) url.openConnection();
             conn.setConnectTimeout(timeoutMs);
             conn.setReadTimeout(timeoutMs);
-            conn.setInstanceFollowRedirects(true);
+            conn.setInstanceFollowRedirects(false);
             conn.setDoInput(true);
             conn.setRequestProperty("User-Agent", "Unibo-Android/1.0");
             if (conn.getResponseCode() != HttpURLConnection.HTTP_OK) return null;

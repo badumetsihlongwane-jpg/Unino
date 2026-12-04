@@ -21,7 +21,7 @@
 
 ### Performance & Offline-First Architecture
 - **Instant Cached Boot:** Returning signed-in users bypass network splash waits using cached profile, feed (`v2`), and curated module timetable snapshots, while Firebase Auth and Firestore sync silently in the background.
-- **Service Worker (`sw.js`):** Precaches the app shell, Block A `NWUCAMP.geojson`, calibrated 360° default pins, preview panoramas, residences dataset, and weekly timetable dataset (`unibo-shell-v4`) while bypassing HTTP byte-range requests for smooth HTML5 video streaming.
+- **Service Worker (`sw.js`):** Precaches the app shell (`unibo-shell-v13`), Block A `NWUCAMP.geojson`, calibrated 360° default pins, preview panoramas, residences dataset, and weekly timetable dataset using Network-First for HTML navigations while bypassing HTTP byte-range requests for smooth HTML5 video streaming.
 - **Smart Persistent Avatar Cache (`unibo-avatars-v1`):** Cache-First Service Worker + in-app `CacheStorage` LRU cache (180 entries) serves immutable versioned profile pictures in `0ms` across reloads without re-fetching unless a user uploads a new photo.
 - **Optimistic Profile Editing:** 1-tap avatar quick-sheet and compact 3-tab Edit Profile modal (`Profile` · `Academics` · `Privacy`) update the UI immediately while syncing to Azure Blob Storage and Firestore in the background with safe rollback on failure.
 
@@ -53,7 +53,7 @@ flowchart LR
 
 | Layer | Technology | Role |
 |---|---|---|
-| **Web / PWA** | Vanilla JS, HTML5, CSS3, Service Worker, Vite | Zero-framework fast SPA hosted on GitHub Pages (`unibo.social`) & Firebase Hosting |
+| **Web / PWA** | Vanilla JS (`js/app.js`), HTML5, CSS3, Service Worker | Zero-framework SPA packaged cleanly via `scripts/prepare-web.mjs` -> `dist/` (Vite is dev-only) |
 | **Mobile App** | Capacitor 7 (`com.unino.app`), Android SDK 35, Java | Native Android shell, FCM `MessagingStyle` notifications, StatusBar, Share & Filesystem |
 | **Auth & Database** | Firebase Auth + Cloud Firestore (`unino-b215f`) | `@mynwu.ac.za` student verification, real-time feed/chat/profiles, `firestore.rules` |
 | **Server Bridge** | Appwrite Cloud Function (`Node.js`, `node-appwrite`) | Verifies Firebase ID tokens; issues short-lived Azure write-SAS URLs, proxies small uploads, deletes owned blobs & dispatches FCM pushes |
@@ -122,8 +122,11 @@ Copy `.env.example` for local reference.
 | Secret | Used By | Purpose |
 |---|---|---|
 | `ANDROID_GOOGLE_SERVICES_JSON` | `android-apk.yml` | Writes `android/app/google-services.json` at APK build time |
+| `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` | `android-apk.yml` | Release-signs `Unibo.apk` with a persistent keystore so returning Android users can update in-place |
+| `APK_SYNC_SECRET` | `android-apk.yml`, `sync-appwrite-azure-vars.yml` | Authenticates CI `?sync=1` verification against Appwrite Bridge `/download/apk/status` |
+| `LANDLORD_LINK_SECRET` | `sync-appwrite-azure-vars.yml` | Optional HMAC secret for signed landlord WhatsApp links (`?id=<resId>&t=<token>`) |
 | `FIREBASE_TOKEN` | `deploy-firebase-hosting.yml`, `deploy-firebase-functions.yml` | Deploys `dist/` Hosting, `firestore.rules`, and Cloud Functions |
-| `AZURE_STORAGE_CONNECTION_STRING` | `sync-appwrite-azure-vars.yml` | Syncs Azure Blob secret to Appwrite Bridge Function |
+| `AZURE_STORAGE_CONNECTION_STRING` | `sync-appwrite-azure-vars.yml`, `android-apk.yml` | Syncs Azure Blob secret to Appwrite Bridge and uploads the verified GitHub Release `Unibo.apk` to Azure `app-media/releases/Unibo-latest.apk` |
 | `AZURE_STORAGE_ACCOUNT_NAME` | `sync-appwrite-azure-vars.yml` | Azure Storage account identifier (`profilesunibo`) |
 | `AZURE_STORAGE_ACCOUNT_KEY` | `sync-appwrite-azure-vars.yml` | Azure Storage account key (server-side only) |
 | `AZURE_STORAGE_CONTAINER` | `sync-appwrite-azure-vars.yml` | Profile picture container (`profile-pictures`) |
@@ -153,17 +156,18 @@ npm run dev
 # Opens local dev server at http://localhost:5173
 ```
 
-### Build Production Web Bundle (`dist/`)
+### Build Production Web Bundle (`dist/`) & Run Automated Tests
 ```bash
 npm run build:web
+npm test
 ```
-`scripts/prepare-web.mjs` copies strictly whitelisted production files (`index.html`, `sw.js`, `manifest.json`, `js/`, `css/`, `data/`, `assets/tour360/`, `NWUCAMP.geojson`, icons) into `dist/`.
+`scripts/prepare-web.mjs` copies strictly allowlisted production files (`index.html`, `verify.html`, `landlord.html`, `sw.js`, `manifest.json`, `js/`, `css/`, `assets/tour360/`, `NWUCAMP.geojson`, icons, and the 4 runtime JSON datasets in `data/`) into `dist/`. `npm test` validates syntax, bundle/PII hygiene, Appwrite Bridge security tests, Firestore rules tests, and client XSS/regression checks.
 
-### Build Android Debug APK
+### Build Android APK
 ```bash
-# Place google-services.json in android/app/google-services.json first
+# Place google-services.json in android/app/google-services.json first (never commit it)
 npm run apk:debug
-# Output: android/app/build/outputs/apk/debug/app-debug.apk
+# Release builds in CI require ANDROID_KEYSTORE_* secrets and output signed Unibo.apk -> GitHub Release `latest` -> Azure Blob Storage (`app-media/releases/Unibo-latest.apk`) for 1-click download via `/download/apk`.
 ```
 
 ### Deployments (CI/CD on `main`)
