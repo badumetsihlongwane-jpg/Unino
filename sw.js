@@ -1,5 +1,5 @@
 // Unibo PWA Service Worker — Offline-first app shell, 360° tour/buildings/timetable cache & persistent avatar cache
-const SW_SHELL_CACHE = 'unibo-shell-v13';
+const SW_SHELL_CACHE = 'unibo-shell-v14';
 const SW_ASSET_CACHE = 'unibo-assets-v3';
 const SW_AVATAR_CACHE = 'unibo-avatars-v1';
 const MAX_AVATAR_CACHE_ENTRIES = 180;
@@ -15,7 +15,7 @@ const PRECACHE_URLS = [
   './css/unibo-redesign.css?v=16',
   './js/firebase-config.js?v=69',
   './js/launch-showcase.js?v=2',
-  './js/app.js?v=103',
+  './js/app.js?v=104',
   './NWUCAMP.geojson',
   './data/campus360_default_config.json',
   './data/approved_residences.json',

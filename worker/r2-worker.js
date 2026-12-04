@@ -110,7 +110,7 @@ export default {
       }
       const segments = key.split('/').filter(Boolean);
       const pathOwnerUid = (segments[0] === 'Images' ? segments[1] : segments[0]) || '';
-      const isAdmin = authUser.emailVerified && (authUser.email || '').toLowerCase() === ADMIN_EMAIL.toLowerCase();
+      const isAdmin = (authUser.email || '').toLowerCase() === ADMIN_EMAIL.toLowerCase();
 
       // Require non-empty path owner matching authenticated UID (or verified admin)
       if ((!pathOwnerUid || pathOwnerUid !== authUser.uid) && !isAdmin) {

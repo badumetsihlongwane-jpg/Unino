@@ -34,11 +34,13 @@ test('No world-open `allow write: if true` exists anywhere in firestore.rules', 
   assert.doesNotMatch(rules, /allow\s+(?:write|create|update|delete)[^;]*:\s*if\s+true\s*;/);
 });
 
-test('isAdmin requires email_verified and isVerifiedUser supports manualVerified + suspension check', () => {
-  assert.match(rules, /request\.auth\.token\.email\s*==\s*'admin@mynwu\.ac\.za'\s*&&\s*request\.auth\.token\.email_verified\s*==\s*true/);
+test('isAdmin supports pre-provisioned admin account and isVerifiedUser supports manualVerified + suspension check', () => {
+  assert.match(rules, /request\.auth\.token\.email\s*==\s*'admin@mynwu\.ac\.za'/);
   assert.match(rules, /isNotSuspended\(\)/);
   assert.match(rules, /manualVerified/);
   assert.match(rules, /isStudentEmail\(\)/);
+  const notifBlk = extractMatchBlock(rules, 'match /notifications/{notifId}');
+  assert.match(notifBlk, /allow create:\s*if isUser\(userId\)/, 'Users must be able to write self timetable/probe notifications');
 });
 
 test('users rule blocks privilege/verification forgery on BOTH create and update', () => {

@@ -122,7 +122,7 @@ public class UninoFirebaseMessagingService extends FirebaseMessagingService {
         channel.enableVibration(true);
         channel.enableLights(true);
         channel.setLightColor(0xFF6D28D9);
-        channel.setLockscreenVisibility(android.app.Notification.VISIBILITY_PRIVATE);
+        channel.setLockscreenVisibility(android.app.Notification.VISIBILITY_PUBLIC);
         manager.createNotificationChannel(channel);
     }
 
@@ -223,7 +223,7 @@ public class UninoFirebaseMessagingService extends FirebaseMessagingService {
             .setVibrate(new long[]{0, 250, 250, 250})
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)
-            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setCategory((isDm || isGroup) ? NotificationCompat.CATEGORY_MESSAGE : NotificationCompat.CATEGORY_SOCIAL);
 
         boolean useConversationStyle = !isAnonymous && !isSystem && (isDm || isGroup || avatarBytes != null);
@@ -430,24 +430,48 @@ public class UninoFirebaseMessagingService extends FirebaseMessagingService {
         String host = url.getHost() == null ? "" : url.getHost().toLowerCase(java.util.Locale.US);
         return host.endsWith(".blob.core.windows.net")
             || host.equals("69dd474c000ed9db9d03.fra.appwrite.run")
+            || host.equals("fra.cloud.appwrite.io")
+            || host.equals("cloud.appwrite.io")
             || host.equals("unibo.social")
             || host.equals("www.unibo.social")
-            || host.equals("app-media.badumetsihlongwane.workers.dev");
+            || host.equals("app-media.badumetsihlongwane.workers.dev")
+            || host.equals("firebasestorage.googleapis.com")
+            || host.equals("storage.googleapis.com")
+            || host.equals("lh3.googleusercontent.com")
+            || host.equals("images.unsplash.com");
     }
 
     private byte[] fetchBytes(String urlStr, int maxBytes, int timeoutMs) {
         HttpURLConnection conn = null;
         InputStream in = null;
         try {
-            URL url = new URL(urlStr);
-            if (!isTrustedNotificationMediaUrl(url)) return null;
-            conn = (HttpURLConnection) url.openConnection();
-            conn.setConnectTimeout(timeoutMs);
-            conn.setReadTimeout(timeoutMs);
-            conn.setInstanceFollowRedirects(false);
-            conn.setDoInput(true);
-            conn.setRequestProperty("User-Agent", "Unibo-Android/1.0");
-            if (conn.getResponseCode() != HttpURLConnection.HTTP_OK) return null;
+            String currentUrl = urlStr;
+            for (int hop = 0; hop < 4; hop++) {
+                URL url = new URL(currentUrl);
+                if (!isTrustedNotificationMediaUrl(url)) return null;
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setConnectTimeout(timeoutMs);
+                conn.setReadTimeout(timeoutMs);
+                conn.setInstanceFollowRedirects(false);
+                conn.setDoInput(true);
+                conn.setRequestProperty("User-Agent", "Unibo-Android/1.0");
+                int code = conn.getResponseCode();
+                if (code == HttpURLConnection.HTTP_MOVED_PERM
+                    || code == HttpURLConnection.HTTP_MOVED_TEMP
+                    || code == HttpURLConnection.HTTP_SEE_OTHER
+                    || code == 307
+                    || code == 308) {
+                    String location = conn.getHeaderField("Location");
+                    conn.disconnect();
+                    conn = null;
+                    if (TextUtils.isEmpty(location)) return null;
+                    currentUrl = new URL(url, location).toString();
+                    continue;
+                }
+                if (code != HttpURLConnection.HTTP_OK) return null;
+                break;
+            }
+            if (conn == null) return null;
 
             in = conn.getInputStream();
             ByteArrayOutputStream buffer = new ByteArrayOutputStream();

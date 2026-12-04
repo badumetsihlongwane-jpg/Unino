@@ -1,7 +1,6 @@
 package com.unino.app;
 
 import android.graphics.Color;
-import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
 import android.view.View;
@@ -193,12 +192,6 @@ public class MainActivity extends BridgeActivity {
 
 	private void applySystemInsetCssVars(WindowInsetsCompat insets) {
 		if (insets == null) return;
-		// On Android < 15 (API < 35), setDecorFitsSystemWindows(true) already insets the WebView frame.
-		// Injecting full bar heights on API < 35 causes double padding; only apply insets on API 35+ edge-to-edge.
-		if (Build.VERSION.SDK_INT < 35) {
-			injectNativeInsetCssVars(0, 0);
-			return;
-		}
 		float density = getResources().getDisplayMetrics().density;
 		if (density <= 0) density = 1.0f;
 		int statusInset = Math.round(insets.getInsets(WindowInsetsCompat.Type.statusBars()).top / density);

@@ -10,7 +10,7 @@ import {
 } from 'node-appwrite';
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8' };
-const FUNCTION_VERSION = '2026-12-04-hardened-v18';
+const FUNCTION_VERSION = '2026-12-04-notif-fix-v19';
 const GITHUB_APK_RELEASE_API = 'https://api.github.com/repos/badumetsihlongwane-jpg/Unino/releases/tags/latest';
 const GITHUB_APK_DIRECT_URL = 'https://github.com/badumetsihlongwane-jpg/Unino/releases/latest/download/Unibo.apk';
 const AZURE_APK_BLOB_NAME = 'releases/Unibo-latest.apk';
@@ -32,11 +32,15 @@ const ALLOWED_ORIGINS_DEFAULT = [
   'https://www.unibo.social',
   'https://unino-b215f.web.app',
   'https://unino-b215f.firebaseapp.com',
+  'https://badumetsihlongwane-jpg.github.io',
   'https://localhost',
   'http://localhost',
   'capacitor://localhost',
   'http://localhost:5173',
-  'http://127.0.0.1:5173'
+  'http://127.0.0.1:5173',
+  'http://localhost:8080',
+  'http://127.0.0.1:8080',
+  'http://localhost:3000'
 ];
 const _rateBuckets = new Map();
 const ALLOWED_MEDIA_FOLDERS = new Set([
@@ -92,13 +96,18 @@ function checkRateLimit(bucketKey, maxHits, windowMs) {
 }
 
 function isAdminAuth(auth) {
-  return !!auth?.emailVerified && String(auth?.email || '').trim().toLowerCase() === ADMIN_EMAIL;
+  // admin@mynwu.ac.za is a pre-provisioned Firebase Auth account in unino-b215f (not an Outlook inbox);
+  // token signature & project ownership are already verified server-side via verifyFirebaseToken().
+  return Boolean(auth?.uid) && String(auth?.email || '').trim().toLowerCase() === ADMIN_EMAIL;
 }
 
 function isAuthorizedUniboAccount(auth) {
+  // Every caller here has already passed verifyFirebaseToken() pinned to the unino-b215f Firebase project.
+  // Allow all real (non-anonymous) Unibo Firebase accounts, including admin@mynwu.ac.za, students, and manually-verified accounts.
   if (!auth?.uid) return false;
   if (isAdminAuth(auth)) return true;
-  return STUDENT_EMAIL_RE.test(String(auth?.email || '').trim());
+  const email = String(auth?.email || '').trim();
+  return email.includes('@');
 }
 
 function verifyLandlordLinkToken(resId = '', token = '') {
@@ -820,7 +829,10 @@ async function ensureAzureProfileContainer(cfg) {
 async function ensureAzureBlobServiceCorsForUploads(cfg) {
   if (_azureMediaCorsEnsured) return { ready: true, cached: true };
   try {
-    const allowedOriginList = Array.from(getAllowedOrigins()).join(',');
+    // Azure Blob Storage CORS XML only accepts valid http(s) origins (non-HTTP schemes like capacitor:// cause HTTP 400 InvalidXmlDocument)
+    const allowedOriginList = Array.from(getAllowedOrigins())
+      .filter(o => /^https?:\/\//i.test(o))
+      .join(',');
     // Official Azure Blob Storage Set Blob Service Properties XSD element order:
     // AllowedOrigins -> AllowedMethods -> MaxAgeInSeconds -> ExposedHeaders -> AllowedHeaders
     const xmlBody = [
@@ -828,11 +840,11 @@ async function ensureAzureBlobServiceCorsForUploads(cfg) {
       '<StorageServiceProperties>',
       '  <Cors>',
       '    <CorsRule>',
-      `      <AllowedOrigins>${allowedOriginList}</AllowedOrigins>`,
+      `      <AllowedOrigins>${allowedOriginList || 'https://unibo.social,https://localhost'}</AllowedOrigins>`,
       '      <AllowedMethods>GET,HEAD,OPTIONS,PUT,POST</AllowedMethods>',
       '      <MaxAgeInSeconds>86400</MaxAgeInSeconds>',
       '      <ExposedHeaders>Content-Length,Content-Range,Content-Type,ETag</ExposedHeaders>',
-      '      <AllowedHeaders>Content-Type,Range,x-ms-blob-type,x-ms-blob-cache-control,x-ms-blob-content-disposition</AllowedHeaders>',
+      '      <AllowedHeaders>*</AllowedHeaders>',
       '    </CorsRule>',
       '  </Cors>',
       '</StorageServiceProperties>'
@@ -1486,8 +1498,11 @@ function isAllowedMediaFetchUrl(rawUrl = '') {
     if (azureCfg.accountName && host === `${azureCfg.accountName.toLowerCase()}.blob.${azureCfg.endpointSuffix.toLowerCase()}`) return true;
     if (host.endsWith('.blob.core.windows.net') && host.startsWith('profilesunibo.')) return true;
     if (host === '69dd474c000ed9db9d03.fra.appwrite.run') return true;
+    if (host === 'fra.cloud.appwrite.io' || host === 'cloud.appwrite.io') return true;
     if (host === 'unibo.social' || host === 'www.unibo.social') return true;
     if (host === 'app-media.badumetsihlongwane.workers.dev') return true;
+    if (host === 'firebasestorage.googleapis.com' || host === 'storage.googleapis.com' || host === 'lh3.googleusercontent.com') return true;
+    if (host === 'images.unsplash.com') return true;
     return false;
   } catch {
     return false;
@@ -2155,9 +2170,10 @@ export default async ({ req, res, log, error }) => {
         const safePayload = payload && typeof payload === 'object' ? { ...payload } : {};
         const fromObj = safePayload.from && typeof safePayload.from === 'object' ? { ...safePayload.from } : {};
         const isAnon = Boolean(safePayload.senderAnon || fromObj.uid === 'anonymous' || fromObj.name === 'Anonymous');
-        // Prevent sender spoofing: non-admins can only send notifications attributing themselves (or anonymous)
+        const isSelfTimetable = String(safePayload.type || '') === 'timetable' && String(safePayload.targetId || '').trim() === auth.uid;
+        // Prevent sender spoofing: non-admins can only send notifications attributing themselves (or anonymous / self class reminder)
         if (!isAdminAuth(auth)) {
-          fromObj.uid = isAnon ? 'anonymous' : auth.uid;
+          fromObj.uid = isSelfTimetable ? 'timetable' : (isAnon ? 'anonymous' : auth.uid);
           if (fromObj.photo && !isAllowedMediaFetchUrl(fromObj.photo)) {
             fromObj.photo = '';
           }

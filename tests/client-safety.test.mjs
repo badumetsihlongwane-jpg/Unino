@@ -68,8 +68,9 @@ test('formatContent() neutralizes Markdown link double-quote attribute injection
   for (const tag of tags) {
     assert.doesNotMatch(tag, /\bon\w+\s*=/i, `Tag must never contain injected event handler: ${tag}`);
   }
-  const good = sandbox.formatContent('Visit [NWU](https://www.nwu.ac.za) #CMPG121');
-  assert.match(good, /<a href="https:\/\/www\.nwu\.ac\.za"[^>]*>NWU<\/a>/);
+  const good = sandbox.formatContent('Visit [NWU](https://www.nwu.ac.za/page?a=1&b=2) and https://youtu.be/abc?v=1&t=30 #CMPG121');
+  assert.match(good, /<a href="https:\/\/www\.nwu\.ac\.za\/page\?a=1&amp;b=2"[^>]*>NWU<\/a>/);
+  assert.match(good, /<a href="https:\/\/youtu\.be\/abc\?v=1&amp;t=30"[^>]*>/);
   assert.match(good, /openModuleFeed\('CMPG121'\)/);
 });
 
@@ -88,21 +89,24 @@ test('Stage 4 regressions: signup omits forbidden fields, chats stream latest 10
   assert.doesNotMatch(landlordSrc, /const R2_BASE\s*=/, 'landlord.html must not use broken unauthenticated R2_BASE PUT');
 });
 
-test('index.html, sw.js, and firebase-config.js satisfy Stage 5 APK, offline, perf, and accessibility checks', () => {
+test('index.html, sw.js, and firebase-config.js satisfy Stage 5 APK, offline, perf, notification, and accessibility checks', () => {
   const swSrc = readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
   const fbCfgSrc = readFileSync(new URL('../js/firebase-config.js', import.meta.url), 'utf8');
 
-  assert.match(indexSrc, /js\/app\.js\?v=103/);
+  assert.match(indexSrc, /js\/app\.js\?v=104/);
   assert.doesNotMatch(indexSrc, /lookerdywane\.workers\.dev/, 'APK links must not point to stale lookerdywane worker');
   assert.match(indexSrc, /https:\/\/69dd474c000ed9db9d03\.fra\.appwrite\.run\/download\/apk/, 'APK links must point to 1-click Azure redirect bridge');
   assert.doesNotMatch(indexSrc, /user-scalable=no/, 'Pinch-to-zoom must not be disabled (WCAG 1.4.4)');
-  assert.doesNotMatch(indexSrc, /leaflet@1\.9\.4/, 'Dead Leaflet library must be removed from index.html');
+  assert.match(indexSrc, /leaflet@1\.9\.4/, 'Leaflet must remain loaded for initLeafletMap in js/app.js');
   assert.doesNotMatch(indexSrc, /appwrite@14\.0\.1/, 'Unused Appwrite browser SDK must be removed from index.html');
   assert.match(indexSrc, /4th Year/, 'Signup must include 4th Year');
   assert.match(indexSrc, /Incoming 2027/, 'Signup must include Incoming 2027');
   assert.match(fbCfgSrc, /enablePersistence/, 'Firestore offline persistence must be enabled');
   assert.match(swSrc, /UNIBO_NOTIFICATION_OPEN/, 'sw.js notificationclick must forward deep-link payload');
   assert.doesNotMatch(appSrc, /mapRef\.on\('render',\s*syncRadarOverlayToUser\)/, '60fps MapLibre render reflow listener must be removed');
+  const hintFn = extractFunction(appSrc, 'queueNativeFcmTokenHint');
+  assert.doesNotMatch(hintFn, /_nativePushReady\s*=\s*true/, 'Must not set _nativePushReady=true before Appwrite /push-sync succeeds');
+  assert.doesNotMatch(appSrc, /ch\.newIndex\s*>\s*lastDomIdx/, 'Reversed desc chat snapshots must compare reversed message index, not raw ch.newIndex');
 });
 
 test('Stage 6 CI workflows & Android native hardening checks', () => {
@@ -121,7 +125,10 @@ test('Stage 6 CI workflows & Android native hardening checks', () => {
   assert.doesNotMatch(fnWf, /skipping Firebase Functions deploy/i, 'Functions workflow must fail loudly when FIREBASE_TOKEN is missing');
   assert.doesNotMatch(syncWf, /skipping automated Appwrite env sync/i, 'Appwrite var sync workflow must fail loudly when secrets are missing');
   assert.doesNotMatch(gradle, /io\.appwrite:sdk-for-android/, 'Dead Android Appwrite SDK must be removed');
-  assert.match(gradle, /minifyEnabled true/, 'Release APK must enable R8/ProGuard shrinking');
+  assert.match(gradle, /enableV2Signing true/, 'Release signing must enable APK Signature Scheme v2 for Android 11+');
+  const fcmSvc = readFileSync(new URL('../android/app/src/main/java/com/unino/app/UninoFirebaseMessagingService.java', import.meta.url), 'utf8');
+  assert.match(fcmSvc, /VISIBILITY_PUBLIC/, 'Notifications must remain visible on lockscreen');
+  assert.match(fcmSvc, /HTTP_MOVED_TEMP/, 'Notification media fetch must follow trusted HTTPS redirects');
   assert.match(manifest, /android:allowBackup="false"/, 'Android allowBackup must be disabled');
   assert.match(manifest, /network_security_config/, 'AndroidManifest must reference network_security_config');
   assert.match(strings, /<string name="app_name">Unibo<\/string>/, 'Android app_name must be Unibo');

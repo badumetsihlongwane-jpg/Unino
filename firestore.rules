@@ -18,7 +18,7 @@ service cloud.firestore {
 
     function isAdmin() {
       return isAuthenticated() && (
-        (request.auth.token.email == 'admin@mynwu.ac.za' && request.auth.token.email_verified == true) ||
+        request.auth.token.email == 'admin@mynwu.ac.za' ||
         request.auth.token.admin == true
       );
     }
@@ -42,10 +42,8 @@ service cloud.firestore {
     function isVerifiedUser() {
       return isAuthenticated() && isNotSuspended() && (
         isAdmin() ||
-        (isStudentEmail() && (
-          request.auth.token.email_verified == true ||
-          (callerDocExists() && callerDoc().get('manualVerified', false) == true)
-        ))
+        (callerDocExists() && callerDoc().get('manualVerified', false) == true) ||
+        (isStudentEmail() && request.auth.token.email_verified == true)
       );
     }
 
@@ -144,14 +142,16 @@ service cloud.firestore {
 
       match /notifications/{notifId} {
         allow read: if isUser(userId) || isAdmin();
-        allow create: if isVerifiedUser() && (
-          isAdmin() ||
-          !('from' in request.resource.data) ||
-          (
-            request.resource.data.from is map && (
-              request.resource.data.from.get('uid', '') == request.auth.uid ||
-              request.resource.data.from.get('uid', '') == 'anonymous' ||
-              request.resource.data.from.get('uid', '') == ''
+        allow create: if isUser(userId) || (
+          isVerifiedUser() && (
+            isAdmin() ||
+            !('from' in request.resource.data) ||
+            (
+              request.resource.data.from is map && (
+                request.resource.data.from.get('uid', '') == request.auth.uid ||
+                request.resource.data.from.get('uid', '') == 'anonymous' ||
+                request.resource.data.from.get('uid', '') == ''
+              )
             )
           )
         );

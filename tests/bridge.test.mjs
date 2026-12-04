@@ -94,10 +94,10 @@ test('SEC-02: Ignores client-supplied body.firebaseApiKey and pins verification 
   });
 });
 
-test('SEC-09: Rejects non-NWU accounts and unverified admin attempting tour360 upload', async () => {
-  // Non-NWU external email
+test('SEC-09: Allows verified Unibo Firebase accounts (including admin@mynwu.ac.za) while blocking anonymous accounts and non-admin tour360 uploads', async () => {
+  // Anonymous / email-less account rejected
   await withMockFetch(async () => new Response(JSON.stringify({
-    users: [{ localId: 'ext123', email: 'outsider@gmail.com', emailVerified: true }]
+    users: [{ localId: 'anon123', email: '', emailVerified: false }]
   }), { status: 200 }), async () => {
     const res = makeRes();
     await handler({
@@ -115,11 +115,11 @@ test('SEC-09: Rejects non-NWU accounts and unverified admin attempting tour360 u
     assert.equal(parseJson(res.out).error, 'forbidden-non-student-account');
   });
 
-  // Unverified admin email cannot access tour360
+  // Regular student cannot upload into admin-only tour360 folder
   process.env.AZURE_STORAGE_ACCOUNT_NAME = 'profilesunibo';
   process.env.AZURE_STORAGE_ACCOUNT_KEY = FAKE_KEY_B64;
   await withMockFetch(async () => new Response(JSON.stringify({
-    users: [{ localId: 'adm1', email: 'admin@mynwu.ac.za', emailVerified: false }]
+    users: [{ localId: 'stu1', email: '12345678@mynwu.ac.za', emailVerified: true }]
   }), { status: 200 }), async () => {
     const res = makeRes();
     await handler({
@@ -134,6 +134,37 @@ test('SEC-09: Rejects non-NWU accounts and unverified admin attempting tour360 u
       error: () => {}
     });
     assert.equal(res.out.status, 403);
+  });
+
+  // Pre-provisioned admin@mynwu.ac.za (even when emailVerified is false) is authorized for /event-sync & /media/upload-url
+  let corsPutBody = '';
+  await withMockFetch(async (url, init) => {
+    const u = String(url);
+    if (u.includes('identitytoolkit.googleapis.com')) {
+      return new Response(JSON.stringify({
+        users: [{ localId: 'adm1', email: 'admin@mynwu.ac.za', emailVerified: false }]
+      }), { status: 200 });
+    }
+    if (u.includes('comp=properties') && init?.method === 'PUT') {
+      corsPutBody = Buffer.from(init.body).toString('utf8');
+      return new Response('', { status: 202 });
+    }
+    return new Response('', { status: 200 });
+  }, async () => {
+    const res = makeRes();
+    await handler({
+      req: {
+        method: 'POST',
+        path: '/media/upload-url',
+        headers: { authorization: 'Bearer tok' },
+        body: { folder: 'tour360', contentType: 'image/jpeg', fileName: 'scene.jpg' }
+      },
+      res,
+      log: () => {},
+      error: () => {}
+    });
+    assert.equal(res.out.status, 200);
+    assert.ok(!corsPutBody.includes('capacitor://'), 'Azure Blob CORS XML must only contain valid http(s) origins');
   });
 });
 

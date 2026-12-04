@@ -35,8 +35,10 @@ android {
     }
     buildTypes {
         release {
-            minifyEnabled true
-            shrinkResources true
+            // Keep R8 minification & resource shrinking disabled for Capacitor WebView hybrid builds
+            // so dynamically referenced resources (e.g. ic_notification_small) and Capacitor plugins never break.
+            minifyEnabled false
+            shrinkResources false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             if (hasReleaseKeystore) {
                 signingConfig signingConfigs.release

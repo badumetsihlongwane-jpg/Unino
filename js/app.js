@@ -752,7 +752,7 @@ async function syncPushTokenWithAppwrite(action, userId, token) {
   const syncUrls = (APPWRITE_PUSH_SYNC_URLS && APPWRITE_PUSH_SYNC_URLS.length)
     ? APPWRITE_PUSH_SYNC_URLS
     : ['https://69dd474c000ed9db9d03.fra.appwrite.run/push-sync'];
-  if (!syncUrls.length || !userId || !token || !auth.currentUser) return;
+  if (!syncUrls.length || !userId || !token || !auth.currentUser) return false;
   try {
     let lastErr = null;
     for (const url of syncUrls) {
@@ -766,9 +766,10 @@ async function syncPushTokenWithAppwrite(action, userId, token) {
         });
         const body = await resp.clone().json().catch(() => null);
         if (resp.ok && body?.result?.messagingTarget?.ok !== false) {
+          if (action === 'upsert' && isNativeApp()) _nativePushReady = true;
           refreshBackendDebugStatus(`pushSync: ${action} target=${body?.result?.messagingTarget?.mode || 'ok'}`);
           console.log(`[PushSync] Success: ${action} target=${body?.result?.messagingTarget?.mode || 'ok'} user=${userId}`);
-          return;
+          return true;
         }
         const detail = body?.result?.messagingTarget?.detail || (await resp.text().catch(() => ''));
         lastErr = new Error(`push sync status ${resp.status}: ${detail ? detail.slice(0, 160) : 'target-failed'}`);
@@ -778,9 +779,11 @@ async function syncPushTokenWithAppwrite(action, userId, token) {
     }
     if (lastErr) throw lastErr;
   } catch (e) {
+    if (action === 'upsert') _nativePushReady = false;
     refreshBackendDebugStatus(`pushSync error: ${e?.message || e}`);
     console.warn('Appwrite push sync error:', e?.message || e);
   }
+  return false;
 }
 
 function refreshBackendDebugStatus(extra = '') {
@@ -1558,11 +1561,11 @@ function tokenDocId(token = '') {
 }
 
 function queueNativeFcmTokenHint(token = '') {
+  if (!isNativeApp()) return;
   const hinted = String(token || '').trim();
   if (!hinted || hinted.length < 20) return;
   _nativePendingFcmToken = hinted;
   _nativePushToken = hinted;
-  _nativePushReady = true;
   try { localStorage.setItem('unino-cached-fcm-token', hinted); } catch (_) { }
   if (state.user?.uid) {
     savePushTokenForCurrentUser(hinted).catch(err => {
@@ -1572,6 +1575,7 @@ function queueNativeFcmTokenHint(token = '') {
 }
 
 function consumeNativeFcmTokenHint() {
+  if (!isNativeApp()) return;
   const hinted = String(
     _nativePendingFcmToken ||
     window.UninoNativeBridge?.getFcmToken?.() ||
@@ -1821,7 +1825,6 @@ async function initNativePushNotifications() {
     _nativePushListenersBound = true;
 
     pushNotifications.addListener('registration', token => {
-      _nativePushReady = true;
       _nativePushLastRegisterAt = Date.now();
       savePushTokenForCurrentUser(token?.value || '');
     });
@@ -4208,7 +4211,7 @@ function warmAvatarCache(urls = []) {
 function avatar(name, photo, cls = 'avatar-sm') {
   const bg = colorFor(name);
   const remote = normalizeAvatarRemoteUrl(photo);
-  const resolved = safeHttpUrl(resolveDisplayPhotoUrl(photo), { allowMediaData: true });
+  const resolved = safeHttpUrl(resolveDisplayPhotoUrl(photo), { allowMediaData: true, allowRelative: true });
   const init = initials(name);
   if (resolved) {
     if (remote && isCacheableRemoteAvatar(remote) && !_avatarObjectUrlMap.has(remote)) {
@@ -4307,7 +4310,7 @@ function safeHttpUrl(raw = '', { allowMediaData = false, allowRelative = false }
   if (!s) return '';
   if (/^https?:\/\//i.test(s)) return s;
   if (allowMediaData && (/^blob:/i.test(s) || /^data:image\/(?:jpeg|jpg|png|webp|gif|avif);base64,[A-Za-z0-9+/=\s]+$/i.test(s))) return s;
-  if (allowRelative && /^(?:assets\/|data\/|new_logo|unino-icon|favicon)/i.test(s)) return s;
+  if (allowRelative && /^(?:\.?\/)?(?:assets\/|data\/|new_logo|unino-icon|favicon)/i.test(s)) return s;
   return '';
 }
 
@@ -5326,15 +5329,16 @@ function isVideoURL(url) {
 function formatContent(text) {
   if (!text) return '';
   let html = esc(text);
-  // Markdown-style links: [label](url) → clickable link (strictly validated http/https URLs)
-  html = html.replace(/\[([^\]]{1,80})\]\((https?:\/\/[^\s)&"<>]+)\)/g, (_, label, rawUrl) => {
+  // Markdown-style links: [label](url) → clickable link (strictly validated http/https URLs; preserve &amp; query params)
+  html = html.replace(/\[([^\]]{1,80})\]\((https?:\/\/(?:(?!&(?:quot|#39|lt|gt);)[^\s)"<>])+)\)/g, (_, label, rawUrl) => {
     const cleanUrl = safeHttpUrl(rawUrl.replace(/&amp;/g, '&'));
     if (!cleanUrl) return label;
     return `<a href="${esc(cleanUrl)}" target="_blank" rel="noopener noreferrer" class="post-link">${label}</a>`;
   });
-  // Auto-linkify bare URLs (skip already-linked ones)
-  html = html.replace(/(^|[^"=])(https?:\/\/[^\s<"&]+)/g, (match, pre, url) => {
-    const clean = safeHttpUrl(url.replace(/[.,;:!?)]+$/, ''));
+  // Auto-linkify bare URLs (skip already-linked ones; preserve &amp; query params)
+  html = html.replace(/(^|[^"=])(https?:\/\/(?:(?!&(?:quot|#39|lt|gt);)[^\s<"])+)/g, (match, pre, url) => {
+    const decoded = url.replace(/&amp;/g, '&');
+    const clean = safeHttpUrl(decoded.replace(/[.,;:!?)]+$/, ''));
     if (!clean) return match;
     const display = clean.length > 40 ? clean.slice(0, 37) + '...' : clean;
     return `${pre}<a href="${esc(clean)}" target="_blank" rel="noopener noreferrer" class="post-link">${esc(display)}</a>`;
@@ -20287,10 +20291,11 @@ async function openGroupChat(groupId, collection = 'groups') {
                 }
               }
             } else if (ch.type === 'added') {
-              if (lastDomIdx !== -1 && ch.newIndex > lastDomIdx) {
+              const reversedIdx = messages.findIndex(x => x.id === m.id);
+              if (lastDomIdx !== -1 && reversedIdx > lastDomIdx) {
                 msgs.querySelector('.chat-empty-hint')?.remove();
                 msgs.insertAdjacentHTML('beforeend', renderSingleGroupMessageHtml(m, { uid, groupId, collection, isLast: true }));
-                lastDomIdx = ch.newIndex;
+                lastDomIdx = reversedIdx;
                 appendedAny = true;
               } else {
                 needsFullRebuild = true;
@@ -24470,12 +24475,13 @@ async function openChat(convoId) {
                 }
               } else if (ch.type === 'added') {
                 // Only append incrementally if new message belongs strictly after the last rendered DOM message
-                if (lastDomIdx !== -1 && ch.newIndex > lastDomIdx) {
+                const reversedIdx = messages.findIndex(x => x.id === m.id);
+                if (lastDomIdx !== -1 && reversedIdx > lastDomIdx) {
                   msgs.querySelector('.chat-empty-hint')?.remove();
                   msgs.insertAdjacentHTML('beforeend', renderSingleDmMessageHtml(m, {
                     uid, convoId, name, photo, isLast: true, dateState
                   }));
-                  lastDomIdx = ch.newIndex;
+                  lastDomIdx = reversedIdx;
                   appendedAny = true;
                 } else {
                   needsFullRebuild = true;
