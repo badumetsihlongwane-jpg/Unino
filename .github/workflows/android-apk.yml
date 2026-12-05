@@ -95,6 +95,16 @@ jobs:
           distribution: temurin
           java-version: '21'
 
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
         with:
@@ -157,11 +167,21 @@ jobs:
       - name: Build Android APK
         working-directory: android
         run: |
+          TASK="assembleDebug"
           if [ "$BUILD_TYPE" = "release" ]; then
-            ./gradlew assembleRelease
-          else
-            ./gradlew assembleDebug
+            TASK="assembleRelease"
           fi
+          for attempt in 1 2 3; do
+            echo "Running ./gradlew ${TASK} (attempt ${attempt}/3)..."
+            if ./gradlew "${TASK}" --no-daemon --max-workers=2; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "::warning::Gradle ${TASK} failed on attempt ${attempt} (possible Maven rate-limit/network blip); retrying in 20s..."
+              sleep 20
+            fi
+          done
+          exit 1
 
       - name: Copy & Verify APK Signature
         run: |
