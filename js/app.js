@@ -4327,18 +4327,117 @@ function scoreSeed(str = '') {
   return Math.abs(hash % 1000) / 1000;
 }
 
-// ─── Feed randomisation & seen-post tracking ─────
+// ─── Feed session, server impression batching & local fallback cache ─────
 let _sessionPostSeeds = {};
 let _feedRefreshEpoch = Date.now();
+let _feedSessionId = `fs_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+let _feedLastFirestoreDoc = null;
+let _feedHasMoreFirestore = false;
+let _feedLoadingMore = false;
+let _feedDebugDiagnosticsEnabled = false;
+let _lastFeedRankDiagnostics = new Map();
+let _impressionQueue = new Map();
+let _impressionRecordedInSession = new Set();
+let _impressionDwellTimers = new Map();
+let _impressionFlushTimer = null;
+
 function sessionSeed(postId) {
   const key = postId + '_' + _feedRefreshEpoch;
   if (_sessionPostSeeds[key] == null) _sessionPostSeeds[key] = Math.random();
   return _sessionPostSeeds[key];
 }
 function resetFeedSeeds() {
+  flushServerImpressions().catch(() => { });
   _sessionPostSeeds = {};
   _feedRefreshEpoch = Date.now();
+  _feedSessionId = `fs_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  _impressionRecordedInSession.clear();
+  clearAllImpressionDwellTimers();
 }
+
+function clearAllImpressionDwellTimers() {
+  _impressionDwellTimers.forEach(entry => {
+    if (entry?.timer) clearTimeout(entry.timer);
+  });
+  _impressionDwellTimers.clear();
+}
+
+function queueServerImpression(postId, { visibleMs = 900, visibleRatio = 0.6 } = {}) {
+  if (!postId || !state.user?.uid || state.user.isDemo || state.user.isCachedOfflineStub) return;
+  if (window.UNIBO_LAUNCH_SHOWCASE?.isShowcaseId?.(postId)) return;
+  if (_impressionRecordedInSession.has(postId)) return;
+  _impressionRecordedInSession.add(postId);
+  markPostSeen(postId);
+
+  _impressionQueue.set(postId, {
+    postId,
+    eventKey: `${_feedSessionId}:${postId}`,
+    visibleMs: Math.max(850, Math.round(Number(visibleMs) || 900)),
+    visibleRatio: Math.min(1, Math.max(0.5, Number(visibleRatio) || 0.6)),
+    seenAt: new Date().toISOString()
+  });
+
+  if (_impressionQueue.size >= 10) {
+    flushServerImpressions().catch(() => { });
+    return;
+  }
+  if (!_impressionFlushTimer) {
+    _impressionFlushTimer = setTimeout(() => {
+      _impressionFlushTimer = null;
+      flushServerImpressions().catch(() => { });
+    }, 5000);
+  }
+}
+
+async function flushServerImpressions() {
+  if (_impressionFlushTimer) {
+    clearTimeout(_impressionFlushTimer);
+    _impressionFlushTimer = null;
+  }
+  if (!_impressionQueue.size) return;
+  if (!navigator.onLine || !auth?.currentUser || !state.user?.uid || state.user.isDemo || state.user.isCachedOfflineStub) return;
+
+  const impUrl = window.UNINO_APPWRITE_FEED_IMPRESSIONS_URL || 'https://69dd474c000ed9db9d03.fra.appwrite.run/feed/impressions';
+  const batch = Array.from(_impressionQueue.values()).slice(0, 30);
+  batch.forEach(item => _impressionQueue.delete(item.postId));
+
+  try {
+    const resp = await postToAppwriteBridge(impUrl, {
+      sessionId: _feedSessionId,
+      events: batch
+    }, 10000);
+    if (!resp.ok && resp.status >= 500) {
+      // Re-queue transient server errors once for next flush
+      batch.forEach(item => {
+        if (!_impressionQueue.has(item.postId)) _impressionQueue.set(item.postId, item);
+      });
+    }
+  } catch (_) {
+    // Offline/timeout: local unino_seen_posts already recorded; keep UX completely non-blocking
+  }
+}
+
+if (typeof document !== 'undefined' && !window.__UNIBO_IMP_LIFECYCLE_BOUND) {
+  window.__UNIBO_IMP_LIFECYCLE_BOUND = true;
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      clearAllImpressionDwellTimers();
+      flushServerImpressions().catch(() => { });
+    }
+  });
+  window.addEventListener('pagehide', () => {
+    clearAllImpressionDwellTimers();
+    flushServerImpressions().catch(() => { });
+  });
+}
+
+function toggleFeedRankingDiagnostics() {
+  if (!_isAdmin) return toast('Admin only');
+  _feedDebugDiagnosticsEnabled = !_feedDebugDiagnosticsEnabled;
+  toast(_feedDebugDiagnosticsEnabled ? 'Feed ranking diagnostics ON (Admin)' : 'Feed ranking diagnostics OFF');
+  if (state.page === 'feed') triggerFeedInstantRefresh();
+}
+window.toggleFeedRankingDiagnostics = toggleFeedRankingDiagnostics;
 
 function shuffleList(items = []) {
   const arr = [...(items || [])];
@@ -6138,10 +6237,17 @@ function saveCachedFeedSnapshot(posts = []) {
   } catch (_) { }
 }
 
+const OFFLINE_FEED_MAX_AGE_MS = 15 * 60 * 1000;
+
 function readCachedFeedSnapshot() {
   try {
     const parsed = JSON.parse(localStorage.getItem(OFFLINE_FEED_KEY) || 'null');
-    if (parsed && parsed.v === OFFLINE_FEED_SCHEMA_VERSION && Array.isArray(parsed.posts)) return parsed.posts;
+    if (parsed && parsed.v === OFFLINE_FEED_SCHEMA_VERSION && Array.isArray(parsed.posts)) {
+      const age = Date.now() - Number(parsed.savedAt || 0);
+      // When online, ignore stale feed cache older than 15 minutes so fresh server-ranked posts show immediately
+      if (navigator.onLine && age > OFFLINE_FEED_MAX_AGE_MS) return [];
+      return parsed.posts;
+    }
   } catch (_) { }
   return [];
 }
@@ -8887,13 +8993,67 @@ function clearFeedPostFocus(event, postId) {
 
 let _lastFeedTopPostIds = new Set();
 
-async function curateAndRankFeedPosts(posts = [], { forceReorder = false, previousOrder = null, isNearTop = true, previousTopIds = null } = {}) {
+function isFeedPostVisibleToCurrentUser(post = {}, uid = state.user?.uid || '', friendsList = state.profile?.friends || []) {
+  if (!post || !post.id) return false;
+  if (post.deleted === true || post.isDeleted === true || post.hidden === true || post.unavailable === true) return false;
+  if (isPostShadowHiddenForViewer(post, uid)) return false;
+  const expiry = post.locationPing?.expiresAt?.toDate
+    ? post.locationPing.expiresAt.toDate()
+    : (post.locationPing?.expiresAt ? new Date(post.locationPing.expiresAt) : null);
+  if (post.locationPing?.enabled && expiry && expiry.getTime() <= Date.now()) return false;
+  if (post.authorId === uid) return true;
+  const blocked = Array.isArray(state.profile?.blockedUsers) ? state.profile.blockedUsers : [];
+  if (post.authorId && blocked.includes(post.authorId)) return false;
+  if (post.visibility === 'friends') return _isAdmin || friendsList.includes(post.authorId);
+  return true;
+}
+
+function buildCompactFeedCandidatesForServer(posts = [], uid = '') {
+  return (posts || []).map(p => {
+    const authorContext = _userContextCache[p.authorId] || null;
+    const createdMs = p.createdAt
+      ? (p.createdAt.toDate ? p.createdAt.toDate().getTime() : (typeof p.createdAt.seconds === 'number' ? p.createdAt.seconds * 1000 : Date.parse(p.createdAt) || 0))
+      : 0;
+    const likes = Array.isArray(p.likes) ? p.likes : [];
+    const reactions = p.reactions && typeof p.reactions === 'object' ? p.reactions : {};
+    return {
+      id: p.id,
+      authorId: p.authorId || '',
+      authorMajor: authorContext?.major || '',
+      authorCampus: authorContext?.university || p.campus || '',
+      authorShadowMuted: !!authorContext?.shadowMuted,
+      nearbyScore: authorContext ? getNearbySignal(state.profile, authorContext).score : 0,
+      createdAt: createdMs,
+      likesCount: likes.length,
+      reactionsCount: Object.keys(reactions).length || likes.length,
+      commentsCount: Number(p.commentsCount || 0),
+      likedByUser: Boolean(uid && (likes.includes(uid) || reactions[uid])),
+      moduleTags: Array.isArray(p.moduleTags) ? p.moduleTags.slice(0, 6) : [],
+      hashTags: getPostHashTags(p).slice(0, 8),
+      content: String(p.content || '').slice(0, 220),
+      isAnonymous: !!p.isAnonymous,
+      visibility: p.visibility || 'public',
+      mediaType: p.mediaType || '',
+      imageURL: p.imageURL ? '1' : '',
+      imageURLs: Array.isArray(p.imageURLs) ? p.imageURLs.slice(0, 2).map(() => '1') : [],
+      videoURL: p.videoURL ? '1' : '',
+      poll: p.poll?.question ? { question: '1' } : null,
+      repostOf: p.repostOf ? true : false,
+      locationPing: p.locationPing?.enabled ? { enabled: true, label: String(p.locationPing.label || '').slice(0, 60) } : null,
+      shadowHidden: !!p.shadowHidden,
+      deleted: !!p.deleted,
+      hidden: !!p.hidden
+    };
+  });
+}
+
+async function curateAndRankFeedPosts(posts = [], { forceReorder = false, previousOrder = null, isNearTop = true, previousTopIds = null, excludeIds = [], lens = 'all' } = {}) {
   const uid = state.user?.uid || '';
   const myFriends = state.profile?.friends || [];
   const likedTagPrefs = new Set();
   const likedModulePrefs = new Set(normalizeModules(state.profile?.modules || []));
   (state.posts || []).forEach(existingPost => {
-    if ((existingPost.likes || []).includes(uid)) {
+    if ((existingPost.likes || []).includes(uid) || (existingPost.reactions && existingPost.reactions[uid])) {
       normalizeModules(existingPost.moduleTags || []).forEach(tag => likedModulePrefs.add(tag));
       getPostHashTags(existingPost).forEach(tag => likedTagPrefs.add(tag));
     }
@@ -8901,7 +9061,7 @@ async function curateAndRankFeedPosts(posts = [], { forceReorder = false, previo
 
   await ensureUserContextCache(posts.map(post => post.authorId));
   const moderatedVisible = posts.filter(post => {
-    if (isPostShadowHiddenForViewer(post, uid)) return false;
+    if (!isFeedPostVisibleToCurrentUser(post, uid, myFriends)) return false;
     if (post.authorId === uid) return true;
     if (_isAdmin) return true;
     const authorContext = _userContextCache[post.authorId] || {};
@@ -8917,56 +9077,116 @@ async function curateAndRankFeedPosts(posts = [], { forceReorder = false, previo
     }
   }
 
-  // Multi-signal campus recommendation algorithm
+  // Primary path: Server-side modular ranking engine on Appwrite Bridge (uses Appwrite TablesDB 6b1403310038964263a0 exposure data)
+  const rankUrl = window.UNINO_APPWRITE_FEED_RANK_URL || 'https://69dd474c000ed9db9d03.fra.appwrite.run/feed/rank';
+  const canUseServerRanker = Boolean(
+    navigator.onLine &&
+    auth?.currentUser &&
+    uid &&
+    !state.user?.isDemo &&
+    !state.user?.isCachedOfflineStub &&
+    moderatedVisible.length > 0
+  );
+
+  if (canUseServerRanker && (forceReorder || isNearTop || !previousOrder || previousOrder.size === 0 || excludeIds.length > 0)) {
+    try {
+      const compactCandidates = buildCompactFeedCandidatesForServer(moderatedVisible, uid);
+      const localSeen = getSeenPosts();
+      const slimLocalSeen = {};
+      for (const p of moderatedVisible) {
+        if (localSeen[p.id]) slimLocalSeen[p.id] = localSeen[p.id];
+      }
+      const resp = await postToAppwriteBridge(rankUrl, {
+        candidates: compactCandidates,
+        userProfile: {
+          modules: normalizeModules(state.profile?.modules || []),
+          major: state.profile?.major || '',
+          campus: state.profile?.university || 'NWU Mahikeng',
+          friends: myFriends,
+          blockedUsers: state.profile?.blockedUsers || []
+        },
+        lens,
+        sessionId: _feedSessionId,
+        excludeIds,
+        previousTopIds: Array.from(previousTopIds || _lastFeedTopPostIds || []),
+        pageSize: moderatedVisible.length,
+        isRefresh: !!forceReorder,
+        includeDiagnostics: Boolean(_isAdmin && _feedDebugDiagnosticsEnabled),
+        localSeenFallback: slimLocalSeen
+      }, 6000);
+
+      if (resp.ok) {
+        const payload = await resp.json().catch(() => null);
+        const orderedIds = payload?.result?.orderedIds;
+        if (Array.isArray(orderedIds) && orderedIds.length > 0) {
+          if (Array.isArray(payload?.result?.diagnostics)) {
+            _lastFeedRankDiagnostics = new Map(payload.result.diagnostics.map(d => [d.postId, d]));
+          } else if (!_feedDebugDiagnosticsEnabled) {
+            _lastFeedRankDiagnostics = new Map();
+          }
+          const byId = new Map(moderatedVisible.map(p => [p.id, p]));
+          const serverOrdered = orderedIds.map(id => byId.get(id)).filter(Boolean);
+          // Append any eligible post missed due to transient race
+          const inOrdered = new Set(serverOrdered.map(p => p.id));
+          for (const p of moderatedVisible) {
+            if (!inOrdered.has(p.id) && !(excludeIds || []).includes(p.id)) serverOrdered.push(p);
+          }
+          if (_feedFocusedPostId && Date.now() < _feedFocusLockUntil) {
+            const fIdx = serverOrdered.findIndex(p => p.id === _feedFocusedPostId);
+            if (fIdx > 0) {
+              const [focusedPost] = serverOrdered.splice(fIdx, 1);
+              serverOrdered.unshift(focusedPost);
+            }
+          }
+          return serverOrdered;
+        }
+      }
+    } catch (rankErr) {
+      console.warn('Server feed ranking unavailable, falling back to local scorer:', rankErr?.message || rankErr);
+    }
+  }
+
+  // Offline / degraded fallback scorer (mirrors server exposure-first weights so offline UX never breaks)
   const seenMap = getSeenPosts();
   const myRegisteredModules = new Set(normalizeModules(state.profile?.modules || []));
   const myMajor = (state.profile?.major || '').trim().toLowerCase();
   const rotatePenaltyIds = forceReorder ? (previousTopIds || _lastFeedTopPostIds) : null;
+  const excludeSet = new Set(excludeIds || []);
+  const candidateSlice = excludeSet.size ? moderatedVisible.filter(p => !excludeSet.has(p.id)) : moderatedVisible;
+  const unseenCount = candidateSlice.filter(p => !seenMap[p.id]).length;
+  const unseenRatio = candidateSlice.length ? unseenCount / candidateSlice.length : 1;
+  const relaxFactor = unseenRatio >= 0.25 ? 1.0 : (0.45 + 0.55 * (unseenRatio / 0.25));
 
-  const scored = moderatedVisible.map(p => {
+  const scored = candidateSlice.map(p => {
     const likes = (p.likes || []).length;
     const comments = p.commentsCount || 0;
     const isFriend = myFriends.includes(p.authorId);
     const authorContext = _userContextCache[p.authorId] || null;
-    const nearbyBoost = authorContext ? getNearbySignal(state.profile, authorContext).score * 4 : 0;
+    const nearbyBoost = authorContext ? Math.min(8, getNearbySignal(state.profile, authorContext).score * 1.6) : 0;
 
-    // 1. Module relevance
     const postModules = normalizeModules(p.moduleTags || []);
     const enrolledMatches = postModules.filter(m => myRegisteredModules.has(m)).length;
-    const moduleScore = enrolledMatches * (forceReorder ? 18 : 30);
-
-    // 2. Liked modules & tags history
     const sharedLikedModules = postModules.filter(tag => likedModulePrefs.has(tag)).length;
     const sharedTags = getPostHashTags(p).filter(tag => likedTagPrefs.has(tag)).length;
-    const interestBoost = sharedLikedModules * 10 + sharedTags * 5;
+    const majorBoost = (myMajor && authorContext?.major && authorContext.major.trim().toLowerCase() === myMajor) ? 7 : 0;
+    const friendBoost = isFriend ? 12 : 0;
+    const interestBoost = Math.min(38, enrolledMatches * 11 + sharedLikedModules * 9 + sharedTags * 7 + majorBoost + friendBoost + nearbyBoost);
 
-    // 3. Faculty / Degree affinity
-    let majorBoost = 0;
-    if (myMajor && authorContext?.major && authorContext.major.trim().toLowerCase() === myMajor) {
-      majorBoost = forceReorder ? 12 : 20;
-    }
-
-    // 4. Social connection
-    const friendBoost = isFriend ? (forceReorder ? 16 : 25) : 0;
-
-    // 5. Freshness Half-Life Decay
     const createdMs = p.createdAt ? (p.createdAt.toDate ? p.createdAt.toDate() : (typeof p.createdAt.seconds === 'number' ? new Date(p.createdAt.seconds * 1000) : new Date(p.createdAt))).getTime() : 0;
-    const ageHrs = createdMs ? (Date.now() - createdMs) / 3600000 : 999;
-    const isBrandNew = ageHrs >= 0 && ageHrs < (10 / 60); // Posted in last 10 minutes
-    const freshnessScore = (1 / (1 + Math.pow(Math.max(0, ageHrs) / 12, 1.4))) * 35 + (isBrandNew ? 90 : 0);
+    const ageHrs = createdMs ? Math.max(0, (Date.now() - createdMs) / 3600000) : 999;
+    const isBrandNew = ageHrs >= 0 && ageHrs < 0.5;
+    const freshnessScore = (1 / (1 + Math.pow(ageHrs / 18, 1.25))) * 42 + (isBrandNew ? 24 : 0);
 
-    // 6. Engagement Velocity
-    const engagementVelocity = ((likes * 2.5 + comments * 4) / Math.sqrt(Math.max(0, ageHrs) + 1)) * 1.5;
+    const engagementScore = Math.min(24, Math.log1p(likes + comments * 2.2) * 6.2);
+    const randomFactor = sessionSeed(p.id) * (forceReorder ? 15 : 7);
 
-    // 7. Exploration Perturbation per refresh epoch (significantly stronger on manual refresh so fresh posts surface)
-    const randomFactor = sessionSeed(p.id) * (forceReorder ? 78 : 24);
-
-    // 8. Seen-post & refresh-rotation demotion so refreshing genuinely brings different posts to the top
     const seenEntry = seenMap[p.id];
-    const seenPenalty = seenEntry ? Math.min(seenEntry.v * 12, 36) : 0;
-    const refreshRotationPenalty = (!isBrandNew && rotatePenaltyIds && rotatePenaltyIds.has(p.id)) ? 68 : 0;
+    const exposureScore = !seenEntry
+      ? 48
+      : -((seenEntry.v * 14 + Math.log1p(seenEntry.v) * 10 + ((Date.now() - (seenEntry.t || 0)) < 45 * 60000 ? 26 : 0)) * relaxFactor);
+    const refreshRotationPenalty = (!isBrandNew && rotatePenaltyIds && rotatePenaltyIds.has(p.id)) ? 24 : 0;
 
-    const totalScore = moduleScore + majorBoost + friendBoost + nearbyBoost + interestBoost + freshnessScore + engagementVelocity + randomFactor - seenPenalty - refreshRotationPenalty;
+    const totalScore = interestBoost + freshnessScore + engagementScore + randomFactor + exposureScore - refreshRotationPenalty;
     return { ...p, _score: totalScore, _isBrandNew: isBrandNew };
   });
 
@@ -8975,21 +9195,14 @@ async function curateAndRankFeedPosts(posts = [], { forceReorder = false, previo
       const ai = previousOrder.has(a.id) ? previousOrder.get(a.id) : -1;
       const bi = previousOrder.has(b.id) ? previousOrder.get(b.id) : -1;
       if (ai !== -1 && bi !== -1) return ai - bi;
-      if (ai !== -1 && bi === -1) {
-        if (b._score > a._score + 25) return 1;
-        return -1;
-      }
-      if (ai === -1 && bi !== -1) {
-        if (a._score > b._score + 25) return -1;
-        return 1;
-      }
+      if (ai !== -1 && bi === -1) return b._score > a._score + 25 ? 1 : -1;
+      if (ai === -1 && bi !== -1) return a._score > b._score + 25 ? -1 : 1;
       return b._score - a._score || (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0);
     });
   } else {
     scored.sort((a, b) => b._score - a._score || (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
   }
 
-  // On manual refresh, guarantee the very first post changes whenever alternative posts exist (unless #1 is brand-new)
   if (forceReorder && scored.length > 1 && rotatePenaltyIds && rotatePenaltyIds.size && rotatePenaltyIds.has(scored[0].id) && !scored[0]._isBrandNew) {
     const freshIdx = scored.findIndex(p => !rotatePenaltyIds.has(p.id));
     if (freshIdx > 0) {
@@ -8998,7 +9211,6 @@ async function curateAndRankFeedPosts(posts = [], { forceReorder = false, previo
     }
   }
 
-  // Pin focused post at index 0 if active
   if (_feedFocusedPostId && Date.now() < _feedFocusLockUntil) {
     const fIdx = scored.findIndex(p => p.id === _feedFocusedPostId);
     if (fIdx > 0) {
@@ -9009,6 +9221,55 @@ async function curateAndRankFeedPosts(posts = [], { forceReorder = false, previo
 
   return scored;
 }
+
+async function loadMoreFeedPosts(btnEl = null) {
+  if (_feedLoadingMore || !_feedHasMoreFirestore || !_feedLastFirestoreDoc || !navigator.onLine) return;
+  _feedLoadingMore = true;
+  if (btnEl) { btnEl.disabled = true; btnEl.textContent = 'Loading more…'; }
+  try {
+    const snap = await db.collection('posts')
+      .orderBy('createdAt', 'desc')
+      .startAfter(_feedLastFirestoreDoc)
+      .limit(40)
+      .get();
+    _feedLastFirestoreDoc = snap.docs.length ? snap.docs[snap.docs.length - 1] : _feedLastFirestoreDoc;
+    _feedHasMoreFirestore = snap.docs.length >= 40;
+
+    const uid = state.user?.uid || '';
+    const myFriends = state.profile?.friends || [];
+    const existingIds = (state.posts || []).map(p => p.id);
+    const existingSet = new Set(existingIds);
+    const rawMore = snap.docs
+      .map(d => ({ id: d.id, ...d.data() }))
+      .filter(p => !existingSet.has(p.id) && isFeedPostVisibleToCurrentUser(p, uid, myFriends));
+
+    if (!rawMore.length) {
+      _feedHasMoreFirestore = false;
+      const wrap = document.getElementById('feed-load-more-wrap');
+      if (wrap) wrap.remove();
+      toast('You’re all caught up!');
+      return;
+    }
+
+    const rankedMore = await curateAndRankFeedPosts(rawMore, {
+      forceReorder: true,
+      excludeIds: existingIds,
+      lens: _feedLens
+    });
+    const dedupedMore = rankedMore.filter(p => !existingSet.has(p.id));
+    if (dedupedMore.length) {
+      state.posts = [...(state.posts || []), ...dedupedMore];
+      renderFeedResults(state.posts);
+    }
+  } catch (e) {
+    console.warn('loadMoreFeedPosts error:', e);
+    toast('Could not load more posts right now');
+    if (btnEl) { btnEl.disabled = false; btnEl.textContent = 'Load more posts'; }
+  } finally {
+    _feedLoadingMore = false;
+  }
+}
+window.loadMoreFeedPosts = loadMoreFeedPosts;
 
 async function triggerFeedInstantRefresh(btn) {
   try { if (navigator.vibrate) navigator.vibrate(20); } catch (_) { }
@@ -9064,6 +9325,8 @@ async function triggerFeedInstantRefresh(btn) {
 
   try {
     const snap = await db.collection('posts').orderBy('createdAt', 'desc').limit(80).get();
+    _feedLastFirestoreDoc = snap.docs.length ? snap.docs[snap.docs.length - 1] : null;
+    _feedHasMoreFirestore = snap.docs.length >= 80;
     let freshDocs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
     if (isLaunchShowcaseActive() && window.UNIBO_LAUNCH_SHOWCASE) {
       const seen = new Set(freshDocs.map(p => p.id));
@@ -9073,12 +9336,12 @@ async function triggerFeedInstantRefresh(btn) {
     if (!freshDocs.length && isNwuDemoActive()) {
       freshDocs = getDemoFallbackPosts();
     }
-    const activePosts = freshDocs.filter(post => {
-      const expiry = post.locationPing?.expiresAt?.toDate ? post.locationPing.expiresAt.toDate() : (post.locationPing?.expiresAt ? new Date(post.locationPing.expiresAt) : null);
-      return !(post.locationPing?.enabled && expiry && expiry.getTime() <= Date.now());
-    });
-    const ranked = await curateAndRankFeedPosts(activePosts, { forceReorder: true, previousTopIds: _lastFeedTopPostIds });
+    const uid = state.user?.uid || '';
+    const myFriends = state.profile?.friends || [];
+    const activePosts = freshDocs.filter(post => isFeedPostVisibleToCurrentUser(post, uid, myFriends));
+    const ranked = await curateAndRankFeedPosts(activePosts, { forceReorder: true, previousTopIds: _lastFeedTopPostIds, lens: _feedLens });
     state.posts = ranked;
+    saveCachedFeedSnapshot(ranked);
     renderFeedResults(state.posts);
   } catch (err) {
     console.error('Instant refresh fetch error:', err);
@@ -10166,6 +10429,8 @@ function renderFeed() {
     .onSnapshot(async snap => {
       const myFriends = state.profile.friends || [];
       const uid = state.user.uid;
+      _feedLastFirestoreDoc = snap.docs.length ? snap.docs[snap.docs.length - 1] : null;
+      _feedHasMoreFirestore = snap.docs.length >= 80;
       let allPosts = snap.docs.map(d => ({ id: d.id, ...d.data() }));
       if (isLaunchShowcaseActive() && window.UNIBO_LAUNCH_SHOWCASE) {
         const seenIds = new Set(allPosts.map(p => p.id));
@@ -10176,20 +10441,13 @@ function renderFeed() {
         allPosts = getDemoFallbackPosts();
       }
       const expiredPinned = [];
-      const activePosts = allPosts.filter(post => {
+      allPosts.forEach(post => {
         const expiry = post.locationPing?.expiresAt?.toDate ? post.locationPing.expiresAt.toDate() : (post.locationPing?.expiresAt ? new Date(post.locationPing.expiresAt) : null);
-        const isExpiredPinned = !!post.locationPing?.enabled && expiry && expiry.getTime() <= Date.now();
-        if (isExpiredPinned) expiredPinned.push(post.id);
-        return !isExpiredPinned;
+        if (post.locationPing?.enabled && expiry && expiry.getTime() <= Date.now()) expiredPinned.push(post.id);
       });
       expiredPinned.forEach(pid => db.collection('posts').doc(pid).delete().catch(() => { }));
-      // Filter: show public posts, own posts, and friends-only posts from friends
-      const visible = activePosts.filter(post => {
-        if (isPostShadowHiddenForViewer(post, uid)) return false;
-        if (post.authorId === uid) return true;
-        if (post.visibility === 'friends') return myFriends.includes(post.authorId);
-        return true; // public or no visibility set
-      });
+      // Filter: enforce privacy, friends-only, shadowHidden, deleted/hidden, and blocked users consistently
+      const visible = allPosts.filter(post => isFeedPostVisibleToCurrentUser(post, uid, myFriends));
 
       const previousPosts = state.posts || [];
       const previousOrder = new Map(previousPosts.map((post, index) => [post.id, index]));
@@ -10237,8 +10495,9 @@ function renderFeed() {
       const isFreshUserAction = _feedIsRefreshing || _feedAllowImmediateApply;
       const feedAgeMs = _feedRenderedAt ? (Date.now() - _feedRenderedAt) : 0;
       const userAlreadyReading = hasPaintedCards && ((contentEl?.scrollTop || 0) > 40 || feedAgeMs > 900);
+      const cachedUpgradeAtTop = wasCachedFeed && isNearTop && prevIds !== nextIds;
 
-      if (hasPaintedCards && !isFreshUserAction && !removedAnyVisible && brandNewPosts.length === 0) {
+      if (hasPaintedCards && !isFreshUserAction && !cachedUpgradeAtTop && !removedAnyVisible && brandNewPosts.length === 0) {
         patchVisibleFeedPostCardsInPlace(scored, uid);
         window._lastLikedPost = null;
         c.style.opacity = '';
@@ -11546,7 +11805,20 @@ function renderPosts(posts) {
     postCards.splice(Math.min(1, postCards.length), 0, discoverBlock);
   }
 
-  el.innerHTML = postCards.join('');
+  const loadMoreHtml = (!_feedSearchQuery && _feedHasMoreFirestore && navigator.onLine && postCards.length > 0)
+    ? `<div id="feed-load-more-wrap" style="padding:14px 0 24px;text-align:center"><button type="button" class="btn-outline btn-sm" onclick="loadMoreFeedPosts(this)">Load more posts</button></div>`
+    : '';
+  el.innerHTML = postCards.join('') + loadMoreHtml;
+  if (_isAdmin && _feedDebugDiagnosticsEnabled && _lastFeedRankDiagnostics.size > 0) {
+    el.querySelectorAll('.post-card[data-post-id]').forEach(card => {
+      const d = _lastFeedRankDiagnostics.get(card.dataset.postId);
+      if (!d) return;
+      const bar = document.createElement('div');
+      bar.style.cssText = 'font-size:11px;font-family:monospace;padding:5px 8px;margin-bottom:8px;border-radius:8px;background:rgba(82,67,214,0.10);color:var(--brand-tint);line-height:1.4';
+      bar.textContent = `#${d.rank} score=${d.totalScore} | fresh=${d.freshness} exp=${d.exposurePenalty} int=${d.interest} eng=${d.engagement} div=${d.diversityAdjustment} | imp=${d.impressionCount} liked=${d.likedByUser ? 'Y' : 'N'}`;
+      card.prepend(bar);
+    });
+  }
   primeMediaCache((posts || []).flatMap(post => [post.imageURL, post.videoURL]).filter(Boolean), 8).catch(() => { });
   el.classList.remove('feed-ready');
   requestAnimationFrame(() => el.classList.add('feed-ready'));
@@ -11589,18 +11861,39 @@ function renderPosts(posts) {
     setupFeedVideoAutoplay();
     bindPostReactionLongPress(el);
 
-    // Track which posts the user actually sees (scrolls into view)
+    // Track genuine on-screen post impressions (>=50% visible for >=850ms continuously),
+    // deduplicated per session and batched to Appwrite TablesDB (6b1403310038964263a0).
     if (_feedSeenObserver) _feedSeenObserver.disconnect();
+    clearAllImpressionDwellTimers();
     _feedSeenObserver = new IntersectionObserver(entries => {
-      entries.forEach(e => {
-        if (e.isIntersecting) {
-          const pid = e.target.dataset.postId;
-          if (pid) markPostSeen(pid);
-          _feedSeenObserver.unobserve(e.target);
+      entries.forEach(entry => {
+        const pid = entry.target?.dataset?.postId;
+        if (!pid || _impressionRecordedInSession.has(pid)) return;
+        if (entry.isIntersecting && entry.intersectionRatio >= 0.5) {
+          if (!_impressionDwellTimers.has(pid)) {
+            const startedAt = Date.now();
+            const ratio = entry.intersectionRatio;
+            const timer = setTimeout(() => {
+              _impressionDwellTimers.delete(pid);
+              if (document.visibilityState === 'hidden') return;
+              queueServerImpression(pid, { visibleMs: Date.now() - startedAt, visibleRatio: ratio });
+              try { _feedSeenObserver?.unobserve(entry.target); } catch (_) { }
+            }, 850);
+            _impressionDwellTimers.set(pid, { startedAt, timer, ratio });
+          }
+        } else {
+          const pending = _impressionDwellTimers.get(pid);
+          if (pending) {
+            clearTimeout(pending.timer);
+            _impressionDwellTimers.delete(pid);
+          }
         }
       });
-    }, { threshold: 0.5 });
-    el.querySelectorAll('.post-card[data-post-id]').forEach(card => _feedSeenObserver.observe(card));
+    }, { threshold: [0, 0.5, 0.75] });
+    el.querySelectorAll('.post-card[data-post-id]').forEach(card => {
+      const pid = card.dataset.postId;
+      if (pid && !_impressionRecordedInSession.has(pid)) _feedSeenObserver.observe(card);
+    });
   });
 }
 
@@ -25883,7 +26176,7 @@ function renderProfileAbout(user) {
       ${isMe ? `<div class="about-item"><span class="about-icon">👻</span><div><div class="about-label">Anonymous Messages</div><div class="about-value">${allowAnonymousDMsFor(user) ? 'Allowed from non-friends' : 'Friends only'}</div></div></div>` : ''}
       ${user.joinedAt ? `<div class="about-item"><span class="about-icon">🗓</span><div><div class="about-label">Joined</div><div class="about-value">${timeAgo(user.joinedAt)}</div></div></div>` : ''}
       ${isMe ? `<div class="about-item"><span class="about-icon">🚫</span><div><div class="about-label">Blocked Users</div><div id="blocked-users-list">${blockedUsers.length ? '<span class="inline-spinner"></span>' : 'None'}</div></div></div>` : ''}
-      ${isMe && _isAdmin ? `<div class="about-item backend-debug-card"><span class="about-icon">🧪</span><div><div class="about-label">Backend Diagnostics (Admin)</div><div class="about-value">Appwrite + Notifications</div><div id="backend-debug-status" class="backend-debug-status">Tap a test below to run checks.</div><div class="backend-debug-actions"><button class="btn-outline btn-sm" onclick="runAppwriteBackendDiagnostics()">Test Appwrite</button><button class="btn-outline btn-sm" onclick="sendAppwritePing()">Send Ping</button><button class="btn-outline btn-sm" onclick="runNotificationDiagnostics()">Test Notifications</button><button class="btn-outline btn-sm" onclick="sendDebugLocalNotification()">Send Local Test</button><button class="btn-outline btn-sm" onclick="sendGatewayNotificationProbe()">Gateway Probe</button><button class="btn-outline btn-sm" onclick="runShadowSyncProbe()">Shadow Probe</button><button class="btn-outline btn-sm" id="backend-mirror-toggle-btn" onclick="toggleAppwriteMirror()">${shouldMirrorToAppwrite() ? 'Disable Mirror' : 'Enable Mirror'}</button></div></div></div>` : ''}
+      ${isMe && _isAdmin ? `<div class="about-item backend-debug-card"><span class="about-icon">🧪</span><div><div class="about-label">Backend Diagnostics (Admin)</div><div class="about-value">Appwrite + Notifications + Feed Ranker</div><div id="backend-debug-status" class="backend-debug-status">Tap a test below to run checks.</div><div class="backend-debug-actions"><button class="btn-outline btn-sm" onclick="runAppwriteBackendDiagnostics()">Test Appwrite</button><button class="btn-outline btn-sm" onclick="sendAppwritePing()">Send Ping</button><button class="btn-outline btn-sm" onclick="runNotificationDiagnostics()">Test Notifications</button><button class="btn-outline btn-sm" onclick="sendDebugLocalNotification()">Send Local Test</button><button class="btn-outline btn-sm" onclick="sendGatewayNotificationProbe()">Gateway Probe</button><button class="btn-outline btn-sm" onclick="runShadowSyncProbe()">Shadow Probe</button><button class="btn-outline btn-sm" onclick="toggleFeedRankingDiagnostics()">${_feedDebugDiagnosticsEnabled ? 'Hide Rank Debug' : 'Rank Debug'}</button><button class="btn-outline btn-sm" id="backend-mirror-toggle-btn" onclick="toggleAppwriteMirror()">${shouldMirrorToAppwrite() ? 'Disable Mirror' : 'Enable Mirror'}</button></div></div></div>` : ''}
     </div>`;
 }
 

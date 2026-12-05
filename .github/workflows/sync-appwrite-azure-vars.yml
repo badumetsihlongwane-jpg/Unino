@@ -37,10 +37,10 @@ jobs:
         with:
           node-version: 22
 
-      - name: Run Bridge unit tests
+      - name: Run Bridge & Feed Ranking unit tests
         run: |
           npm --prefix appwrite/bridge-function ci
-          node --test tests/bridge.test.mjs
+          node --test tests/bridge.test.mjs tests/feed-ranking.test.mjs
 
       - name: Sync Azure Blob Storage environment variables to Appwrite Bridge Function
         run: |

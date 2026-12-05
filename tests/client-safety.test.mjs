@@ -93,7 +93,8 @@ test('index.html, sw.js, and firebase-config.js satisfy Stage 5 APK, offline, pe
   const swSrc = readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
   const fbCfgSrc = readFileSync(new URL('../js/firebase-config.js', import.meta.url), 'utf8');
 
-  assert.match(indexSrc, /js\/app\.js\?v=104/);
+  assert.match(indexSrc, /js\/app\.js\?v=105/);
+  assert.match(indexSrc, /js\/firebase-config\.js\?v=70/);
   assert.doesNotMatch(indexSrc, /lookerdywane\.workers\.dev/, 'APK links must not point to stale lookerdywane worker');
   assert.match(indexSrc, /https:\/\/69dd474c000ed9db9d03\.fra\.appwrite\.run\/download\/apk/, 'APK links must point to 1-click Azure redirect bridge');
   assert.doesNotMatch(indexSrc, /user-scalable=no/, 'Pinch-to-zoom must not be disabled (WCAG 1.4.4)');

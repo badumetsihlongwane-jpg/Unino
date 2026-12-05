@@ -1,20 +1,24 @@
 <!DOCTYPE html>
 <html lang="en" data-theme="light">
+
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <title>Unibo — NWU Campus, Connected</title>
-  <meta name="description" content="NWU Mahikeng campus super-app: campus social feed, curated module timetables, 650+ accredited residences, 360° aerial tour, Hustle marketplace & messaging.">
+  <meta name="description"
+    content="NWU Mahikeng campus super-app: campus social feed, curated module timetables, 650+ accredited residences, 360° aerial tour, Hustle marketplace & messaging.">
   <link rel="canonical" href="https://unibo.social/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Unibo">
   <meta property="og:title" content="Unibo — NWU Campus, Connected">
-  <meta property="og:description" content="Connect with NWU students, check your curated module timetable offline, explore 650+ accredited residences and tour Mahikeng Campus in 360°.">
+  <meta property="og:description"
+    content="Connect with NWU students, check your curated module timetable offline, explore 650+ accredited residences and tour Mahikeng Campus in 360°.">
   <meta property="og:url" content="https://unibo.social/">
   <meta property="og:image" content="https://unibo.social/unino-icon.png">
   <meta name="twitter:card" content="summary">
   <meta name="twitter:title" content="Unibo — NWU Campus, Connected">
-  <meta name="twitter:description" content="NWU campus social network, offline module timetables, 360° aerial campus tour & Hustle marketplace.">
+  <meta name="twitter:description"
+    content="NWU campus social network, offline module timetables, 360° aerial campus tour & Hustle marketplace.">
   <meta name="theme-color" content="#F7F7F9" id="theme-color-meta">
   <link rel="manifest" href="manifest.json">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -26,572 +30,767 @@
   <link rel="stylesheet" href="css/unibo-redesign.css?v=16">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+    rel="stylesheet">
   <link rel="icon" type="image/png" href="new_logo.png" id="theme-favicon">
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
   <link href="https://cdn.jsdelivr.net/npm/maplibre-gl@5.6.2/dist/maplibre-gl.css" rel="stylesheet" />
   <script>
-    (function() {
+    (function () {
       try {
         var cap = window.Capacitor;
         var isNat = !!(cap && (typeof cap.isNativePlatform === 'function' ? cap.isNativePlatform() : (cap.getPlatform && cap.getPlatform() !== 'web')));
         document.documentElement.classList.add(isNat ? 'is-native' : 'is-web');
-      } catch(e) {
+      } catch (e) {
         document.documentElement.classList.add('is-web');
       }
     })();
   </script>
 </head>
+
 <body>
 
-<!-- ══ SPLASH ══ -->
-<div id="splash" class="screen active">
-  <div class="splash-inner">
-    <div class="splash-logo brand-logo-shell"><div class="unibo-brand-mark unibo-brand-mark-xl"><img src="new_logo.png" alt="Unibo" class="brand-logo-img" data-theme-logo></div></div>
-    <h1 class="splash-title">Unibo</h1>
-    <div class="spinner"></div><div class="splash-status">Starting Unibo…</div>
-    <div class="splash-offline-quick" id="splash-offline-quick" style="display:none">
-      <button type="button" class="offline-quick-pill" onclick="openTimetableModal(state.user?.uid)">📅 Timetable</button>
-      <button type="button" class="offline-quick-pill" onclick="openCampus360Viewer()">🌐 360° Tour</button>
-      <button type="button" class="offline-quick-pill" onclick="openOfflineBuildingsQuickModal()">🏛️ Buildings</button>
+  <!-- ══ SPLASH ══ -->
+  <div id="splash" class="screen active">
+    <div class="splash-inner">
+      <div class="splash-logo brand-logo-shell">
+        <div class="unibo-brand-mark unibo-brand-mark-xl"><img src="new_logo.png" alt="Unibo" class="brand-logo-img"
+            data-theme-logo></div>
+      </div>
+      <h1 class="splash-title">Unibo</h1>
+      <div class="spinner"></div>
+      <div class="splash-status">Starting Unibo…</div>
+      <div class="splash-offline-quick" id="splash-offline-quick" style="display:none">
+        <button type="button" class="offline-quick-pill" onclick="openTimetableModal(state.user?.uid)">📅
+          Timetable</button>
+        <button type="button" class="offline-quick-pill" onclick="openCampus360Viewer()">🌐 360° Tour</button>
+        <button type="button" class="offline-quick-pill" onclick="openOfflineBuildingsQuickModal()">🏛️
+          Buildings</button>
+      </div>
     </div>
   </div>
-</div>
 
-<!-- ══ AUTH ══ -->
-<div id="auth-screen" class="screen">
-  <div class="auth-wrap">
-    <div class="auth-hero">
-      <div class="auth-emoji brand-logo-shell"><div class="unibo-brand-mark unibo-brand-mark-lg"><img src="new_logo.png" alt="Unibo" class="brand-logo-img" data-theme-logo></div></div>
-      <h1>Unibo</h1>
-      <p>NWU Campus, Connected</p>
-    </div>
-    <form id="login-form" class="auth-form active" autocomplete="off">
-      <input type="email" id="l-email" placeholder="University email" required>
-      <div class="password-field"><input type="password" id="l-pass" placeholder="Password" required><button type="button" class="password-toggle" data-target="l-pass">Show</button></div>
-      <div class="auth-links-row">
-        <button type="button" class="text-link-btn" id="forgot-pass-btn">Forgot password?</button>
+  <!-- ══ AUTH ══ -->
+  <div id="auth-screen" class="screen">
+    <div class="auth-wrap">
+      <div class="auth-hero">
+        <div class="auth-emoji brand-logo-shell">
+          <div class="unibo-brand-mark unibo-brand-mark-lg"><img src="new_logo.png" alt="Unibo" class="brand-logo-img"
+              data-theme-logo></div>
+        </div>
+        <h1>Unibo</h1>
+        <p>NWU Campus, Connected</p>
       </div>
-      <button type="submit" class="btn-accent w100" id="l-btn">Log In</button>
-      <p class="switch-text">No account? <a href="#" id="to-signup">Sign Up</a></p>
-      <div class="auth-apk-wrap web-only">
-        <div class="auth-apk-divider"><span>or install the app</span></div>
-        <div class="auth-install-grid">
-          <a href="https://69dd474c000ed9db9d03.fra.appwrite.run/download/apk" rel="noopener noreferrer" class="apk-download-btn" id="login-apk-download-btn" download="Unibo.apk">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            <span>Android APK</span>
-          </a>
-          <button type="button" class="apk-download-btn ios-install-auth-btn" onclick="openIosInstallGuideModal()">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
-            <span>iPhone App</span>
-          </button>
+      <form id="login-form" class="auth-form active" autocomplete="off">
+        <input type="email" id="l-email" placeholder="University email" required>
+        <div class="password-field"><input type="password" id="l-pass" placeholder="Password" required><button
+            type="button" class="password-toggle" data-target="l-pass">Show</button></div>
+        <div class="auth-links-row">
+          <button type="button" class="text-link-btn" id="forgot-pass-btn">Forgot password?</button>
         </div>
-      </div>
-    </form>
-    <form id="signup-form" class="auth-form" autocomplete="off">
-      <!-- Multi-Step Progress Tracker -->
-      <div class="signup-stepper-wrap">
-        <div class="signup-stepper">
-          <div class="stepper-step active" data-step="1">
-            <div class="step-circle">1</div>
-            <span class="step-title">Account</span>
-          </div>
-          <div class="stepper-line"></div>
-          <div class="stepper-step" data-step="2">
-            <div class="step-circle">2</div>
-            <span class="step-title">Academics</span>
-          </div>
-          <div class="stepper-line"></div>
-          <div class="stepper-step" data-step="3">
-            <div class="step-circle">3</div>
-            <span class="step-title">Campus</span>
-          </div>
-        </div>
-        <div class="signup-step-label" id="signup-step-label">Step 1 of 3 · Basic Account</div>
-      </div>
-
-      <!-- ─── SLIDE 1: Basic Account ─── -->
-      <div class="signup-step-pane active" data-signup-step="1">
-        <div class="step-pane-intro">
-          <div class="step-pane-title">Create Account</div>
-          <div class="step-pane-sub">Join your fellow NWU students on Unibo.</div>
-        </div>
-
-        <div class="row2">
-          <div class="signup-field-group">
-            <label class="signup-field-label" for="s-fname">First Name</label>
-            <input type="text" id="s-fname" placeholder="First name" required>
-          </div>
-          <div class="signup-field-group">
-            <label class="signup-field-label" for="s-lname">Last Name</label>
-            <input type="text" id="s-lname" placeholder="Last name" required>
-          </div>
-        </div>
-
-        <div class="signup-field-group">
-          <label class="signup-field-label" for="s-email">University Email</label>
-          <input type="email" id="s-email" placeholder="e.g. 12345678@mynwu.ac.za" required>
-          <div class="signup-field-hint">Must be your official @mynwu.ac.za student email.</div>
-        </div>
-
-        <div class="signup-field-group">
-          <label class="signup-field-label" for="s-pass">Create Password</label>
-          <div class="password-field">
-            <input type="password" id="s-pass" placeholder="Password (6+ chars)" required>
-            <button type="button" class="password-toggle" data-target="s-pass">Show</button>
-          </div>
-        </div>
-
-        <button type="button" class="btn-accent w100" id="s-next-1" style="margin-top:8px">Continue to Academics →</button>
-        <p class="switch-text">Already registered? <a href="#" id="to-login">Log In</a></p>
+        <button type="submit" class="btn-accent w100" id="l-btn">Log In</button>
+        <p class="switch-text">No account? <a href="#" id="to-signup">Sign Up</a></p>
         <div class="auth-apk-wrap web-only">
-          <div class="auth-apk-divider"><span>or get the android app</span></div>
-          <a href="https://69dd474c000ed9db9d03.fra.appwrite.run/download/apk" rel="noopener noreferrer" class="apk-download-btn" id="signup-apk-download-btn" download="Unibo.apk">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            <span>Download APK</span>
-          </a>
+          <div class="auth-apk-divider"><span>or install the app</span></div>
+          <div class="auth-install-grid">
+            <a href="https://69dd474c000ed9db9d03.fra.appwrite.run/download/apk" rel="noopener noreferrer"
+              class="apk-download-btn" id="login-apk-download-btn" download="Unibo.apk">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" y1="15" x2="12" y2="3" />
+              </svg>
+              <span>Android APK</span>
+            </a>
+            <button type="button" class="apk-download-btn ios-install-auth-btn" onclick="openIosInstallGuideModal()">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8" />
+                <polyline points="16 6 12 2 8 6" />
+                <line x1="12" y1="2" x2="12" y2="15" />
+              </svg>
+              <span>iPhone App</span>
+            </button>
+          </div>
         </div>
-      </div>
-
-      <!-- ─── SLIDE 2: Academics & Modules ─── -->
-      <div class="signup-step-pane" data-signup-step="2">
-        <div class="step-pane-intro">
-          <div class="step-pane-title">Degree & Timetable</div>
-          <div class="step-pane-sub">Select your course to auto-suggest curriculum modules.</div>
+      </form>
+      <form id="signup-form" class="auth-form" autocomplete="off">
+        <!-- Multi-Step Progress Tracker -->
+        <div class="signup-stepper-wrap">
+          <div class="signup-stepper">
+            <div class="stepper-step active" data-step="1">
+              <div class="step-circle">1</div>
+              <span class="step-title">Account</span>
+            </div>
+            <div class="stepper-line"></div>
+            <div class="stepper-step" data-step="2">
+              <div class="step-circle">2</div>
+              <span class="step-title">Academics</span>
+            </div>
+            <div class="stepper-line"></div>
+            <div class="stepper-step" data-step="3">
+              <div class="step-circle">3</div>
+              <span class="step-title">Campus</span>
+            </div>
+          </div>
+          <div class="signup-step-label" id="signup-step-label">Step 1 of 3 · Basic Account</div>
         </div>
 
-        <div class="row2">
-          <div class="signup-field-group" style="flex:1">
-            <label class="signup-field-label" for="s-uni">University</label>
-            <select id="s-uni" required>
-              <option selected>NWU</option>
+        <!-- ─── SLIDE 1: Basic Account ─── -->
+        <div class="signup-step-pane active" data-signup-step="1">
+          <div class="step-pane-intro">
+            <div class="step-pane-title">Create Account</div>
+            <div class="step-pane-sub">Join your fellow NWU students on Unibo.</div>
+          </div>
+
+          <div class="row2">
+            <div class="signup-field-group">
+              <label class="signup-field-label" for="s-fname">First Name</label>
+              <input type="text" id="s-fname" placeholder="First name" required>
+            </div>
+            <div class="signup-field-group">
+              <label class="signup-field-label" for="s-lname">Last Name</label>
+              <input type="text" id="s-lname" placeholder="Last name" required>
+            </div>
+          </div>
+
+          <div class="signup-field-group">
+            <label class="signup-field-label" for="s-email">University Email</label>
+            <input type="email" id="s-email" placeholder="e.g. 12345678@mynwu.ac.za" required>
+            <div class="signup-field-hint">Must be your official @mynwu.ac.za student email.</div>
+          </div>
+
+          <div class="signup-field-group">
+            <label class="signup-field-label" for="s-pass">Create Password</label>
+            <div class="password-field">
+              <input type="password" id="s-pass" placeholder="Password (6+ chars)" required>
+              <button type="button" class="password-toggle" data-target="s-pass">Show</button>
+            </div>
+          </div>
+
+          <button type="button" class="btn-accent w100" id="s-next-1" style="margin-top:8px">Continue to Academics
+            →</button>
+          <p class="switch-text">Already registered? <a href="#" id="to-login">Log In</a></p>
+          <div class="auth-apk-wrap web-only">
+            <div class="auth-apk-divider"><span>or get the android app</span></div>
+            <a href="https://69dd474c000ed9db9d03.fra.appwrite.run/download/apk" rel="noopener noreferrer"
+              class="apk-download-btn" id="signup-apk-download-btn" download="Unibo.apk">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" y1="15" x2="12" y2="3" />
+              </svg>
+              <span>Download APK</span>
+            </a>
+          </div>
+        </div>
+
+        <!-- ─── SLIDE 2: Academics & Modules ─── -->
+        <div class="signup-step-pane" data-signup-step="2">
+          <div class="step-pane-intro">
+            <div class="step-pane-title">Degree & Timetable</div>
+            <div class="step-pane-sub">Select your course to auto-suggest curriculum modules.</div>
+          </div>
+
+          <div class="row2">
+            <div class="signup-field-group" style="flex:1">
+              <label class="signup-field-label" for="s-uni">University</label>
+              <select id="s-uni" required>
+                <option selected>NWU</option>
+              </select>
+            </div>
+            <div class="signup-field-group" style="flex:1.2">
+              <label class="signup-field-label" for="s-year">Year of Study</label>
+              <select id="s-year" required>
+                <option value="">Select year…</option>
+                <option>Incoming 2027</option>
+                <option>1st Year</option>
+                <option>2nd Year</option>
+                <option>3rd Year</option>
+                <option>4th Year</option>
+                <option>Honours</option>
+                <option>Postgrad</option>
+                <option>PhD</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="signup-field-group">
+            <label class="signup-field-label" for="s-major">Degree / Course</label>
+            <div class="signup-field-wrap">
+              <input type="text" id="s-major" placeholder="Type degree name (e.g. BSc, BCom, Law...)" autocomplete="off"
+                required>
+              <div id="s-major-suggestions" class="signup-autocomplete-dropdown" style="display:none"></div>
+            </div>
+          </div>
+
+          <!-- Academic Modules Card -->
+          <div class="signup-modules-box" id="s-modules-box">
+            <div class="signup-modules-header">
+              <div class="signup-modules-title">
+                <span>📚 Your Modules</span>
+              </div>
+              <span class="signup-modules-counter" id="s-modules-counter">0 enrolled</span>
+            </div>
+
+            <!-- Course Suggestion Prompt Banner (shown once a degree is picked) -->
+            <div class="signup-suggest-callout" id="s-course-suggest-banner" style="display:none">
+              <div class="signup-suggest-callout-copy">
+                <strong id="s-course-suggest-heading">Course modules ready</strong>
+                <span id="s-course-suggest-sub">Review recommended modules for your degree</span>
+              </div>
+              <button type="button" class="signup-suggest-callout-btn" id="s-course-suggest-open-btn">Review</button>
+            </div>
+
+            <!-- Active Enrolled Bubbles -->
+            <div class="edit-mod-bubbles-tray signup-bubbles-tray" id="s-mod-bubbles-wrap">
+              <div class="edit-mod-empty">No modules added yet. Pick your degree above or type a code below.</div>
+            </div>
+
+            <!-- Add Custom Module Input Row -->
+            <div class="edit-mod-input-row signup-mod-input-row">
+              <input type="text" id="s-mod-input" placeholder="Add your own (e.g. CMPG121)" autocomplete="off"
+                autocapitalize="characters" maxlength="12">
+              <button type="button" class="btn-primary" id="s-mod-add-btn">+ Add</button>
+            </div>
+
+            <!-- Suggested Modules Tray -->
+            <div class="signup-suggestions-tray">
+              <div class="edit-mod-suggestions-header"
+                style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                <span id="s-mod-suggestions-title">Popular NWU Modules</span>
+                <div style="display:flex;align-items:center;gap:4px">
+                  <button type="button" class="edit-chip-sm active" id="s-sem-2-btn" data-sem="2">Sem 2</button>
+                  <button type="button" class="edit-chip-sm" id="s-sem-1-btn" data-sem="1">Sem 1</button>
+                  <button type="button" class="edit-chip-sm" id="s-sem-all-btn" data-sem="all">All</button>
+                  <button type="button" class="signup-mod-add-all-btn" id="s-mod-add-all-btn" style="display:none">+ Add
+                    All</button>
+                </div>
+              </div>
+              <div class="edit-mod-pills-wrap signup-pills-wrap" id="s-mod-pills-wrap"></div>
+            </div>
+          </div>
+
+          <!-- Hidden input keeping raw comma-separated string synced -->
+          <input type="hidden" id="s-modules" name="modules" value="">
+
+          <div class="signup-step-btns">
+            <button type="button" class="btn-secondary signup-back-btn" id="s-prev-2">← Back</button>
+            <button type="button" class="btn-accent signup-fwd-btn" id="s-next-2">Continue to Campus →</button>
+          </div>
+        </div>
+
+        <!-- ─── SLIDE 3: Campus & Identity ─── -->
+        <div class="signup-step-pane" data-signup-step="3">
+          <div class="step-pane-intro">
+            <div class="step-pane-title">Campus & Identity</div>
+            <div class="step-pane-sub">Almost done! Customize your profile and location.</div>
+          </div>
+
+          <div class="signup-field-group">
+            <label class="signup-field-label" for="s-gender">Gender</label>
+            <input type="text" id="s-gender" placeholder="e.g. Female, Male, Non-binary" required>
+            <div class="edit-gender-chips" style="margin-top:6px">
+              <button type="button" class="edit-chip-sm" onclick="$('#s-gender').value='Female'">Female</button>
+              <button type="button" class="edit-chip-sm" onclick="$('#s-gender').value='Male'">Male</button>
+              <button type="button" class="edit-chip-sm" onclick="$('#s-gender').value='Non-binary'">Non-binary</button>
+              <button type="button" class="edit-chip-sm" onclick="$('#s-gender').value='Prefer not to say'">Prefer not
+                to say</button>
+            </div>
+          </div>
+
+          <div class="signup-field-group">
+            <label class="signup-field-label" for="s-orientation">Orientation <span
+                style="font-weight:400;color:var(--text-tertiary)">(Optional)</span></label>
+            <select id="s-orientation">
+              <option value="">Orientation (optional)</option>
+              <option>Straight</option>
+              <option>Gay</option>
+              <option>Lesbian</option>
+              <option>Bisexual</option>
             </select>
           </div>
-          <div class="signup-field-group" style="flex:1.2">
-            <label class="signup-field-label" for="s-year">Year of Study</label>
-            <select id="s-year" required>
-              <option value="">Select year…</option>
-              <option>Incoming 2027</option>
-              <option>1st Year</option>
-              <option>2nd Year</option>
-              <option>3rd Year</option>
-              <option>4th Year</option>
-              <option>Honours</option>
-              <option>Postgrad</option>
-              <option>PhD</option>
-            </select>
-          </div>
-        </div>
 
-        <div class="signup-field-group">
-          <label class="signup-field-label" for="s-major">Degree / Course</label>
-          <div class="signup-field-wrap">
-            <input type="text" id="s-major" placeholder="Type degree name (e.g. BSc, BCom, Law...)" autocomplete="off" required>
-            <div id="s-major-suggestions" class="signup-autocomplete-dropdown" style="display:none"></div>
-          </div>
-        </div>
-
-        <!-- Academic Modules Card -->
-        <div class="signup-modules-box" id="s-modules-box">
-          <div class="signup-modules-header">
-            <div class="signup-modules-title">
-              <span>📚 Your Modules</span>
-            </div>
-            <span class="signup-modules-counter" id="s-modules-counter">0 enrolled</span>
-          </div>
-
-          <!-- Course Suggestion Prompt Banner (shown once a degree is picked) -->
-          <div class="signup-suggest-callout" id="s-course-suggest-banner" style="display:none">
-            <div class="signup-suggest-callout-copy">
-              <strong id="s-course-suggest-heading">Course modules ready</strong>
-              <span id="s-course-suggest-sub">Review recommended modules for your degree</span>
-            </div>
-            <button type="button" class="signup-suggest-callout-btn" id="s-course-suggest-open-btn">Review</button>
-          </div>
-
-          <!-- Active Enrolled Bubbles -->
-          <div class="edit-mod-bubbles-tray signup-bubbles-tray" id="s-mod-bubbles-wrap">
-            <div class="edit-mod-empty">No modules added yet. Pick your degree above or type a code below.</div>
-          </div>
-
-          <!-- Add Custom Module Input Row -->
-          <div class="edit-mod-input-row signup-mod-input-row">
-            <input type="text" id="s-mod-input" placeholder="Add your own (e.g. CMPG121)" autocomplete="off" autocapitalize="characters" maxlength="12">
-            <button type="button" class="btn-primary" id="s-mod-add-btn">+ Add</button>
-          </div>
-
-          <!-- Suggested Modules Tray -->
-          <div class="signup-suggestions-tray">
-            <div class="edit-mod-suggestions-header" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-              <span id="s-mod-suggestions-title">Popular NWU Modules</span>
-              <div style="display:flex;align-items:center;gap:4px">
-                <button type="button" class="edit-chip-sm active" id="s-sem-2-btn" data-sem="2">Sem 2</button>
-                <button type="button" class="edit-chip-sm" id="s-sem-1-btn" data-sem="1">Sem 1</button>
-                <button type="button" class="edit-chip-sm" id="s-sem-all-btn" data-sem="all">All</button>
-                <button type="button" class="signup-mod-add-all-btn" id="s-mod-add-all-btn" style="display:none">+ Add All</button>
+          <div class="signup-field-group">
+            <label class="signup-field-label" for="s-address">Campus / Residence / Area</label>
+            <div class="signup-field-wrap">
+              <input type="text" id="s-address" placeholder="e.g. Kgama Res, Sol Plaatje, Unit 2, Mmabatho"
+                autocomplete="off" style="margin-bottom:0" required>
+              <div id="s-address-suggestions"
+                style="display:none;background:var(--bg-secondary);border:1px solid var(--border);border-top:none;border-radius:0 0 8px 8px;max-height:150px;overflow-y:auto;margin-bottom:12px">
               </div>
             </div>
-            <div class="edit-mod-pills-wrap signup-pills-wrap" id="s-mod-pills-wrap"></div>
+          </div>
+
+          <div class="signup-step-btns">
+            <button type="button" class="btn-secondary signup-back-btn" id="s-prev-3">← Back</button>
+            <button type="submit" class="btn-accent signup-fwd-btn" id="s-btn">🚀 Complete Sign Up</button>
           </div>
         </div>
-
-        <!-- Hidden input keeping raw comma-separated string synced -->
-        <input type="hidden" id="s-modules" name="modules" value="">
-
-        <div class="signup-step-btns">
-          <button type="button" class="btn-secondary signup-back-btn" id="s-prev-2">← Back</button>
-          <button type="button" class="btn-accent signup-fwd-btn" id="s-next-2">Continue to Campus →</button>
-        </div>
-      </div>
-
-      <!-- ─── SLIDE 3: Campus & Identity ─── -->
-      <div class="signup-step-pane" data-signup-step="3">
-        <div class="step-pane-intro">
-          <div class="step-pane-title">Campus & Identity</div>
-          <div class="step-pane-sub">Almost done! Customize your profile and location.</div>
-        </div>
-
-        <div class="signup-field-group">
-          <label class="signup-field-label" for="s-gender">Gender</label>
-          <input type="text" id="s-gender" placeholder="e.g. Female, Male, Non-binary" required>
-          <div class="edit-gender-chips" style="margin-top:6px">
-            <button type="button" class="edit-chip-sm" onclick="$('#s-gender').value='Female'">Female</button>
-            <button type="button" class="edit-chip-sm" onclick="$('#s-gender').value='Male'">Male</button>
-            <button type="button" class="edit-chip-sm" onclick="$('#s-gender').value='Non-binary'">Non-binary</button>
-            <button type="button" class="edit-chip-sm" onclick="$('#s-gender').value='Prefer not to say'">Prefer not to say</button>
-          </div>
-        </div>
-
-        <div class="signup-field-group">
-          <label class="signup-field-label" for="s-orientation">Orientation <span style="font-weight:400;color:var(--text-tertiary)">(Optional)</span></label>
-          <select id="s-orientation">
-            <option value="">Orientation (optional)</option>
-            <option>Straight</option>
-            <option>Gay</option>
-            <option>Lesbian</option>
-            <option>Bisexual</option>
-          </select>
-        </div>
-
-        <div class="signup-field-group">
-          <label class="signup-field-label" for="s-address">Campus / Residence / Area</label>
-          <div class="signup-field-wrap">
-            <input type="text" id="s-address" placeholder="e.g. Kgama Res, Sol Plaatje, Unit 2, Mmabatho" autocomplete="off" style="margin-bottom:0" required>
-            <div id="s-address-suggestions" style="display:none;background:var(--bg-secondary);border:1px solid var(--border);border-top:none;border-radius:0 0 8px 8px;max-height:150px;overflow-y:auto;margin-bottom:12px"></div>
-          </div>
-        </div>
-
-        <div class="signup-step-btns">
-          <button type="button" class="btn-secondary signup-back-btn" id="s-prev-3">← Back</button>
-          <button type="submit" class="btn-accent signup-fwd-btn" id="s-btn">🚀 Complete Sign Up</button>
-        </div>
-      </div>
-    </form>
-  </div>
-</div>
-
-<!-- ══ EMAIL VERIFICATION SCREEN ══ -->
-<div id="verify-screen" class="screen">
-  <div class="auth-wrap">
-    <div class="auth-hero">
-      <div class="auth-emoji brand-logo-shell"><img src="new_logo.png" alt="Unibo" class="brand-logo-img brand-logo-lg" data-theme-logo></div>
-      <h1>Verify Email</h1>
-      <p>NWU Student Verification Required</p>
-    </div>
-    <div class="auth-form active" style="text-align:center;padding:24px 20px">
-      <div style="font-size:48px;margin-bottom:12px">📩</div>
-      <p style="font-size:14px;color:var(--text-secondary);line-height:1.5;margin-bottom:8px">
-        We sent an activation link to your NWU student email:
-      </p>
-      <div style="background:var(--bg-tertiary);border:1px solid var(--border);border-radius:12px;padding:12px;margin-bottom:16px">
-        <strong id="verify-user-email" style="color:var(--accent);font-size:15px;word-break:break-all"></strong>
-      </div>
-      <p style="font-size:13px;color:var(--text-secondary);line-height:1.5;margin-bottom:12px">
-        Open your NWU inbox, click the verification link, then tap below to enter Unibo.
-      </p>
-      <div style="background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.3);border-radius:10px;padding:10px 12px;margin-bottom:18px;font-size:12px;color:var(--text-secondary);line-height:1.4">
-        ⚠️ <strong>Can't find the email?</strong> In Outlook / NWU student webmail, check your <strong>Junk Email</strong> folder or the <strong>"Other"</strong> tab.
-      </div>
-      <button type="button" class="btn-accent w100" id="verify-check-btn" style="margin-bottom:10px;height:46px;font-size:15px">
-        ✓ I've Verified / Refresh
-      </button>
-      <button type="button" class="btn-outline w100" id="verify-resend-btn" style="margin-bottom:10px;height:44px;font-size:14px">
-        ✉️ Resend Verification Email
-      </button>
-      <button type="button" class="btn-secondary w100" id="verify-preview-btn" style="margin-bottom:14px;height:44px;font-size:14px">
-        👀 Continue in Preview Mode
-      </button>
-      <button type="button" class="text-link-btn" id="verify-logout-btn" style="color:var(--text-secondary);font-size:13px">
-        Log Out / Use Different Email
-      </button>
+      </form>
     </div>
   </div>
-</div>
 
-<!-- ══ APP SHELL ══ -->
-<div id="app" class="screen">
-  <!-- Header -->
-  <header id="hdr">
-    <div class="hdr-l">
-      <button type="button" class="hdr-brand-btn" id="hdr-brand-btn" aria-label="Unibo Home">
-        <span class="hdr-brand-glyph" aria-hidden="true"><img src="new_logo.png" alt="" data-theme-logo></span>
-        <span class="hdr-logo hdr-wordmark">Unibo</span>
-        <span class="hdr-campus-tag">NWU</span>
-      </button>
-    </div>
-    <div class="hdr-r">
-      <button class="icon-btn hdr-schedule-btn" id="hdr-schedule-btn" aria-label="My Schedule" title="My Schedule &amp; Classes">
-        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="3"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
-      </button>
-      <button class="icon-btn hdr-video-btn" id="hdr-video-btn" aria-label="Clips and Live" title="Clips &amp; Live">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>
-      </button>
-      <button class="icon-btn" id="theme-btn" aria-label="Theme" title="Switch theme">
-        <svg class="ic-sun" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
-        <svg class="ic-moon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
-      </button>
-      <button class="icon-btn" id="notif-btn" aria-label="Notifications" title="Notifications">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
-        <span class="badge-dot" id="notif-dot" style="display:none"></span>
-      </button>
-      <div class="hdr-avatar" id="hdr-avatar"></div>
-    </div>
-  </header>
-
-  <div class="app-shell-body">
-    <!-- Desktop Left Navigation Rail -->
-    <aside id="desktop-rail" class="desktop-rail" aria-label="Primary campus navigation">
-      <div class="rail-section">
-        <div class="rail-section-label">Campus</div>
-        <button type="button" class="rail-btn active" data-p="feed">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
-          <span>Campus Feed</span>
+  <!-- ══ EMAIL VERIFICATION SCREEN ══ -->
+  <div id="verify-screen" class="screen">
+    <div class="auth-wrap">
+      <div class="auth-hero">
+        <div class="auth-emoji brand-logo-shell"><img src="new_logo.png" alt="Unibo"
+            class="brand-logo-img brand-logo-lg" data-theme-logo></div>
+        <h1>Verify Email</h1>
+        <p>NWU Student Verification Required</p>
+      </div>
+      <div class="auth-form active" style="text-align:center;padding:24px 20px">
+        <div style="font-size:48px;margin-bottom:12px">📩</div>
+        <p style="font-size:14px;color:var(--text-secondary);line-height:1.5;margin-bottom:8px">
+          We sent an activation link to your NWU student email:
+        </p>
+        <div
+          style="background:var(--bg-tertiary);border:1px solid var(--border);border-radius:12px;padding:12px;margin-bottom:16px">
+          <strong id="verify-user-email" style="color:var(--accent);font-size:15px;word-break:break-all"></strong>
+        </div>
+        <p style="font-size:13px;color:var(--text-secondary);line-height:1.5;margin-bottom:12px">
+          Open your NWU inbox, click the verification link, then tap below to enter Unibo.
+        </p>
+        <div
+          style="background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.3);border-radius:10px;padding:10px 12px;margin-bottom:18px;font-size:12px;color:var(--text-secondary);line-height:1.4">
+          ⚠️ <strong>Can't find the email?</strong> In Outlook / NWU student webmail, check your <strong>Junk
+            Email</strong> folder or the <strong>"Other"</strong> tab.
+        </div>
+        <button type="button" class="btn-accent w100" id="verify-check-btn"
+          style="margin-bottom:10px;height:46px;font-size:15px">
+          ✓ I've Verified / Refresh
         </button>
-        <button type="button" class="rail-btn" data-p="explore">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="3 11 22 2 13 21 11 13 3 11"/></svg>
-          <span>Explore &amp; Radar</span>
+        <button type="button" class="btn-outline w100" id="verify-resend-btn"
+          style="margin-bottom:10px;height:44px;font-size:14px">
+          ✉️ Resend Verification Email
         </button>
-        <button type="button" class="rail-btn" data-p="hustle">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><line x1="3" y1="6" x2="21" y2="6"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>
-          <span>Hustle Market</span>
+        <button type="button" class="btn-secondary w100" id="verify-preview-btn"
+          style="margin-bottom:14px;height:44px;font-size:14px">
+          👀 Continue in Preview Mode
         </button>
-        <button type="button" class="rail-btn" data-p="chat">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-          <span>Messages &amp; Squads</span>
-          <span class="rail-badge" id="rail-chat-badge"></span>
+        <button type="button" class="text-link-btn" id="verify-logout-btn"
+          style="color:var(--text-secondary);font-size:13px">
+          Log Out / Use Different Email
         </button>
       </div>
+    </div>
+  </div>
 
-      <div class="rail-section">
-        <div class="rail-section-label">Around NWU</div>
-        <button type="button" class="rail-btn" data-portal="timetable">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="3"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
-          <span>My Schedule</span>
-        </button>
-        <button type="button" class="rail-btn" data-portal="residences">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="2" width="16" height="20" rx="2"/><path d="M9 22v-4h6v4"/><line x1="8" y1="6" x2="10" y2="6"/><line x1="14" y1="6" x2="16" y2="6"/><line x1="8" y1="10" x2="10" y2="10"/><line x1="14" y1="10" x2="16" y2="10"/></svg>
-          <span>Residences</span>
-          <span class="rail-meta">650</span>
-        </button>
-        <button type="button" class="rail-btn" data-portal="tour360">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><ellipse cx="12" cy="12" rx="10" ry="4"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-          <span>360° Campus Tour</span>
-        </button>
-        <button type="button" class="rail-btn" data-portal="video">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>
-          <span>Clips &amp; Live</span>
-        </button>
-        <button type="button" class="rail-btn" data-portal="profile">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
-          <span>My Profile</span>
+  <!-- ══ APP SHELL ══ -->
+  <div id="app" class="screen">
+    <!-- Header -->
+    <header id="hdr">
+      <div class="hdr-l">
+        <button type="button" class="hdr-brand-btn" id="hdr-brand-btn" aria-label="Unibo Home">
+          <span class="hdr-brand-glyph" aria-hidden="true"><img src="new_logo.png" alt="" data-theme-logo></span>
+          <span class="hdr-logo hdr-wordmark">Unibo</span>
+          <span class="hdr-campus-tag">NWU</span>
         </button>
       </div>
+      <div class="hdr-r">
+        <button class="icon-btn hdr-schedule-btn" id="hdr-schedule-btn" aria-label="My Schedule"
+          title="My Schedule &amp; Classes">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="4" width="18" height="18" rx="3" />
+            <line x1="16" y1="2" x2="16" y2="6" />
+            <line x1="8" y1="2" x2="8" y2="6" />
+            <line x1="3" y1="10" x2="21" y2="10" />
+          </svg>
+        </button>
+        <button class="icon-btn hdr-video-btn" id="hdr-video-btn" aria-label="Clips and Live" title="Clips &amp; Live">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="23 7 16 12 23 17 23 7" />
+            <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
+          </svg>
+        </button>
+        <button class="icon-btn" id="theme-btn" aria-label="Theme" title="Switch theme">
+          <svg class="ic-sun" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="2">
+            <circle cx="12" cy="12" r="5" />
+            <line x1="12" y1="1" x2="12" y2="3" />
+            <line x1="12" y1="21" x2="12" y2="23" />
+            <line x1="4.22" y1="4.22" x2="5.64" y2="5.64" />
+            <line x1="18.36" y1="18.36" x2="19.78" y2="19.78" />
+            <line x1="1" y1="12" x2="3" y2="12" />
+            <line x1="21" y1="12" x2="23" y2="12" />
+            <line x1="4.22" y1="19.78" x2="5.64" y2="18.36" />
+            <line x1="18.36" y1="5.64" x2="19.78" y2="4.22" />
+          </svg>
+          <svg class="ic-moon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="2">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+          </svg>
+        </button>
+        <button class="icon-btn" id="notif-btn" aria-label="Notifications" title="Notifications">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
+            <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+          </svg>
+          <span class="badge-dot" id="notif-dot" style="display:none"></span>
+        </button>
+        <div class="hdr-avatar" id="hdr-avatar"></div>
+      </div>
+    </header>
 
-      <button type="button" class="btn-primary rail-create-btn" data-p="create">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-        <span>Share with Campus</span>
+    <div class="app-shell-body">
+      <!-- Desktop Left Navigation Rail -->
+      <aside id="desktop-rail" class="desktop-rail" aria-label="Primary campus navigation">
+        <div class="rail-section">
+          <div class="rail-section-label">Campus</div>
+          <button type="button" class="rail-btn active" data-p="feed">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+              <polyline points="9 22 9 12 15 12 15 22" />
+            </svg>
+            <span>Campus Feed</span>
+          </button>
+          <button type="button" class="rail-btn" data-p="explore">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <polygon points="3 11 22 2 13 21 11 13 3 11" />
+            </svg>
+            <span>Explore &amp; Radar</span>
+          </button>
+          <button type="button" class="rail-btn" data-p="hustle">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z" />
+              <line x1="3" y1="6" x2="21" y2="6" />
+              <path d="M16 10a4 4 0 0 1-8 0" />
+            </svg>
+            <span>Hustle Market</span>
+          </button>
+          <button type="button" class="rail-btn" data-p="chat">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+            </svg>
+            <span>Messages &amp; Squads</span>
+            <span class="rail-badge" id="rail-chat-badge"></span>
+          </button>
+        </div>
+
+        <div class="rail-section">
+          <div class="rail-section-label">Around NWU</div>
+          <button type="button" class="rail-btn" data-portal="timetable">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="3" y="4" width="18" height="18" rx="3" />
+              <line x1="16" y1="2" x2="16" y2="6" />
+              <line x1="8" y1="2" x2="8" y2="6" />
+              <line x1="3" y1="10" x2="21" y2="10" />
+            </svg>
+            <span>My Schedule</span>
+          </button>
+          <button type="button" class="rail-btn" data-portal="residences">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="4" y="2" width="16" height="20" rx="2" />
+              <path d="M9 22v-4h6v4" />
+              <line x1="8" y1="6" x2="10" y2="6" />
+              <line x1="14" y1="6" x2="16" y2="6" />
+              <line x1="8" y1="10" x2="10" y2="10" />
+              <line x1="14" y1="10" x2="16" y2="10" />
+            </svg>
+            <span>Residences</span>
+            <span class="rail-meta">650</span>
+          </button>
+          <button type="button" class="rail-btn" data-portal="tour360">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="12" r="10" />
+              <ellipse cx="12" cy="12" rx="10" ry="4" />
+              <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
+            </svg>
+            <span>360° Campus Tour</span>
+          </button>
+          <button type="button" class="rail-btn" data-portal="video">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <polygon points="23 7 16 12 23 17 23 7" />
+              <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
+            </svg>
+            <span>Clips &amp; Live</span>
+          </button>
+          <button type="button" class="rail-btn" data-portal="profile">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
+              <circle cx="12" cy="7" r="4" />
+            </svg>
+            <span>My Profile</span>
+          </button>
+        </div>
+
+        <button type="button" class="btn-primary rail-create-btn" data-p="create">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+            <line x1="12" y1="5" x2="12" y2="19" />
+            <line x1="5" y1="12" x2="19" y2="12" />
+          </svg>
+          <span>Share with Campus</span>
+        </button>
+      </aside>
+
+      <!-- Content -->
+      <main id="content"></main>
+
+      <!-- Desktop Right Campus Pulse Rail -->
+      <aside id="campus-pulse-rail" class="campus-pulse-rail" aria-label="Live Campus Pulse"></aside>
+    </div>
+
+    <!-- Bottom Nav (Mobile) -->
+    <nav id="nav">
+      <button class="nav-btn active" data-p="feed">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+          <polyline points="9 22 9 12 15 12 15 22" />
+        </svg>
+        <span>Campus</span>
       </button>
-    </aside>
-
-    <!-- Content -->
-    <main id="content"></main>
-
-    <!-- Desktop Right Campus Pulse Rail -->
-    <aside id="campus-pulse-rail" class="campus-pulse-rail" aria-label="Live Campus Pulse"></aside>
+      <button class="nav-btn" data-p="explore">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <polygon points="3 11 22 2 13 21 11 13 3 11" />
+        </svg>
+        <span>Explore</span>
+      </button>
+      <button class="nav-btn nav-plus" data-p="create" aria-label="Create">
+        <div class="plus-circle"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#fff"
+            stroke-width="2.5">
+            <line x1="12" y1="5" x2="12" y2="19" />
+            <line x1="5" y1="12" x2="19" y2="12" />
+          </svg></div>
+      </button>
+      <button class="nav-btn" data-p="hustle">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z" />
+          <line x1="3" y1="6" x2="21" y2="6" />
+          <path d="M16 10a4 4 0 0 1-8 0" />
+        </svg>
+        <span>Hustle</span>
+      </button>
+      <button class="nav-btn" data-p="chat">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+        </svg>
+        <span>Chat</span>
+        <span class="nav-badge" id="chat-badge"></span>
+      </button>
+    </nav>
+    <button type="button" class="floating-video-fab" id="floating-video-btn" aria-label="Clips and Live"
+      title="Clips &amp; Live">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+        stroke-linecap="round" stroke-linejoin="round">
+        <polygon points="23 7 16 12 23 17 23 7" />
+        <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
+      </svg>
+    </button>
   </div>
 
-  <!-- Bottom Nav (Mobile) -->
-  <nav id="nav">
-    <button class="nav-btn active" data-p="feed">
-      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
-      <span>Campus</span>
-    </button>
-    <button class="nav-btn" data-p="explore">
-      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="3 11 22 2 13 21 11 13 3 11"/></svg>
-      <span>Explore</span>
-    </button>
-    <button class="nav-btn nav-plus" data-p="create" aria-label="Create">
-      <div class="plus-circle"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></div>
-    </button>
-    <button class="nav-btn" data-p="hustle">
-      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><line x1="3" y1="6" x2="21" y2="6"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>
-      <span>Hustle</span>
-    </button>
-    <button class="nav-btn" data-p="chat">
-      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-      <span>Chat</span>
-      <span class="nav-badge" id="chat-badge"></span>
-    </button>
-  </nav>
-  <button type="button" class="floating-video-fab" id="floating-video-btn" aria-label="Clips and Live" title="Clips &amp; Live">
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>
-  </button>
-</div>
-
-<!-- ══ CHAT VIEW ══ -->
-<div id="chat-view" class="screen">
-  <header class="sub-hdr">
-    <button class="icon-btn" id="chat-back" aria-label="Back"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 18 9 12 15 6"/></svg></button>
-    <div class="sub-hdr-info" id="chat-hdr-info"></div>
-  </header>
-  <div id="anon-reveal-banner" class="anon-reveal-banner" style="display:none"></div>
-  <div id="chat-msgs" class="chat-msgs"></div>
-  <div id="chat-img-preview" class="chat-img-preview" style="display:none">
-    <img src="" alt="">
-    <button class="image-preview-remove" onclick="document.getElementById('chat-img-preview').style.display='none'">&times;</button>
-  </div>
-  <div id="voice-recorder" class="voice-recorder" style="display:none">
-    <div class="voice-rec-indicator">
-      <span class="rec-dot"></span>
-      <span id="voice-timer">0:00</span>
+  <!-- ══ CHAT VIEW ══ -->
+  <div id="chat-view" class="screen">
+    <header class="sub-hdr">
+      <button class="icon-btn" id="chat-back" aria-label="Back"><svg width="22" height="22" viewBox="0 0 24 24"
+          fill="none" stroke="currentColor" stroke-width="2">
+          <polyline points="15 18 9 12 15 6" />
+        </svg></button>
+      <div class="sub-hdr-info" id="chat-hdr-info"></div>
+    </header>
+    <div id="anon-reveal-banner" class="anon-reveal-banner" style="display:none"></div>
+    <div id="chat-msgs" class="chat-msgs"></div>
+    <div id="chat-img-preview" class="chat-img-preview" style="display:none">
+      <img src="" alt="">
+      <button class="image-preview-remove"
+        onclick="document.getElementById('chat-img-preview').style.display='none'">&times;</button>
     </div>
-    <button class="voice-cancel-btn" onclick="cancelVoiceRecord()">Cancel</button>
-    <button class="voice-send-btn" onclick="stopVoiceAndSend()">Send</button>
-  </div>
-  <div id="dm-reply-indicator" class="chat-reply-indicator" style="display:none"></div>
-  <div class="chat-bar">
-    <div class="chat-plus-wrap"><button type="button" class="add-photo-btn chat-attach-btn" id="chat-plus-btn" aria-label="Attach media or poll"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button><div id="chat-plus-menu" class="chat-plus-menu" style="display:none"></div><input type="file" hidden accept="image/*,video/*" id="chat-file-input"></div>
-    <textarea id="chat-input" rows="1" placeholder="Message…" aria-label="Message" autocomplete="off" style="resize:none;overflow-y:auto;height:40px;max-height:84px;min-height:40px;font-family:inherit;font-size:15px;line-height:20px"></textarea>
-    <button class="voice-btn" id="chat-voice-btn" onclick="startVoiceRecord()" title="Voice message" aria-label="Record voice message"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="1" width="6" height="11" rx="3" ry="3"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg></button>
-    <button class="send-btn" id="chat-send" aria-label="Send message"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg></button>
-  </div>
-</div>
-
-<!-- ══ GROUP CHAT VIEW ══ -->
-<div id="group-chat-view" class="screen">
-  <header class="sub-hdr">
-    <button class="icon-btn" id="gchat-back" aria-label="Back"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 18 9 12 15 6"/></svg></button>
-    <div class="sub-hdr-info" id="gchat-hdr-info"></div>
-  </header>
-  <div id="gchat-msgs" class="chat-msgs"></div>
-  <div id="gchat-voice-recorder" class="voice-recorder" style="display:none">
-    <div class="voice-rec-indicator">
-      <span class="rec-dot"></span>
-      <span id="gchat-voice-timer">0:00</span>
+    <div id="voice-recorder" class="voice-recorder" style="display:none">
+      <div class="voice-rec-indicator">
+        <span class="rec-dot"></span>
+        <span id="voice-timer">0:00</span>
+      </div>
+      <button class="voice-cancel-btn" onclick="cancelVoiceRecord()">Cancel</button>
+      <button class="voice-send-btn" onclick="stopVoiceAndSend()">Send</button>
     </div>
-    <button class="voice-cancel-btn" onclick="cancelVoiceRecord('gchat')">Cancel</button>
-    <button class="voice-send-btn" onclick="stopVoiceAndSend('gchat')">Send</button>
-  </div>
-  <div id="gchat-reply-indicator" class="chat-reply-indicator" style="display:none"></div>
-  <div id="gchat-img-preview" class="chat-img-preview" style="display:none">
-    <img src="" alt="">
-    <button class="image-preview-remove" onclick="window._gchatFile=null;document.getElementById('gchat-img-preview').style.display='none'">&times;</button>
-  </div>
-  <div class="chat-bar">
-    <div class="chat-plus-wrap"><button type="button" class="add-photo-btn chat-attach-btn" id="gchat-plus-btn" aria-label="Attach media or poll"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button><div id="gchat-plus-menu" class="chat-plus-menu" style="display:none"></div><input type="file" hidden accept="image/*,video/*" id="gchat-file-input"></div>
-    <textarea id="gchat-input" rows="1" placeholder="Message group…" aria-label="Message group" autocomplete="off" style="resize:none;overflow-y:auto;height:40px;max-height:84px;min-height:40px;font-family:inherit;font-size:15px;line-height:20px"></textarea>
-    <button class="voice-btn" id="gchat-voice-btn" onclick="startVoiceRecord('gchat')" title="Voice message" aria-label="Record voice message"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="1" width="6" height="11" rx="3" ry="3"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg></button>
-    <button class="send-btn" id="gchat-send" aria-label="Send group message"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg></button>
-  </div>
-</div>
-
-<!-- ══ PROFILE VIEW ══ -->
-<div id="profile-view" class="screen">
-  <header class="sub-hdr">
-    <button class="icon-btn" id="prof-back" aria-label="Back"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 18 9 12 15 6"/></svg></button>
-    <h3 id="prof-top-name"></h3>
-    <div style="width:40px"></div>
-  </header>
-  <div id="prof-body"></div>
-</div>
-
-<!-- ══ SETTINGS VIEW ══ -->
-<div id="settings-view" class="screen">
-  <header class="sub-hdr">
-    <button class="icon-btn" id="settings-back" aria-label="Back"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 18 9 12 15 6"/></svg></button>
-    <h3>Settings</h3>
-    <div style="width:40px"></div>
-  </header>
-  <div id="settings-body"></div>
-</div>
-
-<!-- ══ RESIDENCES VIEW ══ -->
-<div id="residences-view" class="screen">
-  <header class="sub-hdr residences-hdr">
-    <button class="icon-btn" id="residences-back" aria-label="Back"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 18 9 12 15 6"/></svg></button>
-    <div class="residences-hdr-info">
-      <h3>NWU Residences</h3>
-      <span>Mahikeng Campus &amp; Accredited 2026</span>
+    <div id="dm-reply-indicator" class="chat-reply-indicator" style="display:none"></div>
+    <div class="chat-bar">
+      <div class="chat-plus-wrap"><button type="button" class="add-photo-btn chat-attach-btn" id="chat-plus-btn"
+          aria-label="Attach media or poll"><svg width="20" height="20" viewBox="0 0 24 24" fill="none"
+            stroke="var(--accent)" stroke-width="2">
+            <line x1="12" y1="5" x2="12" y2="19" />
+            <line x1="5" y1="12" x2="19" y2="12" />
+          </svg></button>
+        <div id="chat-plus-menu" class="chat-plus-menu" style="display:none"></div><input type="file" hidden
+          accept="image/*,video/*" id="chat-file-input">
+      </div>
+      <textarea id="chat-input" rows="1" placeholder="Message…" aria-label="Message" autocomplete="off"
+        style="resize:none;overflow-y:auto;height:40px;max-height:84px;min-height:40px;font-family:inherit;font-size:15px;line-height:20px"></textarea>
+      <button class="voice-btn" id="chat-voice-btn" onclick="startVoiceRecord()" title="Voice message"
+        aria-label="Record voice message"><svg width="18" height="18" viewBox="0 0 24 24" fill="none"
+          stroke="currentColor" stroke-width="2">
+          <rect x="9" y="1" width="6" height="11" rx="3" ry="3" />
+          <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+          <line x1="12" y1="19" x2="12" y2="23" />
+          <line x1="8" y1="23" x2="16" y2="23" />
+        </svg></button>
+      <button class="send-btn" id="chat-send" aria-label="Send message"><svg width="18" height="18" viewBox="0 0 24 24"
+          fill="none" stroke="#fff" stroke-width="2">
+          <line x1="22" y1="2" x2="11" y2="13" />
+          <polygon points="22 2 15 22 11 13 2 9 22 2" />
+        </svg></button>
     </div>
-    <button type="button" class="btn-sm btn-outline residences-view-toggle" id="residences-view-toggle" title="Switch between Map and List view">
-      <span id="residences-view-toggle-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="1 6 1 22 8 18 16 22 23 18 23 2 16 6 8 2 1 6"/><line x1="8" y1="2" x2="8" y2="18"/><line x1="16" y1="6" x2="16" y2="22"/></svg></span>
-      <span id="residences-view-toggle-text">Map View</span>
-    </button>
-  </header>
-  <div id="residences-body" class="residences-container"></div>
-</div>
-
-<!-- ══ STORY VIEWER ══ -->
-<div id="story-viewer" class="story-viewer-overlay" style="display:none">
-  <div class="story-progress-bar" id="story-progress-bar"></div>
-  <div class="story-viewer-header">
-    <div class="story-viewer-user" id="story-viewer-user"></div>
-    <button class="story-close-btn" id="story-close" aria-label="Close story">&times;</button>
   </div>
-  <div class="story-viewer-content" id="story-viewer-content"></div>
-  <div class="story-viewer-nav">
-    <div class="story-nav-prev" id="story-prev"></div>
-    <div class="story-nav-next" id="story-next"></div>
+
+  <!-- ══ GROUP CHAT VIEW ══ -->
+  <div id="group-chat-view" class="screen">
+    <header class="sub-hdr">
+      <button class="icon-btn" id="gchat-back" aria-label="Back"><svg width="22" height="22" viewBox="0 0 24 24"
+          fill="none" stroke="currentColor" stroke-width="2">
+          <polyline points="15 18 9 12 15 6" />
+        </svg></button>
+      <div class="sub-hdr-info" id="gchat-hdr-info"></div>
+    </header>
+    <div id="gchat-msgs" class="chat-msgs"></div>
+    <div id="gchat-voice-recorder" class="voice-recorder" style="display:none">
+      <div class="voice-rec-indicator">
+        <span class="rec-dot"></span>
+        <span id="gchat-voice-timer">0:00</span>
+      </div>
+      <button class="voice-cancel-btn" onclick="cancelVoiceRecord('gchat')">Cancel</button>
+      <button class="voice-send-btn" onclick="stopVoiceAndSend('gchat')">Send</button>
+    </div>
+    <div id="gchat-reply-indicator" class="chat-reply-indicator" style="display:none"></div>
+    <div id="gchat-img-preview" class="chat-img-preview" style="display:none">
+      <img src="" alt="">
+      <button class="image-preview-remove"
+        onclick="window._gchatFile=null;document.getElementById('gchat-img-preview').style.display='none'">&times;</button>
+    </div>
+    <div class="chat-bar">
+      <div class="chat-plus-wrap"><button type="button" class="add-photo-btn chat-attach-btn" id="gchat-plus-btn"
+          aria-label="Attach media or poll"><svg width="20" height="20" viewBox="0 0 24 24" fill="none"
+            stroke="var(--accent)" stroke-width="2">
+            <line x1="12" y1="5" x2="12" y2="19" />
+            <line x1="5" y1="12" x2="19" y2="12" />
+          </svg></button>
+        <div id="gchat-plus-menu" class="chat-plus-menu" style="display:none"></div><input type="file" hidden
+          accept="image/*,video/*" id="gchat-file-input">
+      </div>
+      <textarea id="gchat-input" rows="1" placeholder="Message group…" aria-label="Message group" autocomplete="off"
+        style="resize:none;overflow-y:auto;height:40px;max-height:84px;min-height:40px;font-family:inherit;font-size:15px;line-height:20px"></textarea>
+      <button class="voice-btn" id="gchat-voice-btn" onclick="startVoiceRecord('gchat')" title="Voice message"
+        aria-label="Record voice message"><svg width="18" height="18" viewBox="0 0 24 24" fill="none"
+          stroke="currentColor" stroke-width="2">
+          <rect x="9" y="1" width="6" height="11" rx="3" ry="3" />
+          <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+          <line x1="12" y1="19" x2="12" y2="23" />
+          <line x1="8" y1="23" x2="16" y2="23" />
+        </svg></button>
+      <button class="send-btn" id="gchat-send" aria-label="Send group message"><svg width="18" height="18"
+          viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2">
+          <line x1="22" y1="2" x2="11" y2="13" />
+          <polygon points="22 2 15 22 11 13 2 9 22 2" />
+        </svg></button>
+    </div>
   </div>
-  <div class="story-reply-bar" id="story-reply-bar" style="display:none">
-    <input type="text" id="story-reply-input" placeholder="Reply to story..." maxlength="500" autocomplete="off">
-    <button class="story-reply-send" id="story-reply-send">Send</button>
+
+  <!-- ══ PROFILE VIEW ══ -->
+  <div id="profile-view" class="screen">
+    <header class="sub-hdr">
+      <button class="icon-btn" id="prof-back" aria-label="Back"><svg width="22" height="22" viewBox="0 0 24 24"
+          fill="none" stroke="currentColor" stroke-width="2">
+          <polyline points="15 18 9 12 15 6" />
+        </svg></button>
+      <h3 id="prof-top-name"></h3>
+      <div style="width:40px"></div>
+    </header>
+    <div id="prof-body"></div>
   </div>
-</div>
 
-<!-- ══ NOTIFICATION DROPDOWN ══ -->
-<div id="notif-dropdown" class="notif-dropdown" style="display:none"></div>
-
-<!-- ══ MODAL ══ -->
-<div id="modal-bg" class="modal-bg" style="display:none">
-  <div class="modal-sheet" onclick="event.stopPropagation()">
-    <div class="modal-bar"></div>
-    <div id="modal-inner"></div>
+  <!-- ══ SETTINGS VIEW ══ -->
+  <div id="settings-view" class="screen">
+    <header class="sub-hdr">
+      <button class="icon-btn" id="settings-back" aria-label="Back"><svg width="22" height="22" viewBox="0 0 24 24"
+          fill="none" stroke="currentColor" stroke-width="2">
+          <polyline points="15 18 9 12 15 6" />
+        </svg></button>
+      <h3>Settings</h3>
+      <div style="width:40px"></div>
+    </header>
+    <div id="settings-body"></div>
   </div>
-</div>
 
-<!-- ══ IMAGE VIEWER ══ -->
-<div id="img-view" class="img-view" style="display:none">
-  <button class="img-close" id="img-close" aria-label="Close image viewer">&times;</button>
-  <button class="img-download" id="img-download" title="Download" aria-label="Download media">↓</button>
-  <div class="img-gallery-counter" id="img-counter" style="display:none"></div>
-  <div class="img-gallery-prev" id="img-prev" style="display:none">‹</div>
-  <div class="img-gallery-next" id="img-next" style="display:none">›</div>
-  <img id="img-full" src="" alt="">
-</div>
+  <!-- ══ RESIDENCES VIEW ══ -->
+  <div id="residences-view" class="screen">
+    <header class="sub-hdr residences-hdr">
+      <button class="icon-btn" id="residences-back" aria-label="Back"><svg width="22" height="22" viewBox="0 0 24 24"
+          fill="none" stroke="currentColor" stroke-width="2">
+          <polyline points="15 18 9 12 15 6" />
+        </svg></button>
+      <div class="residences-hdr-info">
+        <h3>NWU Residences</h3>
+        <span>Mahikeng Campus &amp; Accredited 2026</span>
+      </div>
+      <button type="button" class="btn-sm btn-outline residences-view-toggle" id="residences-view-toggle"
+        title="Switch between Map and List view">
+        <span id="residences-view-toggle-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none"
+            stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="1 6 1 22 8 18 16 22 23 18 23 2 16 6 8 2 1 6" />
+            <line x1="8" y1="2" x2="8" y2="18" />
+            <line x1="16" y1="6" x2="16" y2="22" />
+          </svg></span>
+        <span id="residences-view-toggle-text">Map View</span>
+      </button>
+    </header>
+    <div id="residences-body" class="residences-container"></div>
+  </div>
 
-<!-- ══ TOAST ══ -->
-<div id="toast" class="toast"></div>
+  <!-- ══ STORY VIEWER ══ -->
+  <div id="story-viewer" class="story-viewer-overlay" style="display:none">
+    <div class="story-progress-bar" id="story-progress-bar"></div>
+    <div class="story-viewer-header">
+      <div class="story-viewer-user" id="story-viewer-user"></div>
+      <button class="story-close-btn" id="story-close" aria-label="Close story">&times;</button>
+    </div>
+    <div class="story-viewer-content" id="story-viewer-content"></div>
+    <div class="story-viewer-nav">
+      <div class="story-nav-prev" id="story-prev"></div>
+      <div class="story-nav-next" id="story-next"></div>
+    </div>
+    <div class="story-reply-bar" id="story-reply-bar" style="display:none">
+      <input type="text" id="story-reply-input" placeholder="Reply to story..." maxlength="500" autocomplete="off">
+      <button class="story-reply-send" id="story-reply-send">Send</button>
+    </div>
+  </div>
 
-<!-- ══ SCRIPTS ══ -->
-<script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-app-compat.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/maplibre-gl@5.6.2/dist/maplibre-gl.js"></script>
-<script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-auth-compat.js"></script>
-<script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore-compat.js"></script>
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" defer></script>
-<script src="js/firebase-config.js?v=69"></script>
-<script src="js/launch-showcase.js?v=2"></script>
-<script src="js/app.js?v=104"></script>
+  <!-- ══ NOTIFICATION DROPDOWN ══ -->
+  <div id="notif-dropdown" class="notif-dropdown" style="display:none"></div>
+
+  <!-- ══ MODAL ══ -->
+  <div id="modal-bg" class="modal-bg" style="display:none">
+    <div class="modal-sheet" onclick="event.stopPropagation()">
+      <div class="modal-bar"></div>
+      <div id="modal-inner"></div>
+    </div>
+  </div>
+
+  <!-- ══ IMAGE VIEWER ══ -->
+  <div id="img-view" class="img-view" style="display:none">
+    <button class="img-close" id="img-close" aria-label="Close image viewer">&times;</button>
+    <button class="img-download" id="img-download" title="Download" aria-label="Download media">↓</button>
+    <div class="img-gallery-counter" id="img-counter" style="display:none"></div>
+    <div class="img-gallery-prev" id="img-prev" style="display:none">‹</div>
+    <div class="img-gallery-next" id="img-next" style="display:none">›</div>
+    <img id="img-full" src="" alt="">
+  </div>
+
+  <!-- ══ TOAST ══ -->
+  <div id="toast" class="toast"></div>
+
+  <!-- ══ SCRIPTS ══ -->
+  <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-app-compat.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/maplibre-gl@5.6.2/dist/maplibre-gl.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore-compat.js"></script>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" defer></script>
+  <script src="js/firebase-config.js?v=70"></script>
+  <script src="js/launch-showcase.js?v=2"></script>
+  <script src="js/app.js?v=105"></script>
 </body>
+
 </html>

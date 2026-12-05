@@ -8,9 +8,17 @@ import {
   Query,
   Users
 } from 'node-appwrite';
+import { loadRankingConfig } from './feed-ranking-config.js';
+import { rankFeed } from './feed-ranking-engine.js';
+import {
+  createAppwriteImpressionStore,
+  getFeedDatabaseConfig,
+  loadExposureContextForRanking,
+  recordImpressionBatch
+} from './feed-impressions.js';
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8' };
-const FUNCTION_VERSION = '2026-12-04-notif-fix-v19';
+const FUNCTION_VERSION = '2026-12-05-feed-ranker-v20';
 const GITHUB_APK_RELEASE_API = 'https://api.github.com/repos/badumetsihlongwane-jpg/Unino/releases/tags/latest';
 const GITHUB_APK_DIRECT_URL = 'https://github.com/badumetsihlongwane-jpg/Unino/releases/latest/download/Unibo.apk';
 const AZURE_APK_BLOB_NAME = 'releases/Unibo-latest.apk';
@@ -392,7 +400,7 @@ async function ensureUserPushTarget({ firebaseUid, token, platform = 'android', 
   try {
     const list = await users.listTargets(appwriteUserId, [Query.limit(25)]);
     existingTargets = Array.isArray(list?.targets) ? list.targets : [];
-  } catch (_) {}
+  } catch (_) { }
 
   const alreadyMatching = existingTargets.find(t => String(t?.providerType || '') === 'push' && t.identifier === token);
   let target = alreadyMatching || null;
@@ -443,9 +451,9 @@ async function ensureUserPushTarget({ firebaseUid, token, platform = 'android', 
       .sort((a, b) => String(b.$updatedAt || b.$createdAt || '').localeCompare(String(a.$updatedAt || a.$createdAt || '')));
     const staleToPrune = otherPushTargets.slice(Math.max(0, MAX_PUSH_TARGETS_PER_USER - 1));
     for (const t of staleToPrune) {
-      await users.deleteTarget(appwriteUserId, t.$id).catch(() => {});
+      await users.deleteTarget(appwriteUserId, t.$id).catch(() => { });
     }
-  } catch (_) {}
+  } catch (_) { }
 
   return { ok: true, mode, appwriteUserId, targetId: target?.$id || targetId, providerId: resolvedProviderId };
 }
@@ -460,7 +468,7 @@ async function removeUserPushTarget({ firebaseUid, token = '' }) {
     for (const t of targets) {
       if (String(t?.providerType || '') !== 'push') continue;
       if (!token || t.identifier === token) {
-        await users.deleteTarget(appwriteUserId, t.$id).catch(() => {});
+        await users.deleteTarget(appwriteUserId, t.$id).catch(() => { });
         removed += 1;
       }
     }
@@ -519,9 +527,9 @@ async function ensureAvatarStorageBucket(endpoint, project, key, bucketId) {
               encryption: !!bucket.encryption,
               antivirus: !!bucket.antivirus
             })
-          }).catch(() => {});
+          }).catch(() => { });
         }
-      } catch (_) {}
+      } catch (_) { }
       _avatarBucketEnsured = true;
       return true;
     }
@@ -547,7 +555,7 @@ async function ensureAvatarStorageBucket(endpoint, project, key, bucketId) {
         return true;
       }
     }
-  } catch (_) {}
+  } catch (_) { }
   return false;
 }
 
@@ -568,13 +576,13 @@ function extractQueryParam(req, name) {
     const parsed = new URL(rawUrl, 'http://localhost');
     const v = parsed.searchParams.get(name);
     if (v) return v.trim();
-  } catch {}
+  } catch { }
   if (req?.queryString) {
     try {
       const sp = new URLSearchParams(String(req.queryString));
       const v = sp.get(name);
       if (v) return v.trim();
-    } catch {}
+    } catch { }
   }
   return '';
 }
@@ -783,7 +791,7 @@ function extractOwnedAzureBlobName(uid = '', prevBlobName = '', prevPhotoUrl = '
           candidates.push(decodeURIComponent(parsed.pathname.slice(prefix.length)));
         }
       }
-    } catch (_) {}
+    } catch (_) { }
   }
   for (const cand of candidates) {
     if (!cand || cand.includes('..') || cand.includes('\\')) continue;
@@ -1282,7 +1290,7 @@ async function serveLatestApkDownload(req, res, { statusOnly = false } = {}) {
         try {
           const auth = await verifyFirebaseToken(bearer);
           if (isAdminAuth(auth)) force = true;
-        } catch (_) {}
+        } catch (_) { }
       }
     }
   }
@@ -1453,7 +1461,7 @@ async function uploadAvatarBase64ToAppwriteStorage(uid = '', dataUrl = '', prevF
   const base = endpoint.replace(/\/$/, '');
   const authHeaders = { 'X-Appwrite-Project': project, 'X-Appwrite-Key': key };
 
-  await ensureAvatarStorageBucket(endpoint, project, key, bucketId).catch(() => {});
+  await ensureAvatarStorageBucket(endpoint, project, key, bucketId).catch(() => { });
 
   const ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg';
   const uidPrefix = crypto.createHash('sha1').update(String(uid || '')).digest('hex').slice(0, 8);
@@ -1479,7 +1487,7 @@ async function uploadAvatarBase64ToAppwriteStorage(uid = '', dataUrl = '', prevF
     fetch(`${base}/storage/buckets/${encodeURIComponent(bucketId)}/files/${encodeURIComponent(prevFileId)}`, {
       method: 'DELETE',
       headers: authHeaders
-    }).catch(() => {});
+    }).catch(() => { });
   }
 
   const avatarRef = `${bucketId}:${fileId}`;
@@ -1543,7 +1551,7 @@ async function syncMediaImageToAppwriteStorage(mediaUrl = '') {
       _avatarRefCache.set(fileId, ref);
       return ref;
     }
-  } catch (_) {}
+  } catch (_) { }
 
   try {
     const controller = new AbortController();
@@ -1573,7 +1581,7 @@ async function syncMediaImageToAppwriteStorage(mediaUrl = '') {
       }
       return ref;
     }
-  } catch (_) {}
+  } catch (_) { }
 
   return '';
 }
@@ -1947,7 +1955,33 @@ export default async ({ req, res, log, error }) => {
     if (path === '/download/apk/status') {
       return await serveLatestApkDownload(req, res, { statusOnly: true });
     }
+    if (path === '/feed/diagnostics') {
+      const bearer = extractBearerFromHeaders(req.headers || {});
+      if (!bearer) return json(req, res, 401, { ok: false, error: 'missing-auth' });
+      try {
+        const auth = await verifyFirebaseToken(bearer);
+        if (!isAdminAuth(auth)) return json(req, res, 403, { ok: false, error: 'forbidden-admin-only' });
+        const feedDb = getFeedDatabaseConfig();
+        let tableCheck = { ok: false, reason: 'not-configured' };
+        try {
+          const store = createAppwriteImpressionStore(makeClient(), feedDb);
+          tableCheck = await store.ensureReady();
+        } catch (e) {
+          tableCheck = { ok: false, reason: String(e?.message || e).slice(0, 140) };
+        }
+        return json(req, res, 200, {
+          ok: true,
+          route: 'feed-diagnostics',
+          database: feedDb,
+          tableCheck,
+          config: loadRankingConfig()
+        });
+      } catch (e) {
+        return json(req, res, 401, { ok: false, error: 'invalid-auth', detail: String(e?.message || e).slice(0, 120) });
+      }
+    }
     const azureCfg = getAzureBlobConfig();
+    const feedDbCfg = getFeedDatabaseConfig();
     return json(req, res, 200, {
       ok: true,
       service: 'unino-appwrite-bridge',
@@ -1958,8 +1992,10 @@ export default async ({ req, res, log, error }) => {
       azureContainer: azureCfg.ready ? azureCfg.container : '',
       azureMediaReady: azureCfg.ready,
       azureMediaContainer: azureCfg.ready ? azureCfg.mediaContainer : '',
+      feedDatabaseId: feedDbCfg.dbId,
       routes: [
         '/push-sync', '/event-sync',
+        '/feed/rank', '/feed/impressions', '/feed/diagnostics',
         '/profile-picture', '/delete-profile-picture', '/upload-avatar', '/avatar/:fileId',
         '/media/upload-url', '/media/upload', '/media/delete', '/media/tour360/:file',
         '/landlord/residence-photo',
@@ -2206,6 +2242,107 @@ export default async ({ req, res, log, error }) => {
       }
       log(`event-sync ${eventType} uid=${auth.uid}`);
       return json(req, res, 200, { ok: true, route: 'event-sync', result: { eventLog, mirror, push } });
+    }
+
+    if (method === 'POST' && path === '/feed/impressions') {
+      if (!checkRateLimit(`feed-imp:${auth.uid}`, 120, 60 * 1000)) {
+        return json(req, res, 429, { ok: false, error: 'rate-limit-exceeded' });
+      }
+      const events = Array.isArray(body.events) ? body.events : [];
+      if (!events.length) {
+        return json(req, res, 200, { ok: true, route: 'feed-impressions', result: { recorded: 0, deduplicated: 0, rejected: 0 } });
+      }
+      try {
+        const cfg = loadRankingConfig();
+        const store = createAppwriteImpressionStore(makeClient());
+        const result = await recordImpressionBatch(store, {
+          userId: auth.uid,
+          sessionId: String(body.sessionId || '').trim(),
+          events,
+          config: cfg.impressions
+        });
+        log(`feed-impressions uid=${auth.uid} recorded=${result.recorded} dedup=${result.deduplicated} rej=${result.rejected}`);
+        return json(req, res, 200, { ok: true, route: 'feed-impressions', result });
+      } catch (impErr) {
+        error(`feed-impressions error uid=${auth.uid}: ${impErr?.message || impErr}`);
+        return json(req, res, 502, {
+          ok: false,
+          route: 'feed-impressions',
+          error: 'impressions-storage-error',
+          detail: String(impErr?.message || impErr).slice(0, 160)
+        });
+      }
+    }
+
+    if (method === 'POST' && path === '/feed/rank') {
+      if (!checkRateLimit(`feed-rank:${auth.uid}`, 90, 60 * 1000)) {
+        return json(req, res, 429, { ok: false, error: 'rate-limit-exceeded' });
+      }
+      const candidates = Array.isArray(body.candidates) ? body.candidates.slice(0, 200) : [];
+      if (!candidates.length) {
+        return json(req, res, 200, {
+          ok: true,
+          route: 'feed-rank',
+          result: { orderedIds: [], hasMore: false, nextExcludeIds: [], poolStats: { eligibleCount: 0, returnedCount: 0 } }
+        });
+      }
+      const candidateIds = candidates.map(c => String(c?.id || '')).filter(Boolean);
+      let exposureCtx = { impressionsByPostId: {}, metricsByPostId: {}, storageReady: false };
+      try {
+        const store = createAppwriteImpressionStore(makeClient());
+        exposureCtx = await loadExposureContextForRanking(store, auth.uid, candidateIds);
+      } catch (e) {
+        exposureCtx = { impressionsByPostId: {}, metricsByPostId: {}, storageReady: false, detail: String(e?.message || e).slice(0, 120) };
+      }
+
+      // If Appwrite DB is cold/unavailable, gracefully merge optional local seen fallback so user still avoids repeats
+      let effectiveImpressions = exposureCtx.impressionsByPostId || {};
+      if (!exposureCtx.storageReady && body.localSeenFallback && typeof body.localSeenFallback === 'object') {
+        effectiveImpressions = {};
+        for (const [pid, entry] of Object.entries(body.localSeenFallback)) {
+          if (!pid || !entry) continue;
+          const cnt = Math.max(0, Math.min(500, Number(entry.v || entry.impressionCount || 0)));
+          if (cnt > 0) {
+            const lastMs = Number(entry.t || 0);
+            effectiveImpressions[pid] = {
+              postId: pid,
+              impressionCount: cnt,
+              lastSeenAt: lastMs > 0 ? new Date(lastMs).toISOString() : null
+            };
+          }
+        }
+      }
+
+      const isAdmin = isAdminAuth(auth);
+      const wantDiag = Boolean(body.includeDiagnostics && isAdmin);
+      const ranked = rankFeed(auth.uid, candidates, {
+        impressionsByPostId: effectiveImpressions,
+        metricsByPostId: exposureCtx.metricsByPostId || {},
+        userProfile: body.userProfile && typeof body.userProfile === 'object' ? body.userProfile : {},
+        interactionProfile: body.interactionProfile && typeof body.interactionProfile === 'object' ? body.interactionProfile : {},
+        lens: String(body.lens || 'all'),
+        sessionId: String(body.sessionId || `s_${Date.now()}`),
+        excludeIds: Array.isArray(body.excludeIds) ? body.excludeIds.slice(0, 500) : [],
+        previousTopIds: Array.isArray(body.previousTopIds) ? body.previousTopIds.slice(0, 30) : [],
+        pageSize: Number(body.pageSize || candidates.length),
+        isRefresh: Boolean(body.isRefresh),
+        isAdmin,
+        includeDiagnostics: wantDiag
+      });
+
+      log(`feed-rank uid=${auth.uid} in=${candidates.length} out=${ranked.orderedIds.length} unseen=${ranked.poolStats.unseenInPool} dbOk=${exposureCtx.storageReady}`);
+      return json(req, res, 200, {
+        ok: true,
+        route: 'feed-rank',
+        result: {
+          orderedIds: ranked.orderedIds,
+          hasMore: ranked.hasMore,
+          nextExcludeIds: ranked.nextExcludeIds,
+          poolStats: ranked.poolStats,
+          storageReady: exposureCtx.storageReady,
+          ...(wantDiag && ranked.diagnostics ? { diagnostics: ranked.diagnostics } : {})
+        }
+      });
     }
 
     return json(req, res, 404, { ok: false, error: 'route-not-found', path });
