@@ -93,8 +93,14 @@ test('index.html, sw.js, and firebase-config.js satisfy Stage 5 APK, offline, pe
   const swSrc = readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
   const fbCfgSrc = readFileSync(new URL('../js/firebase-config.js', import.meta.url), 'utf8');
 
-  assert.match(indexSrc, /js\/app\.js\?v=105/);
-  assert.match(indexSrc, /js\/firebase-config\.js\?v=70/);
+  assert.match(indexSrc, /js\/app\.js\?v=106/);
+  assert.match(indexSrc, /js\/firebase-config\.js\?v=71/);
+  assert.doesNotMatch(appSrc, /localStorage\.setItem\('unibo_campus_dock_dismissed'/, 'Quick dock must never auto-dismiss permanently in localStorage');
+  assert.match(appSrc, /sessionStorage\.getItem\('unibo_campus_dock_dismissed_session'\)/, 'Quick dock dismissal must be session-scoped until next login');
+  const refreshFn = extractFunction(appSrc, 'triggerFeedInstantRefresh');
+  assert.doesNotMatch(refreshFn, /showFeedLoadscreen/, 'Feed refresh must not inject artificial blocking loadscreen delay');
+  assert.match(appSrc, /function recordFeedOutcome\(/, 'Client must emit explicit feed outcome telemetry (like/comment/click/hide/report)');
+  assert.match(appSrc, /function hideFeedPost\(/, 'Client must support explicit negative feedback (hide post)');
   assert.doesNotMatch(indexSrc, /lookerdywane\.workers\.dev/, 'APK links must not point to stale lookerdywane worker');
   assert.match(indexSrc, /https:\/\/69dd474c000ed9db9d03\.fra\.appwrite\.run\/download\/apk/, 'APK links must point to 1-click Azure redirect bridge');
   assert.doesNotMatch(indexSrc, /user-scalable=no/, 'Pinch-to-zoom must not be disabled (WCAG 1.4.4)');

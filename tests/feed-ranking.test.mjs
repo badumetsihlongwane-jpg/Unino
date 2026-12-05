@@ -8,8 +8,11 @@ import {
 } from '../appwrite/bridge-function/feed-ranking-engine.js';
 import {
   buildImpressionRowId,
+  buildEventDedupRowId,
+  buildMetricsRowId,
   recordImpressionBatch
 } from '../appwrite/bridge-function/feed-impressions.js';
+import { createFeedTelemetry } from '../appwrite/bridge-function/feed-telemetry.js';
 
 const NOW = Date.parse('2026-12-05T14:00:00.000Z');
 const hoursAgo = (h) => NOW - h * 3600 * 1000;
@@ -31,41 +34,138 @@ function makePost(id, overrides = {}) {
   };
 }
 
-function makeMemoryImpressionStore() {
+function makeMemoryImpressionStore({ shardCount = 1, simulateAsync = false } = {}) {
   const impressions = new Map();
-  const metrics = new Map();
+  const metricShards = new Map(); // rowId -> row
+  const claimedEvents = new Map(); // rowId -> { userId, eventId, postId, expiresAtMs }
+  const feedback = [];
+
+  const maybeYield = async () => {
+    if (simulateAsync) await Promise.resolve();
+  };
+
+  const pickShard = (postId, hint) => {
+    if (shardCount <= 1) return 0;
+    let sum = 0;
+    const s = `${postId}:${hint || ''}`;
+    for (let i = 0; i < s.length; i++) sum = (sum * 31 + s.charCodeAt(i)) >>> 0;
+    return sum % shardCount;
+  };
+
+  const aggregateMetricsForPost = (postId) => {
+    let found = false;
+    let totalImpressions = 0;
+    let uniqueViewers = 0;
+    let lastImpressionAt = '';
+    let activeShards = 0;
+    for (const row of metricShards.values()) {
+      if (row.postId !== postId) continue;
+      found = true;
+      activeShards += 1;
+      totalImpressions += Number(row.totalImpressions || 0);
+      uniqueViewers += Number(row.uniqueViewers || 0);
+      if (!lastImpressionAt || String(row.lastImpressionAt || '') > lastImpressionAt) {
+        lastImpressionAt = row.lastImpressionAt || lastImpressionAt;
+      }
+    }
+    return found ? { postId, totalImpressions, uniqueViewers, lastImpressionAt, activeShards } : null;
+  };
+
   return {
     impressions,
-    metrics,
+    metricShards,
+    claimedEvents,
+    feedback,
     async ensureReady() { return { ok: true }; },
-    async getImpression(userId, postId) {
-      return impressions.get(buildImpressionRowId(userId, postId)) || null;
+    async claimEventId(userId, eventId, postId, nowMs) {
+      const key = buildEventDedupRowId(userId, eventId);
+      const existing = claimedEvents.get(key);
+      if (existing && existing.expiresAtMs > nowMs) return false;
+      // Atomic synchronous claim before yielding (mirrors Appwrite unique $id createDocument 201 vs 409)
+      claimedEvents.set(key, { userId, eventId, postId, expiresAtMs: nowMs + 72 * 3600 * 1000 });
+      await maybeYield();
+      return true;
     },
-    async upsertImpression(userId, postId, data) {
+    async getImpression(userId, postId) {
+      await maybeYield();
+      const row = impressions.get(buildImpressionRowId(userId, postId));
+      return row ? { ...row } : null;
+    },
+    async tryCreateFirstImpression(userId, postId, data) {
       const key = buildImpressionRowId(userId, postId);
+      if (impressions.has(key)) {
+        await maybeYield();
+        return { created: false, conflict: true };
+      }
+      // Atomic synchronous insert before yielding (mirrors Appwrite unique $id HTTP 201 vs 409)
       impressions.set(key, { $id: key, ...data });
-      return impressions.get(key);
+      await maybeYield();
+      return { created: true, row: { ...impressions.get(key) } };
+    },
+    async atomicIncrementImpression(userId, postId, { dwellMs = 0, lastSeenAt, lastSessionId, lastEventKey }) {
+      await maybeYield();
+      const key = buildImpressionRowId(userId, postId);
+      const row = impressions.get(key);
+      if (!row) throw Object.assign(new Error('not found'), { code: 404 });
+      row.impressionCount = Number(row.impressionCount || 0) + 1;
+      row.totalDwellMs = Number(row.totalDwellMs || 0) + Number(dwellMs || 0);
+      row.lastDwellMs = Number(dwellMs || 0);
+      row.lastSeenAt = lastSeenAt;
+      row.lastSessionId = lastSessionId;
+      row.lastEventKey = lastEventKey;
+      return { ...row };
     },
     async listUserImpressions(userId) {
+      await maybeYield();
       const out = {};
       for (const row of impressions.values()) {
-        if (row.userId === userId) out[row.postId] = row;
+        if (row.userId === userId) out[row.postId] = { ...row };
       }
       return out;
+    },
+    async atomicAddPostMetrics(postId, { totalDelta = 0, uniqueDelta = 0, nowIso, shardHint = '' }) {
+      const shardIndex = pickShard(postId, shardHint);
+      const rowId = buildMetricsRowId(postId, shardIndex);
+      await maybeYield();
+      // Atomic server-side increment or create-on-first-write (zero read-modify-write loss)
+      const prev = metricShards.get(rowId);
+      if (!prev) {
+        metricShards.set(rowId, {
+          $id: rowId,
+          postId,
+          shardIndex,
+          totalImpressions: Number(totalDelta || 0),
+          uniqueViewers: Number(uniqueDelta || 0),
+          lastImpressionAt: nowIso
+        });
+        return { ok: true, mode: 'created', shardIndex };
+      }
+      prev.totalImpressions += Number(totalDelta || 0);
+      prev.uniqueViewers += Number(uniqueDelta || 0);
+      prev.lastImpressionAt = nowIso;
+      return { ok: true, mode: 'atomic-increment', shardIndex };
     },
     async getMetrics(postId) {
-      return metrics.get(postId) || null;
-    },
-    async upsertMetrics(postId, data) {
-      metrics.set(postId, { ...data });
-      return metrics.get(postId);
+      await maybeYield();
+      return aggregateMetricsForPost(postId);
     },
     async listPostMetrics(postIds) {
+      await maybeYield();
       const out = {};
       for (const id of postIds) {
-        if (metrics.has(id)) out[id] = metrics.get(id);
+        const agg = aggregateMetricsForPost(id);
+        if (agg) out[id] = agg;
       }
       return out;
+    },
+    async recordFeedbackOutcome(payload) {
+      await maybeYield();
+      feedback.push({ ...payload });
+      return { recorded: true, row: payload };
+    },
+    async listUserFeedback(userId) {
+      await maybeYield();
+      return feedback.filter(f => f.userId === userId);
     }
   };
 }
@@ -497,6 +597,236 @@ test('Phase 8: Bridge /feed/rank returns diagnostics ONLY to admins and strips t
     for (const field of ['postId', 'totalScore', 'freshness', 'exposurePenalty', 'interest', 'engagement', 'diversityAdjustment', 'impressionCount', 'likedByUser']) {
       assert.ok(Object.prototype.hasOwnProperty.call(d0, field), `Missing diagnostic field ${field}`);
     }
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+// ─── Production Hardening Req #1, #2, #3, #9: Concurrent impression submissions (same user, same post) ───
+test('Req #9a: Concurrent duplicate impression batches for the same user & post never double-count', async () => {
+  const store = makeMemoryImpressionStore({ simulateAsync: true });
+  const telemetry = createFeedTelemetry();
+
+  // Fire 5 simultaneous identical batches + 3 concurrent different-eventId batches inside same session
+  const runs = await Promise.all([
+    ...Array.from({ length: 5 }, () => recordImpressionBatch(store, {
+      userId: 'user_race',
+      sessionId: 'sess_race',
+      nowMs: NOW,
+      telemetry,
+      events: [{ postId: 'post_race', eventId: 'ev_same_1', visibleRatio: 0.9, visibleMs: 1400 }]
+    })),
+    ...Array.from({ length: 3 }, (_, idx) => recordImpressionBatch(store, {
+      userId: 'user_race',
+      sessionId: 'sess_race',
+      nowMs: NOW + 100,
+      telemetry,
+      events: [{ postId: 'post_race', eventId: `ev_other_${idx}`, visibleRatio: 0.9, visibleMs: 1400 }]
+    }))
+  ]);
+
+  const totalRecorded = runs.reduce((acc, r) => acc + r.recorded, 0);
+  assert.equal(totalRecorded, 1, 'Exactly ONE concurrent impression must be recorded for the same session');
+
+  const row = await store.getImpression('user_race', 'post_race');
+  const metrics = await store.getMetrics('post_race');
+  assert.equal(row.impressionCount, 1);
+  assert.equal(metrics.totalImpressions, 1);
+  assert.equal(metrics.uniqueViewers, 1, 'uniqueViewers must be strictly 1 under concurrent races');
+});
+
+// ─── Production Hardening Req #2, #3, #4, #9: Simultaneous first-time viewers + sharded hot-row protection ───
+test('Req #9b: Simultaneous first-time viewers increment uniqueViewers & totalImpressions with zero lost updates (including sharded hot-row mode)', async () => {
+  const store = makeMemoryImpressionStore({ shardCount: 4, simulateAsync: true });
+  const viewers = ['u1', 'u2', 'u3', 'u4', 'u5', 'u6', 'u7', 'u8'];
+
+  await Promise.all(viewers.map((uid, i) =>
+    recordImpressionBatch(store, {
+      userId: uid,
+      sessionId: `s_${uid}`,
+      nowMs: NOW + i * 50,
+      events: [{ postId: 'viral_post_1', eventId: `ev_${uid}_1`, visibleRatio: 0.85, visibleMs: 1200 }]
+    })
+  ));
+
+  const metrics = await store.getMetrics('viral_post_1');
+  assert.equal(metrics.uniqueViewers, 8, 'All 8 simultaneous first-time viewers must be counted');
+  assert.equal(metrics.totalImpressions, 8, 'All 8 simultaneous impressions must be counted');
+  assert.ok(metrics.activeShards >= 2, 'Sharded hot-row mode should distribute writes across multiple shards');
+
+  // Now 3 of those users view again 15 minutes later -> totalImpressions = 11, uniqueViewers STILL 8
+  await Promise.all(viewers.slice(0, 3).map(uid =>
+    recordImpressionBatch(store, {
+      userId: uid,
+      sessionId: `s_${uid}_2`,
+      nowMs: NOW + 15 * 60 * 1000,
+      events: [{ postId: 'viral_post_1', eventId: `ev_${uid}_2`, visibleRatio: 0.85, visibleMs: 1200 }]
+    })
+  ));
+
+  const afterMetrics = await store.getMetrics('viral_post_1');
+  assert.equal(afterMetrics.uniqueViewers, 8, 'Repeat views must NEVER re-increment uniqueViewers');
+  assert.equal(afterMetrics.totalImpressions, 11);
+});
+
+// ─── Production Hardening Req #1 & #9: Delayed event retries after newer sessions ───
+test('Req #9c: Delayed retry of an old eventId 20 minutes later (after newer sessions overwrote lastEventKey) is STILL deduplicated', async () => {
+  const store = makeMemoryImpressionStore({ simulateAsync: true });
+
+  // Session 1: event ev_old_1
+  const r1 = await recordImpressionBatch(store, {
+    userId: 'user_retry',
+    sessionId: 'sess_1',
+    nowMs: NOW,
+    events: [{ postId: 'post_retry', eventId: 'ev_old_1', visibleRatio: 0.8, visibleMs: 1500 }]
+  });
+  assert.equal(r1.recorded, 1);
+
+  // Session 2 (10 minutes later): event ev_new_2 overwrites lastEventKey on post_impressions
+  const r2 = await recordImpressionBatch(store, {
+    userId: 'user_retry',
+    sessionId: 'sess_2',
+    nowMs: NOW + 10 * 60 * 1000,
+    events: [{ postId: 'post_retry', eventId: 'ev_new_2', visibleRatio: 0.8, visibleMs: 1500 }]
+  });
+  assert.equal(r2.recorded, 1);
+
+  // Delayed network retry of Session 1's ev_old_1 arrives 20 minutes later!
+  // Because claimEventId persists unique eventIds for 72h, this MUST be deduplicated even though lastEventKey is now ev_new_2!
+  const delayed = await recordImpressionBatch(store, {
+    userId: 'user_retry',
+    sessionId: 'sess_1',
+    nowMs: NOW + 20 * 60 * 1000,
+    events: [{ postId: 'post_retry', eventId: 'ev_old_1', visibleRatio: 0.8, visibleMs: 1500 }]
+  });
+  assert.equal(delayed.recorded, 0, 'Delayed event retry must NEVER double-count');
+  assert.equal(delayed.deduplicated, 1);
+  assert.equal(delayed.results[0].status, 'deduplicated-event-id');
+
+  const row = await store.getImpression('user_retry', 'post_retry');
+  assert.equal(row.impressionCount, 2);
+});
+
+// ─── Production Hardening Req #6 & #9: Cross-DB consistency with deleted Firestore posts ───
+test('Req #9d: Orphaned Appwrite impressions/metrics for deleted Firestore posts never surface deleted posts or throw', () => {
+  const activePost = makePost('live_1', { createdAt: hoursAgo(2) });
+  const deletedPost = makePost('deleted_ghost', { deleted: true, createdAt: minsAgo(5) });
+
+  // Appwrite still has impressions/metrics for deleted_ghost and another already-purged post_gone_404
+  const result = rankFeed('user_a', [activePost, deletedPost], {
+    nowMs: NOW,
+    impressionsByPostId: {
+      deleted_ghost: { userId: 'user_a', postId: 'deleted_ghost', impressionCount: 2, lastSeenAt: new Date(hoursAgo(1)).toISOString() },
+      post_gone_404: { userId: 'user_a', postId: 'post_gone_404', impressionCount: 1, lastSeenAt: new Date(hoursAgo(1)).toISOString() }
+    },
+    metricsByPostId: {
+      deleted_ghost: { postId: 'deleted_ghost', totalImpressions: 500, uniqueViewers: 300 },
+      post_gone_404: { postId: 'post_gone_404', totalImpressions: 20, uniqueViewers: 10 }
+    }
+  });
+
+  assert.deepEqual(result.orderedIds, ['live_1']);
+});
+
+// ─── Production Hardening Req #7: Explicit negative feedback (hide/dismiss) vs passive scroll-past ───
+test('Req #7: Explicit hide removes post and penalizes topic/author significantly stronger than passive scroll-past', async () => {
+  const store = makeMemoryImpressionStore();
+  await store.recordFeedbackOutcome({
+    userId: 'user_fb',
+    postId: 'post_hidden',
+    outcomeType: 'hide',
+    authorId: 'author_spam',
+    primaryTopic: 'crypto',
+    category: 'general',
+    nowIso: new Date(NOW).toISOString()
+  });
+
+  const feedbackRows = await store.listUserFeedback('user_fb');
+  const posts = [
+    makePost('post_hidden', { authorId: 'author_spam', hashTags: ['crypto'], createdAt: hoursAgo(1) }),
+    makePost('post_same_hidden_topic', { authorId: 'author_spam', hashTags: ['crypto'], createdAt: hoursAgo(2) }),
+    makePost('post_scroll_past_topic', { authorId: 'author_mild', hashTags: ['sports'], createdAt: hoursAgo(2) }),
+    makePost('post_previously_scrolled', { authorId: 'author_mild', hashTags: ['sports'], createdAt: hoursAgo(10) })
+  ];
+
+  const result = rankFeed('user_fb', posts, {
+    nowMs: NOW,
+    feedbackRows,
+    impressionsByPostId: {
+      // Passively scrolled past sports post twice (no hide)
+      post_previously_scrolled: { userId: 'user_fb', postId: 'post_previously_scrolled', impressionCount: 2, lastSeenAt: new Date(hoursAgo(4)).toISOString() }
+    },
+    isAdmin: true,
+    includeDiagnostics: true
+  });
+
+  assert.ok(!result.orderedIds.includes('post_hidden'), 'Explicitly hidden post must be completely filtered out');
+  const hiddenTopicDiag = result.diagnostics.find(d => d.postId === 'post_same_hidden_topic');
+  const scrollTopicDiag = result.diagnostics.find(d => d.postId === 'post_scroll_past_topic');
+  assert.ok(hiddenTopicDiag.interest < scrollTopicDiag.interest - 15, 'Explicit hide must penalize author/topic far stronger than passive scroll-past');
+  assert.ok(result.orderedIds.indexOf('post_scroll_past_topic') < result.orderedIds.indexOf('post_same_hidden_topic'));
+});
+
+// ─── Production Hardening Req #5 & #8: Operational telemetry & /feed/feedback + /feed/diagnostics routes ───
+test('Req #8: Bridge /feed/diagnostics exposes operational monitoring strictly to Admin and /feed/feedback validates outcomes', async () => {
+  const origFetch = globalThis.fetch;
+  const makeRes = () => {
+    const out = { status: 0, headers: {}, body: null };
+    return { out, send(body, status = 200, headers = {}) { out.status = status; out.headers = headers; out.body = body; return out; } };
+  };
+
+  try {
+    // 1. Non-admin cannot access /feed/diagnostics (403)
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('identitytoolkit.googleapis.com')) {
+        return new Response(JSON.stringify({ users: [{ localId: 'stu_99', email: '87654321@mynwu.ac.za', emailVerified: true }] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ documents: [] }), { status: 200 });
+    };
+    const nonAdminDiag = makeRes();
+    await handler({
+      req: { method: 'GET', path: '/feed/diagnostics', headers: { authorization: 'Bearer stu-tok' } },
+      res: nonAdminDiag,
+      log: () => {},
+      error: () => {}
+    });
+    assert.equal(nonAdminDiag.out.status, 403);
+
+    // 2. Invalid feedback outcomeType returns 400
+    const badFb = makeRes();
+    await handler({
+      req: {
+        method: 'POST',
+        path: '/feed/feedback',
+        headers: { authorization: 'Bearer stu-tok' },
+        body: { postId: 'p1', outcomeType: 'invalid_action' }
+      },
+      res: badFb,
+      log: () => {},
+      error: () => {}
+    });
+    assert.equal(badFb.out.status, 400);
+
+    // 3. Admin GET /feed/diagnostics returns operational telemetry (latency, duplicateRate, dbConsumption, scoreDistribution)
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('identitytoolkit.googleapis.com')) {
+        return new Response(JSON.stringify({ users: [{ localId: 'adm_1', email: 'admin@mynwu.ac.za', emailVerified: false }] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ documents: [] }), { status: 200 });
+    };
+    const adminDiag = makeRes();
+    await handler({
+      req: { method: 'GET', path: '/feed/diagnostics', headers: { authorization: 'Bearer adm-tok' } },
+      res: adminDiag,
+      log: () => {},
+      error: () => {}
+    });
+    assert.equal(adminDiag.out.status, 200);
+    const body = JSON.parse(adminDiag.out.body);
+    assert.ok(body.telemetry && body.telemetry.impressions && body.telemetry.ranking && body.telemetry.dbConsumption);
+    assert.ok(typeof body.telemetry.impressions.duplicateRate === 'number');
+    assert.ok(typeof body.telemetry.ranking.latencyMs.p95 === 'number');
+    assert.ok(typeof body.telemetry.dbConsumption.atomicIncrements === 'number');
   } finally {
     globalThis.fetch = origFetch;
   }

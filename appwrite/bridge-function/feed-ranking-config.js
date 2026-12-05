@@ -48,8 +48,11 @@ export const DEFAULT_RANKING_CONFIG = Object.freeze({
     friendAuthorBoost: 12,
     sameMajorBoost: 7,
     nearbyMaxBoost: 8,
-    // Small penalty when user repeatedly scrolls past a topic/author without engaging
-    scrollPastPenaltyWeight: 4,
+    // Gentle penalty for passive scroll-past vs strong penalty for explicit negative feedback (hide/dismiss/report)
+    scrollPastPenaltyWeight: 3,
+    explicitNegativeTopicWeight: 14,
+    explicitNegativeAuthorWeight: 18,
+    explicitPositiveOutcomeWeight: 5,
     maxInterestScore: 38
   },
 

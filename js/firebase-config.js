@@ -127,3 +127,4 @@ window.UNINO_APPWRITE_EVENT_SYNC_URLS = window.UNINO_APPWRITE_EVENT_SYNC_URLS ||
 );
 window.UNINO_APPWRITE_FEED_RANK_URL = window.UNINO_APPWRITE_FEED_RANK_URL || (appwriteBridgeBase ? `${appwriteBridgeBase}/feed/rank` : '');
 window.UNINO_APPWRITE_FEED_IMPRESSIONS_URL = window.UNINO_APPWRITE_FEED_IMPRESSIONS_URL || (appwriteBridgeBase ? `${appwriteBridgeBase}/feed/impressions` : '');
+window.UNINO_APPWRITE_FEED_FEEDBACK_URL = window.UNINO_APPWRITE_FEED_FEEDBACK_URL || (appwriteBridgeBase ? `${appwriteBridgeBase}/feed/feedback` : '');

@@ -128,6 +128,11 @@ export function isCandidateEligibleForUser(post, userId, context = {}) {
     : new Set(Array.isArray(context.userProfile?.blockedUsers) ? context.userProfile.blockedUsers : []);
   if (!isOwn && post.authorId && blockedSet.has(post.authorId)) return false;
 
+  const hiddenPostSet = context.hiddenPostIdsSet instanceof Set
+    ? context.hiddenPostIdsSet
+    : new Set(Array.isArray(context.hiddenPostIds) ? context.hiddenPostIds : []);
+  if (hiddenPostSet.has(String(post.id))) return false;
+
   const friendsSet = context.friendsSet instanceof Set
     ? context.friendsSet
     : new Set(Array.isArray(context.userProfile?.friends) ? context.userProfile.friends : []);
@@ -162,12 +167,32 @@ export function buildUserInteractionProfile(userId, candidatePosts = [], context
   const likedCategories = new Map();
   const scrolledPastTopics = new Map();
   const scrolledPastAuthors = new Map();
+  const explicitNegativeTopics = new Map();
+  const explicitNegativeAuthors = new Map();
+  const explicitPositiveTopics = new Map();
+  const hiddenPostIds = new Set(Array.isArray(external.hiddenPostIds) ? external.hiddenPostIds : []);
   const likedPostIds = new Set(Array.isArray(external.likedPostIds) ? external.likedPostIds : []);
 
   const bump = (map, key, amount = 1) => {
     if (!key) return;
     map.set(key, (map.get(key) || 0) + amount);
   };
+
+  // Ingest persisted recommendation outcomes (explicit clicks/likes/comments vs explicit hides/dismissals)
+  for (const fb of (Array.isArray(context.feedbackRows) ? context.feedbackRows : [])) {
+    const outType = normStr(fb?.outcomeType);
+    const topic = normStr(fb?.primaryTopic);
+    const author = String(fb?.authorId || '').trim();
+    const pid = String(fb?.postId || '').trim();
+    if (outType === 'hide' || outType === 'dismiss' || outType === 'report') {
+      if (pid) hiddenPostIds.add(pid);
+      if (topic) bump(explicitNegativeTopics, topic, 1);
+      if (author && author !== userId) bump(explicitNegativeAuthors, author, 1);
+    } else if (outType === 'click' || outType === 'comment' || outType === 'like') {
+      if (topic) bump(explicitPositiveTopics, topic, 1);
+      if (author && author !== userId) bump(likedAuthors, author, 0.5);
+    }
+  }
 
   // Merge any persisted/passed historical affinities
   for (const [k, v] of Object.entries(external.likedModules || {})) bump(likedModules, String(k).toUpperCase(), Number(v) || 1);
@@ -219,6 +244,10 @@ export function buildUserInteractionProfile(userId, candidatePosts = [], context
     likedCategories,
     scrolledPastTopics,
     scrolledPastAuthors,
+    explicitNegativeTopics,
+    explicitNegativeAuthors,
+    explicitPositiveTopics,
+    hiddenPostIds,
     likedPostIds
   };
 }
@@ -271,6 +300,9 @@ export function extractCandidateFeatures(post, interactionProfile, context = {})
   const likedCategoryAffinity = Math.min(3, interactionProfile.likedCategories.get(category) || 0);
   const scrollPastTopicCount = interactionProfile.scrolledPastTopics.get(primaryTopic) || 0;
   const scrollPastAuthorCount = (!post.isAnonymous && post.authorId) ? (interactionProfile.scrolledPastAuthors.get(post.authorId) || 0) : 0;
+  const explicitNegativeTopicCount = interactionProfile.explicitNegativeTopics?.get(primaryTopic) || 0;
+  const explicitNegativeAuthorCount = (!post.isAnonymous && post.authorId) ? (interactionProfile.explicitNegativeAuthors?.get(post.authorId) || 0) : 0;
+  const explicitPositiveTopicCount = interactionProfile.explicitPositiveTopics?.get(primaryTopic) || 0;
 
   const isFriendAuthor = !post.isAnonymous && Boolean(post.authorId) && interactionProfile.friends.has(post.authorId);
   const sameMajor = Boolean(interactionProfile.major && post.authorMajor && normStr(post.authorMajor) === interactionProfile.major);
@@ -307,6 +339,9 @@ export function extractCandidateFeatures(post, interactionProfile, context = {})
     likedCategoryAffinity,
     scrollPastTopicCount,
     scrollPastAuthorCount,
+    explicitNegativeTopicCount,
+    explicitNegativeAuthorCount,
+    explicitPositiveTopicCount,
     isFriendAuthor,
     sameMajor,
     nearbyScore,
@@ -386,9 +421,15 @@ export const deterministicScorer = {
       if (f.sameMajor) rawInterest += cfg.interest.sameMajorBoost;
       rawInterest += Math.min(cfg.interest.nearbyMaxBoost, f.nearbyScore * 1.6);
 
-      // Gentle penalty if user repeatedly scrolled past this topic/author without engaging
-      const scrollPastPen = Math.min(10, (Math.max(0, f.scrollPastTopicCount - 1) + Math.max(0, f.scrollPastAuthorCount - 1)) * cfg.interest.scrollPastPenaltyWeight);
-      const interest = Math.min(cfg.interest.maxInterestScore, Math.max(-10, rawInterest - scrollPastPen));
+      // Gentle penalty for passive scroll-past vs strong penalty for explicit negative feedback (hide/dismiss/report)
+      const scrollPastPen = Math.min(8, (Math.max(0, f.scrollPastTopicCount - 1) + Math.max(0, f.scrollPastAuthorCount - 1)) * cfg.interest.scrollPastPenaltyWeight);
+      const explicitNegPen = Math.min(
+        40,
+        f.explicitNegativeTopicCount * (cfg.interest.explicitNegativeTopicWeight || 14) +
+        f.explicitNegativeAuthorCount * (cfg.interest.explicitNegativeAuthorWeight || 18)
+      );
+      const explicitPosBoost = Math.min(12, f.explicitPositiveTopicCount * (cfg.interest.explicitPositiveOutcomeWeight || 5));
+      const interest = Math.min(cfg.interest.maxInterestScore, Math.max(-40, rawInterest + explicitPosBoost - scrollPastPen - explicitNegPen));
 
       // 4. Engagement quality (strictly capped so viral posts never bury unseen posts)
       const weightedEng = (
@@ -535,8 +576,15 @@ export function createFeedRanker({
       const excludeSet = new Set(Array.isArray(context.excludeIds) ? context.excludeIds.map(String) : []);
       const friendsSet = new Set(Array.isArray(context.userProfile?.friends) ? context.userProfile.friends : []);
       const blockedUsersSet = new Set(Array.isArray(context.userProfile?.blockedUsers) ? context.userProfile.blockedUsers : []);
+      const hiddenPostIdsSet = new Set(Array.isArray(context.hiddenPostIds) ? context.hiddenPostIds.map(String) : []);
+      for (const fb of (Array.isArray(context.feedbackRows) ? context.feedbackRows : [])) {
+        const t = normStr(fb?.outcomeType);
+        if ((t === 'hide' || t === 'dismiss' || t === 'report') && fb?.postId) {
+          hiddenPostIdsSet.add(String(fb.postId));
+        }
+      }
 
-      // 1. Deduplicate candidate IDs, exclude already-paginated IDs, and enforce privacy/moderation rules
+      // 1. Deduplicate candidate IDs, exclude already-paginated IDs, and enforce privacy/moderation/hide rules
       const seenCandidateIds = new Set();
       const eligible = [];
       for (const post of (Array.isArray(candidatePosts) ? candidatePosts : [])) {
@@ -544,7 +592,7 @@ export function createFeedRanker({
         const pid = String(post.id);
         if (seenCandidateIds.has(pid) || excludeSet.has(pid)) continue;
         seenCandidateIds.add(pid);
-        if (!isCandidateEligibleForUser(post, userId, { ...context, nowMs, friendsSet, blockedUsersSet })) continue;
+        if (!isCandidateEligibleForUser(post, userId, { ...context, nowMs, friendsSet, blockedUsersSet, hiddenPostIdsSet })) continue;
         eligible.push(post);
       }
 
@@ -602,7 +650,8 @@ export function createFeedRanker({
         posts: orderedPosts,
         hasMore,
         nextExcludeIds: [...excludeSet, ...orderedIds],
-        poolStats
+        poolStats,
+        _scoredItems: sliced
       };
 
       // Phase 8: Development / Admin-only ranking diagnostics (NEVER included unless explicitly authorized)

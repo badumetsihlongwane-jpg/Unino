@@ -3056,6 +3056,7 @@ async function reactToPost(postId, emoji, source = 'feed') {
       nextReaction: result.nextReaction || '',
       reactedAt: Date.now()
     }).catch(() => { });
+    if (result.nextReaction) recordFeedOutcome(postId, 'like', localPost);
     if (result.nextReaction && result.before.authorId && result.before.authorId !== state.user?.uid) {
       addNotification(result.before.authorId, 'like', 'reacted to your post', { postId });
     }
@@ -4340,6 +4341,65 @@ let _impressionQueue = new Map();
 let _impressionRecordedInSession = new Set();
 let _impressionDwellTimers = new Map();
 let _impressionFlushTimer = null;
+let _impressionEventSeq = 0;
+let _feedNewestCreatedMs = 0;
+const HIDDEN_POSTS_STORAGE_KEY = 'unibo_hidden_posts_v1';
+
+function getLocalHiddenPostIds() {
+  try {
+    const arr = JSON.parse(localStorage.getItem(HIDDEN_POSTS_STORAGE_KEY) || '[]');
+    return Array.isArray(arr) ? arr : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+function addLocalHiddenPostId(postId) {
+  if (!postId) return;
+  try {
+    const next = Array.from(new Set([...getLocalHiddenPostIds(), String(postId)])).slice(-200);
+    localStorage.setItem(HIDDEN_POSTS_STORAGE_KEY, JSON.stringify(next));
+  } catch (_) { }
+}
+
+function recordFeedOutcome(postId, outcomeType, postObj = null) {
+  if (!postId || !outcomeType || !navigator.onLine || !auth?.currentUser || !state.user?.uid || state.user.isDemo || state.user.isCachedOfflineStub) return;
+  if (window.UNIBO_LAUNCH_SHOWCASE?.isShowcaseId?.(postId)) return;
+  const fbUrl = window.UNINO_APPWRITE_FEED_FEEDBACK_URL || 'https://69dd474c000ed9db9d03.fra.appwrite.run/feed/feedback';
+  const post = postObj || getLocalPostById(postId) || {};
+  const rankPosition = Math.max(0, (state.posts || []).findIndex(p => p.id === postId) + 1);
+  const modules = normalizeModules(post.moduleTags || []);
+  const tags = getPostHashTags(post);
+  const primaryTopic = modules[0] ? `mod:${modules[0]}` : (tags[0] ? `tag:${tags[0]}` : '');
+  postToAppwriteBridge(fbUrl, {
+    postId,
+    outcomeType,
+    authorId: post.isAnonymous ? '' : (post.authorId || ''),
+    primaryTopic,
+    category: post.category || '',
+    sessionId: _feedSessionId,
+    rankPosition
+  }, 8000).catch(() => { });
+}
+
+function hideFeedPost(postId, outcomeType = 'hide') {
+  if (!postId) return;
+  closeModal();
+  const post = getLocalPostById(postId);
+  addLocalHiddenPostId(postId);
+  recordFeedOutcome(postId, outcomeType, post);
+  state.posts = (state.posts || []).filter(p => p.id !== postId);
+  saveCachedFeedSnapshot(state.posts);
+  const card = document.getElementById(`post-${postId}`);
+  if (card) {
+    card.style.transition = 'opacity 0.18s ease, transform 0.18s ease';
+    card.style.opacity = '0';
+    card.style.transform = 'scale(0.98)';
+    setTimeout(() => card.remove(), 190);
+  }
+  toast("Post hidden — we'll show less like this");
+}
+window.hideFeedPost = hideFeedPost;
 
 function sessionSeed(postId) {
   const key = postId + '_' + _feedRefreshEpoch;
@@ -4369,9 +4429,12 @@ function queueServerImpression(postId, { visibleMs = 900, visibleRatio = 0.6 } =
   _impressionRecordedInSession.add(postId);
   markPostSeen(postId);
 
+  _impressionEventSeq += 1;
+  const eventId = `ie_${_feedSessionId}_${postId}_${_impressionEventSeq}`;
   _impressionQueue.set(postId, {
     postId,
-    eventKey: `${_feedSessionId}:${postId}`,
+    eventId,
+    eventKey: eventId,
     visibleMs: Math.max(850, Math.round(Number(visibleMs) || 900)),
     visibleRatio: Math.min(1, Math.max(0.5, Number(visibleRatio) || 0.6)),
     seenAt: new Date().toISOString()
@@ -6122,6 +6185,8 @@ function clearOfflineSessionCache() {
     localStorage.removeItem(CURATED_TIMETABLE_KEY);
     localStorage.removeItem(DM_LIST_STORAGE_KEY);
     localStorage.removeItem(USER_IDENTITY_CACHE_KEY);
+    sessionStorage.removeItem('unibo_campus_dock_dismissed_session');
+    _feedNewestCreatedMs = 0;
   } catch (_) { }
   try {
     _dmConvoDocCache.clear();
@@ -6202,7 +6267,7 @@ function patchVisibleFeedPostCardsInPlace(freshPosts = [], uid = '') {
 function saveCachedFeedSnapshot(posts = []) {
   if (!Array.isArray(posts) || !posts.length || state.user?.isDemo) return;
   try {
-    const compact = posts.slice(0, 25).map(p => {
+    const compact = posts.slice(0, 45).map(p => {
       const resolvedAuth = (!p.isAnonymous && p.authorId)
         ? getResolvedUserIdentity(p.authorId, p.authorName || 'Student', p.authorPhoto || null)
         : null;
@@ -6956,6 +7021,7 @@ function initAuth() {
     if (!isStudentEmail(email)) return toast('Enter a valid 7 or 8-digit NWU student email (e.g. 12345678@mynwu.ac.za)');
     btn.disabled = true; btn.innerHTML = '<span class="inline-spinner"></span>';
     try {
+      try { sessionStorage.removeItem('unibo_campus_dock_dismissed_session'); } catch (_) { }
       await auth.signInWithEmailAndPassword(email, pass);
     }
     catch (err) { toast(friendlyErr(err.code)); btn.disabled = false; btn.textContent = 'Log In'; }
@@ -8993,9 +9059,23 @@ function clearFeedPostFocus(event, postId) {
 
 let _lastFeedTopPostIds = new Set();
 
+function getPostCreatedAtMs(post = {}) {
+  const raw = post?.createdAt;
+  if (!raw) return 0;
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw > 1e12 ? raw : raw * 1000;
+  if (typeof raw.toDate === 'function') {
+    const d = raw.toDate();
+    return d ? d.getTime() : 0;
+  }
+  if (typeof raw.seconds === 'number') return raw.seconds * 1000;
+  const parsed = Date.parse(String(raw));
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
 function isFeedPostVisibleToCurrentUser(post = {}, uid = state.user?.uid || '', friendsList = state.profile?.friends || []) {
   if (!post || !post.id) return false;
   if (post.deleted === true || post.isDeleted === true || post.hidden === true || post.unavailable === true) return false;
+  if (getLocalHiddenPostIds().includes(String(post.id))) return false;
   if (isPostShadowHiddenForViewer(post, uid)) return false;
   const expiry = post.locationPing?.expiresAt?.toDate
     ? post.locationPing.expiresAt.toDate()
@@ -9059,7 +9139,14 @@ async function curateAndRankFeedPosts(posts = [], { forceReorder = false, previo
     }
   });
 
-  await ensureUserContextCache(posts.map(post => post.authorId));
+  // Hydrate missing author contexts without stalling refresh when contexts are already cached
+  const missingAuthors = posts.map(post => post.authorId).filter(aid => aid && !_userContextCache[aid]);
+  if (missingAuthors.length) {
+    await Promise.race([
+      ensureUserContextCache(missingAuthors),
+      new Promise(r => setTimeout(r, forceReorder ? 350 : 900))
+    ]).catch(() => { });
+  }
   const moderatedVisible = posts.filter(post => {
     if (!isFeedPostVisibleToCurrentUser(post, uid, myFriends)) return false;
     if (post.authorId === uid) return true;
@@ -9098,6 +9185,7 @@ async function curateAndRankFeedPosts(posts = [], { forceReorder = false, previo
       }
       const resp = await postToAppwriteBridge(rankUrl, {
         candidates: compactCandidates,
+        hiddenPostIds: getLocalHiddenPostIds(),
         userProfile: {
           modules: normalizeModules(state.profile?.modules || []),
           major: state.profile?.major || '',
@@ -9113,7 +9201,7 @@ async function curateAndRankFeedPosts(posts = [], { forceReorder = false, previo
         isRefresh: !!forceReorder,
         includeDiagnostics: Boolean(_isAdmin && _feedDebugDiagnosticsEnabled),
         localSeenFallback: slimLocalSeen
-      }, 6000);
+      }, forceReorder ? 2800 : 4000);
 
       if (resp.ok) {
         const payload = await resp.json().catch(() => null);
@@ -9259,7 +9347,36 @@ async function loadMoreFeedPosts(btnEl = null) {
     const dedupedMore = rankedMore.filter(p => !existingSet.has(p.id));
     if (dedupedMore.length) {
       state.posts = [...(state.posts || []), ...dedupedMore];
-      renderFeedResults(state.posts);
+      // Seamless append: insert ONLY the new page cards without rebuilding existing DOM or jumping scroll!
+      const el = document.getElementById('feed-posts');
+      const loadWrap = document.getElementById('feed-load-more-wrap');
+      if (el) {
+        const moreVideoPlayers = [];
+        const moreHtml = dedupedMore.map(p => renderSinglePostCardHtml(p, moreVideoPlayers, 'feed')).join('');
+        if (loadWrap) loadWrap.insertAdjacentHTML('beforebegin', moreHtml);
+        else el.insertAdjacentHTML('beforeend', moreHtml);
+        if (!_feedHasMoreFirestore && loadWrap) loadWrap.remove();
+        else if (btnEl) { btnEl.disabled = false; btnEl.textContent = 'Load more posts'; }
+        requestAnimationFrame(() => {
+          moreVideoPlayers.forEach(vp => {
+            const res = initPlayer(vp.id);
+            if (res?.destroy) _activePlayerDestroys.push(res.destroy);
+          });
+          setupFeedVideoLazyLoading();
+          bindPostReactionLongPress(el);
+          if (_feedSeenObserver) {
+            dedupedMore.forEach(p => {
+              const card = document.getElementById(`post-${p.id}`);
+              if (card && !_impressionRecordedInSession.has(p.id)) _feedSeenObserver.observe(card);
+            });
+          }
+        });
+      } else {
+        renderFeedResults(state.posts);
+      }
+    } else if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = 'Load more posts';
     }
   } catch (e) {
     console.warn('loadMoreFeedPosts error:', e);
@@ -9279,16 +9396,11 @@ async function triggerFeedInstantRefresh(btn) {
   }
 
   setChromeCollapsed(false);
-  showFeedLoadscreen('Refreshing feed…', 450);
 
   const contentEl = document.getElementById('content');
-  if (contentEl) {
-    contentEl.style.scrollBehavior = 'auto';
-    contentEl.scrollTop = 0;
+  if (contentEl && contentEl.scrollTop > 0) {
+    try { contentEl.scrollTo({ top: 0, behavior: 'smooth' }); } catch (_) { contentEl.scrollTop = 0; }
     _feedScrollTop = 0;
-    requestAnimationFrame(() => {
-      contentEl.style.scrollBehavior = '';
-    });
   }
 
   // Snapshot the currently displayed top posts so refresh rotates fresh posts to the top
@@ -9341,6 +9453,7 @@ async function triggerFeedInstantRefresh(btn) {
     const activePosts = freshDocs.filter(post => isFeedPostVisibleToCurrentUser(post, uid, myFriends));
     const ranked = await curateAndRankFeedPosts(activePosts, { forceReorder: true, previousTopIds: _lastFeedTopPostIds, lens: _feedLens });
     state.posts = ranked;
+    _feedNewestCreatedMs = Math.max(_feedNewestCreatedMs, ...ranked.map(getPostCreatedAtMs));
     saveCachedFeedSnapshot(ranked);
     renderFeedResults(state.posts);
   } catch (err) {
@@ -9352,19 +9465,17 @@ async function triggerFeedInstantRefresh(btn) {
     }
   }
 
-  setTimeout(() => {
-    _feedIsRefreshing = false;
-    hideFeedLoadscreen();
-    if (existingBanner) {
-      existingBanner.className = 'feed-refresh-banner is-done';
-      existingBanner.innerHTML = '<span>✓ Feed updated</span>';
-      setTimeout(() => {
-        existingBanner.style.opacity = '0';
-        existingBanner.style.transform = 'translateY(-6px)';
-        setTimeout(() => { existingBanner.style.display = 'none'; }, 260);
-      }, 1600);
-    }
-  }, 420);
+  _feedIsRefreshing = false;
+  hideFeedLoadscreen();
+  if (existingBanner) {
+    existingBanner.className = 'feed-refresh-banner is-done';
+    existingBanner.innerHTML = '<span>✓ Feed updated</span>';
+    setTimeout(() => {
+      existingBanner.style.opacity = '0';
+      existingBanner.style.transform = 'translateY(-6px)';
+      setTimeout(() => { existingBanner.style.display = 'none'; }, 240);
+    }, 900);
+  }
 }
 
 let _chromeCollapsed = false;
@@ -10227,7 +10338,7 @@ function renderFeedResults(posts = []) {
 //  FEED — Clean Stream & Interleaved Campus Discovery
 // ══════════════════════════════════════════════════
 function dismissFeedCampusDock() {
-  try { localStorage.setItem('unibo_campus_dock_dismissed', '1'); } catch (_) { }
+  try { sessionStorage.setItem('unibo_campus_dock_dismissed_session', '1'); } catch (_) { }
   document.getElementById('mobile-first-run-dock')?.remove();
 }
 window.dismissFeedCampusDock = dismissFeedCampusDock;
@@ -10250,12 +10361,8 @@ function renderFeed() {
   _feedInlineSuggestedUserIds = new Set();
 
   const schedSnap = getStudentScheduleSnapshot();
-  let dockAlreadySeen = false;
-  try { dockAlreadySeen = localStorage.getItem('unibo_campus_dock_dismissed') === '1'; } catch (_) { }
-  if (!dockAlreadySeen && window.innerWidth < 1024) {
-    // Show once on first launch, then stay clean on subsequent opens
-    try { localStorage.setItem('unibo_campus_dock_dismissed', '1'); } catch (_) { }
-  }
+  let dockDismissedThisSession = false;
+  try { dockDismissedThisSession = sessionStorage.getItem('unibo_campus_dock_dismissed_session') === '1'; } catch (_) { }
   c.style.opacity = '';
   c.innerHTML = `
     <div class="feed-page">
@@ -10309,38 +10416,39 @@ function renderFeed() {
         </div>
       </div>
 
-      <!-- Campus Quick-Dock: Desktop always visible; Mobile first-time welcome strip only -->
-      <div class="campus-quick-dock ${dockAlreadySeen ? 'is-mobile-hidden' : 'is-first-visit'}" id="mobile-first-run-dock" aria-label="Campus quick portals">
-        <button type="button" class="quick-dock-tile is-schedule" onclick="dismissFeedCampusDock();openTimetableModal(state.user?.uid)">
+      <!-- Campus Quick-Dock: Always shown until user clicks × (stays hidden only for current login session) -->
+      ${dockDismissedThisSession ? '' : `
+      <div class="campus-quick-dock is-first-visit" id="mobile-first-run-dock" aria-label="Campus quick portals">
+        <button type="button" class="quick-dock-tile is-schedule" onclick="openTimetableModal(state.user?.uid)">
           <span class="quick-dock-icon">${uiIcon('calendar', 15)}</span>
           <span class="quick-dock-copy">
             <strong>Schedule</strong>
             <small id="feed-dock-schedule-sub">${esc(schedSnap.shortLabel)}</small>
           </span>
         </button>
-        <button type="button" class="quick-dock-tile is-residences" onclick="dismissFeedCampusDock();openResidencesView()">
+        <button type="button" class="quick-dock-tile is-residences" onclick="openResidencesView()">
           <span class="quick-dock-icon">${uiIcon('building', 15)}</span>
           <span class="quick-dock-copy">
             <strong>Residences</strong>
             <small>650 accredited</small>
           </span>
         </button>
-        <button type="button" class="quick-dock-tile is-tour" onclick="dismissFeedCampusDock();openCampus360Viewer()">
+        <button type="button" class="quick-dock-tile is-tour" onclick="openCampus360Viewer()">
           <span class="quick-dock-icon">${uiIcon('eye360', 15)}</span>
           <span class="quick-dock-copy">
             <strong>360° Tour</strong>
             <small>6 aerial scenes</small>
           </span>
         </button>
-        <button type="button" class="quick-dock-tile is-squads" onclick="dismissFeedCampusDock();openMessagesTab('groups')">
+        <button type="button" class="quick-dock-tile is-squads" onclick="openMessagesTab('groups')">
           <span class="quick-dock-icon">${uiIcon('users', 15)}</span>
           <span class="quick-dock-copy">
             <strong>Squads</strong>
             <small>Module groups</small>
           </span>
         </button>
-        <button type="button" class="quick-dock-dismiss" onclick="dismissFeedCampusDock()" aria-label="Hide shortcuts" title="Hide">&times;</button>
-      </div>
+        <button type="button" class="quick-dock-dismiss" onclick="dismissFeedCampusDock()" aria-label="Hide shortcuts" title="Hide until next login">&times;</button>
+      </div>`}
 
       <div id="feed-live-spotlight" class="feed-live-spotlight" style="display:none"></div>
 
@@ -10481,23 +10589,87 @@ function renderFeed() {
       _showingCachedFeed = false;
       const hasPaintedCards = !!document.querySelector('#feed-posts .post-card');
       const prevIdSet = new Set(previousPosts.map(post => post.id));
-      const brandNewPosts = scored.filter(post => !prevIdSet.has(post.id));
+      const seenMap = getSeenPosts();
+      const prevNewestMs = _feedNewestCreatedMs || (previousPosts.length ? Math.max(0, ...previousPosts.map(getPostCreatedAtMs)) : 0);
+      const nextNewestMs = scored.length ? Math.max(prevNewestMs, ...scored.map(getPostCreatedAtMs)) : prevNewestMs;
+
+      // Only count posts that are GENUINELY new (created after newest already-shown post AND never seen before) —
+      // never fake "29 new posts" for older posts that were simply truncated out of the offline cache!
+      const trulyNewPosts = scored.filter(post => {
+        if (prevIdSet.has(post.id)) return false;
+        if (seenMap[post.id]) return false;
+        const createdMs = getPostCreatedAtMs(post);
+        return prevNewestMs > 0 ? createdMs > prevNewestMs : false;
+      });
       const nextIdSet = new Set(scored.map(post => post.id));
       const removedAnyVisible = previousPosts.some(post => !nextIdSet.has(post.id) && !!document.getElementById('post-' + post.id));
 
       saveCachedFeedSnapshot(scored);
       warmAvatarCache(scored.map(p => p.authorPhoto).filter(Boolean));
 
-      // Stable non-disruptive update when feed cards are already on screen:
-      // 1. Same posts (only likes/reactions/comments changed): patch cards in place, zero scroll/video jump.
-      // 2. Brand-new posts arrived while user is already reading cached or live feed:
-      //    keep user's reading position intact and show a sleek "↑ N new posts" pill instead of yanking feed midway!
       const isFreshUserAction = _feedIsRefreshing || _feedAllowImmediateApply;
       const feedAgeMs = _feedRenderedAt ? (Date.now() - _feedRenderedAt) : 0;
-      const userAlreadyReading = hasPaintedCards && ((contentEl?.scrollTop || 0) > 40 || feedAgeMs > 900);
-      const cachedUpgradeAtTop = wasCachedFeed && isNearTop && prevIds !== nextIds;
+      const userAlreadyReading = hasPaintedCards && ((contentEl?.scrollTop || 0) > 24 || feedAgeMs > 1200);
 
-      if (hasPaintedCards && !isFreshUserAction && !cachedUpgradeAtTop && !removedAnyVisible && brandNewPosts.length === 0) {
+      // 1. Seamless cached -> live upgrade (zero visual jump & zero fake "N new posts" pill!):
+      //    - If user is still at top, silently upgrade to the live server-ranked feed.
+      //    - If user already scrolled down into cached cards, keep everything up to their current anchor card
+      //      untouched and splice the intelligently-ranked unseen posts smoothly BELOW the anchor card!
+      if (hasPaintedCards && wasCachedFeed && !isFreshUserAction) {
+        _feedNewestCreatedMs = nextNewestMs;
+        if (contentEl && contentEl.scrollTop >= 24 && anchorCardId) {
+          patchVisibleFeedPostCardsInPlace(scored, uid);
+          const anchorIdx = previousPosts.findIndex(p => p.id === anchorCardId);
+          const lockedPrefix = anchorIdx >= 0 ? previousPosts.slice(0, anchorIdx + 1) : previousPosts.slice(0, 3);
+          const lockedSet = new Set(lockedPrefix.map(p => p.id));
+          const freshTail = scored.filter(p => !lockedSet.has(p.id));
+          const mergedSeamless = [...lockedPrefix, ...freshTail];
+          state.posts = mergedSeamless;
+          saveCachedFeedSnapshot(mergedSeamless);
+          // Replace only DOM cards AFTER the anchor card so scrollTop & visible viewport move 0px!
+          const anchorEl = document.getElementById(`post-${anchorCardId}`);
+          const feedEl = document.getElementById('feed-posts');
+          if (anchorEl && feedEl) {
+            let sibling = anchorEl.nextElementSibling;
+            while (sibling) {
+              const next = sibling.nextElementSibling;
+              sibling.remove();
+              sibling = next;
+            }
+            const tailPlayers = [];
+            const tailHtml = freshTail.map(p => renderSinglePostCardHtml(p, tailPlayers, 'feed')).join('');
+            const loadMoreHtml = (!_feedSearchQuery && _feedHasMoreFirestore && navigator.onLine && freshTail.length > 0)
+              ? `<div id="feed-load-more-wrap" style="padding:14px 0 24px;text-align:center"><button type="button" class="btn-outline btn-sm" onclick="loadMoreFeedPosts(this)">Load more posts</button></div>`
+              : '';
+            anchorEl.insertAdjacentHTML('afterend', tailHtml + loadMoreHtml);
+            requestAnimationFrame(() => {
+              tailPlayers.forEach(vp => {
+                const res = initPlayer(vp.id);
+                if (res?.destroy) _activePlayerDestroys.push(res.destroy);
+              });
+              setupFeedVideoLazyLoading();
+              bindPostReactionLongPress(feedEl);
+              if (_feedSeenObserver) {
+                freshTail.forEach(p => {
+                  const card = document.getElementById(`post-${p.id}`);
+                  if (card && !_impressionRecordedInSession.has(p.id)) _feedSeenObserver.observe(card);
+                });
+              }
+            });
+          }
+          window._lastLikedPost = null;
+          c.style.opacity = '';
+          _feedRestorePendingPaint = false;
+          _pendingFeedScrollRestore = null;
+          ensureDiscoverLoaded();
+          return;
+        }
+        // User is still at the very top: seamlessly apply the intelligently-ranked live feed below!
+      }
+
+      // 2. Live steady-state: no truly new posts & no removed cards -> patch engagement counts in place (0 jump!)
+      if (hasPaintedCards && !isFreshUserAction && !wasCachedFeed && !removedAnyVisible && trulyNewPosts.length === 0) {
+        _feedNewestCreatedMs = nextNewestMs;
         patchVisibleFeedPostCardsInPlace(scored, uid);
         window._lastLikedPost = null;
         c.style.opacity = '';
@@ -10507,10 +10679,11 @@ function renderFeed() {
         return;
       }
 
-      if (hasPaintedCards && !isFreshUserAction && brandNewPosts.length > 0 && (wasCachedFeed || userAlreadyReading)) {
+      // 3. Genuinely new unseen posts arrived while user is scrolled down reading -> show accurate "↑ N new" pill
+      if (hasPaintedCards && !isFreshUserAction && !wasCachedFeed && trulyNewPosts.length > 0 && userAlreadyReading) {
         patchVisibleFeedPostCardsInPlace(scored, uid);
         _pendingFreshFeedPosts = scored;
-        showFeedNewPostsPill(brandNewPosts.length);
+        showFeedNewPostsPill(trulyNewPosts.length);
         window._lastLikedPost = null;
         c.style.opacity = '';
         _feedRestorePendingPaint = false;
@@ -10518,6 +10691,8 @@ function renderFeed() {
         ensureDiscoverLoaded();
         return;
       }
+
+      _feedNewestCreatedMs = nextNewestMs;
 
       _feedAllowImmediateApply = false;
       _pendingFreshFeedPosts = null;
@@ -11715,7 +11890,7 @@ function renderSinglePostCardHtml(post, videoPlayersOut = [], idPrefix = 'feed')
             <div class="post-author-name" ${post.isAnonymous ? `onclick="event.stopPropagation();openAnonPostActionsByPost('${escJs(post.id)}')" style="cursor:pointer"` : `onclick="event.stopPropagation();showUserPreview('${escJs(post.authorId)}')" style="cursor:pointer"`}>${post.isAnonymous ? `${esc(getAnonymousLabelForPost(post))} <span class="anon-whisper-pill">Whisper</span>` : esc(displayAuthorName) + verifiedBadge(post.authorId)}</div>
             <div class="post-meta">${visIcon} <span>${metaParts.join(' · ')}</span></div>
           </div>
-          ${post.authorId === state.user.uid || _isAdmin ? `<button class="icon-btn post-more-btn" onclick="showPostOptions('${escJs(post.id)}')" title="Options" aria-label="Post options" style="margin-left:auto;font-size:18px;color:var(--text-tertiary)">⋯</button>` : ''}
+          <button class="icon-btn post-more-btn" onclick="event.stopPropagation();showPostOptions('${escJs(post.id)}')" title="Options" aria-label="Post options" style="margin-left:auto;font-size:18px;color:var(--text-tertiary)">⋯</button>
         </div>
         ${post.content ? renderExpandablePostContent(post.content, `${idPrefix}-${post.id}`, idPrefix === 'viewer' ? 1200 : 180) : ''}
         ${renderPostModuleTags(post.moduleTags || [])}
@@ -13669,6 +13844,7 @@ async function postComment(postId) {
         createdAt: new Date().toISOString()
       });
       db.collection('posts').doc(postId).update({ commentsCount: FieldVal.increment(1) }).catch(() => { });
+      recordFeedOutcome(postId, 'comment', postData);
       if (postData) addNotification(postData.authorId, 'comment', 'commented on your post', { postId }, { anonymous: commentAnon });
     }
     state.posts = (state.posts || []).map(p => p.id === postId ? { ...p, commentsCount: Number(p.commentsCount || 0) + 1 } : p);
@@ -23795,6 +23971,7 @@ async function viewPost(pid, options = {}) {
 
     const host = document.getElementById('post-viewer-body');
     if (!host) return;
+    recordFeedOutcome(postId, 'click', post);
 
     const viewerPlayers = [];
     const cardHtml = renderSinglePostCardHtml(post, viewerPlayers, 'viewer');
@@ -25865,6 +26042,7 @@ async function submitPostReport(postId) {
       status: 'open'
     });
     notifyAdminOfReport({ postId, reason, reportsCount: 1 });
+    recordFeedOutcome(postId, 'report', post);
     closeModal();
     toast('Post reported — thank you for keeping campus safe.');
   } catch (e) {
@@ -25879,17 +26057,21 @@ function showPostOptions(postId) {
     const post = doc.data();
     const isOwner = post.authorId === state.user.uid;
     const reportsCount = post.reportsCount || 0;
+    const hideBtn = !isOwner
+      ? `<button class="ios-action-btn" onclick="hideFeedPost('${escJs(postId)}','hide')"><span>Not interested / Hide post</span></button>`
+      : '';
     const reportBtn = !isOwner
-      ? `<button class="ios-action-btn" onclick="reportPost('${postId}')"><span style="color:var(--orange)">Report${reportsCount ? ` (${reportsCount})` : ''}</span></button>`
+      ? `<button class="ios-action-btn" onclick="reportPost('${escJs(postId)}')"><span style="color:var(--orange)">Report${reportsCount ? ` (${reportsCount})` : ''}</span></button>`
       : '';
     const deleteBtn = isOwner
-      ? `<button class="ios-action-btn" onclick="confirmDeletePost('${postId}')"><span style="color:var(--red)">Delete Post</span></button>`
+      ? `<button class="ios-action-btn" onclick="confirmDeletePost('${escJs(postId)}')"><span style="color:var(--red)">Delete Post</span></button>`
       : '';
     const adminBtn = _isAdmin
-      ? `<button class="ios-action-btn" onclick="adminDeletePost('${postId}')"><span style="color:var(--red)">Admin Remove</span></button>`
+      ? `<button class="ios-action-btn" onclick="adminDeletePost('${escJs(postId)}')"><span style="color:var(--red)">Admin Remove</span></button>`
       : '';
     openModal(`
       <div class="modal-body" style="padding:8px 0">
+        ${hideBtn}
         ${reportBtn}
         ${deleteBtn}
         ${adminBtn}

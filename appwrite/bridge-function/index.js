@@ -16,9 +16,10 @@ import {
   loadExposureContextForRanking,
   recordImpressionBatch
 } from './feed-impressions.js';
+import { feedTelemetry } from './feed-telemetry.js';
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8' };
-const FUNCTION_VERSION = '2026-12-05-feed-ranker-v20';
+const FUNCTION_VERSION = '2026-12-05-feed-ranker-v21';
 const GITHUB_APK_RELEASE_API = 'https://api.github.com/repos/badumetsihlongwane-jpg/Unino/releases/tags/latest';
 const GITHUB_APK_DIRECT_URL = 'https://github.com/badumetsihlongwane-jpg/Unino/releases/latest/download/Unibo.apk';
 const AZURE_APK_BLOB_NAME = 'releases/Unibo-latest.apk';
@@ -1974,7 +1975,8 @@ export default async ({ req, res, log, error }) => {
           route: 'feed-diagnostics',
           database: feedDb,
           tableCheck,
-          config: loadRankingConfig()
+          config: loadRankingConfig(),
+          telemetry: feedTelemetry.getSnapshot()
         });
       } catch (e) {
         return json(req, res, 401, { ok: false, error: 'invalid-auth', detail: String(e?.message || e).slice(0, 120) });
@@ -1995,7 +1997,7 @@ export default async ({ req, res, log, error }) => {
       feedDatabaseId: feedDbCfg.dbId,
       routes: [
         '/push-sync', '/event-sync',
-        '/feed/rank', '/feed/impressions', '/feed/diagnostics',
+        '/feed/rank', '/feed/impressions', '/feed/feedback', '/feed/diagnostics',
         '/profile-picture', '/delete-profile-picture', '/upload-avatar', '/avatar/:fileId',
         '/media/upload-url', '/media/upload', '/media/delete', '/media/tour360/:file',
         '/landlord/residence-photo',
@@ -2244,6 +2246,38 @@ export default async ({ req, res, log, error }) => {
       return json(req, res, 200, { ok: true, route: 'event-sync', result: { eventLog, mirror, push } });
     }
 
+    if (method === 'POST' && path === '/feed/feedback') {
+      if (!checkRateLimit(`feed-fb:${auth.uid}`, 120, 60 * 1000)) {
+        return json(req, res, 429, { ok: false, error: 'rate-limit-exceeded' });
+      }
+      const allowedOutcomes = new Set(['click', 'like', 'comment', 'hide', 'dismiss', 'report']);
+      const outcomeType = String(body.outcomeType || '').trim().toLowerCase();
+      const postId = String(body.postId || '').trim().replace(/[^a-zA-Z0-9_.:-]/g, '').slice(0, 80);
+      if (!postId || !allowedOutcomes.has(outcomeType)) {
+        return json(req, res, 400, { ok: false, route: 'feed-feedback', error: 'invalid-feedback-payload' });
+      }
+      try {
+        const store = createAppwriteImpressionStore(makeClient(), getFeedDatabaseConfig(), getAppwriteConfig());
+        await store.ensureReady().catch(() => {});
+        const resFb = await store.recordFeedbackOutcome({
+          userId: auth.uid,
+          postId,
+          outcomeType,
+          authorId: String(body.authorId || '').trim(),
+          primaryTopic: String(body.primaryTopic || '').trim(),
+          category: String(body.category || '').trim(),
+          sessionId: String(body.sessionId || '').trim(),
+          rankPosition: Number(body.rankPosition || 0),
+          nowIso: new Date().toISOString()
+        });
+        feedTelemetry.recordFeedback(outcomeType, true);
+        return json(req, res, 200, { ok: true, route: 'feed-feedback', result: resFb });
+      } catch (fbErr) {
+        feedTelemetry.recordFeedback(outcomeType, false);
+        return json(req, res, 502, { ok: false, route: 'feed-feedback', error: 'feedback-storage-error', detail: String(fbErr?.message || fbErr).slice(0, 140) });
+      }
+    }
+
     if (method === 'POST' && path === '/feed/impressions') {
       if (!checkRateLimit(`feed-imp:${auth.uid}`, 120, 60 * 1000)) {
         return json(req, res, 429, { ok: false, error: 'rate-limit-exceeded' });
@@ -2254,16 +2288,18 @@ export default async ({ req, res, log, error }) => {
       }
       try {
         const cfg = loadRankingConfig();
-        const store = createAppwriteImpressionStore(makeClient());
+        const store = createAppwriteImpressionStore(makeClient(), getFeedDatabaseConfig(), getAppwriteConfig());
         const result = await recordImpressionBatch(store, {
           userId: auth.uid,
           sessionId: String(body.sessionId || '').trim(),
           events,
-          config: cfg.impressions
+          config: cfg.impressions,
+          telemetry: feedTelemetry
         });
-        log(`feed-impressions uid=${auth.uid} recorded=${result.recorded} dedup=${result.deduplicated} rej=${result.rejected}`);
+        log(`feed-impressions uid=${auth.uid} recorded=${result.recorded} dedup=${result.deduplicated} rej=${result.rejected} fail=${result.failed} mFail=${result.metricsFailures}`);
         return json(req, res, 200, { ok: true, route: 'feed-impressions', result });
       } catch (impErr) {
+        feedTelemetry.recordImpressionBatchOutcome({ totalIn: events.length, failed: events.length });
         error(`feed-impressions error uid=${auth.uid}: ${impErr?.message || impErr}`);
         return json(req, res, 502, {
           ok: false,
@@ -2278,6 +2314,7 @@ export default async ({ req, res, log, error }) => {
       if (!checkRateLimit(`feed-rank:${auth.uid}`, 90, 60 * 1000)) {
         return json(req, res, 429, { ok: false, error: 'rate-limit-exceeded' });
       }
+      const rankStartMs = Date.now();
       const candidates = Array.isArray(body.candidates) ? body.candidates.slice(0, 200) : [];
       if (!candidates.length) {
         return json(req, res, 200, {
@@ -2287,12 +2324,12 @@ export default async ({ req, res, log, error }) => {
         });
       }
       const candidateIds = candidates.map(c => String(c?.id || '')).filter(Boolean);
-      let exposureCtx = { impressionsByPostId: {}, metricsByPostId: {}, storageReady: false };
+      let exposureCtx = { impressionsByPostId: {}, metricsByPostId: {}, feedbackRows: [], storageReady: false };
       try {
-        const store = createAppwriteImpressionStore(makeClient());
+        const store = createAppwriteImpressionStore(makeClient(), getFeedDatabaseConfig(), getAppwriteConfig());
         exposureCtx = await loadExposureContextForRanking(store, auth.uid, candidateIds);
       } catch (e) {
-        exposureCtx = { impressionsByPostId: {}, metricsByPostId: {}, storageReady: false, detail: String(e?.message || e).slice(0, 120) };
+        exposureCtx = { impressionsByPostId: {}, metricsByPostId: {}, feedbackRows: [], storageReady: false, detail: String(e?.message || e).slice(0, 120) };
       }
 
       // If Appwrite DB is cold/unavailable, gracefully merge optional local seen fallback so user still avoids repeats
@@ -2318,6 +2355,8 @@ export default async ({ req, res, log, error }) => {
       const ranked = rankFeed(auth.uid, candidates, {
         impressionsByPostId: effectiveImpressions,
         metricsByPostId: exposureCtx.metricsByPostId || {},
+        feedbackRows: exposureCtx.feedbackRows || [],
+        hiddenPostIds: Array.isArray(body.hiddenPostIds) ? body.hiddenPostIds.slice(0, 200) : [],
         userProfile: body.userProfile && typeof body.userProfile === 'object' ? body.userProfile : {},
         interactionProfile: body.interactionProfile && typeof body.interactionProfile === 'object' ? body.interactionProfile : {},
         lens: String(body.lens || 'all'),
@@ -2330,7 +2369,19 @@ export default async ({ req, res, log, error }) => {
         includeDiagnostics: wantDiag
       });
 
-      log(`feed-rank uid=${auth.uid} in=${candidates.length} out=${ranked.orderedIds.length} unseen=${ranked.poolStats.unseenInPool} dbOk=${exposureCtx.storageReady}`);
+      const latencyMs = Date.now() - rankStartMs;
+      const unseenRatio = ranked.poolStats.lensCount > 0
+        ? ranked.poolStats.unseenInPool / ranked.poolStats.lensCount
+        : 0;
+      feedTelemetry.recordRankingOutcome({
+        latencyMs,
+        candidatesIn: candidates.length,
+        unseenRatio,
+        degraded: !exposureCtx.storageReady,
+        scoredItems: ranked._scoredItems || []
+      });
+
+      log(`feed-rank uid=${auth.uid} in=${candidates.length} out=${ranked.orderedIds.length} unseen=${ranked.poolStats.unseenInPool} dbOk=${exposureCtx.storageReady} ms=${latencyMs}`);
       return json(req, res, 200, {
         ok: true,
         route: 'feed-rank',
@@ -2340,6 +2391,7 @@ export default async ({ req, res, log, error }) => {
           nextExcludeIds: ranked.nextExcludeIds,
           poolStats: ranked.poolStats,
           storageReady: exposureCtx.storageReady,
+          latencyMs,
           ...(wantDiag && ranked.diagnostics ? { diagnostics: ranked.diagnostics } : {})
         }
       });
